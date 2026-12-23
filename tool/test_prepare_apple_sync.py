@@ -244,6 +244,9 @@ class AppleSyncPreparation(unittest.TestCase):
             self.assertNotIn(b'\r', script)
             self.assertIn(b'xcrun --sdk macosx --show-sdk-path', script)
             self.assertIn(b'xcrun --sdk macosx swiftc -sdk "$sdk" "$@"', script)
+            config = Path(env['CMAKE_TOOLCHAIN_FILE']).read_text(encoding='utf-8')
+            self.assertIn('if(CMAKE_PROJECT_NAME STREQUAL "gs_https_dependency_probe")', config)
+            self.assertIn('set(CMAKE_MACOSX_BUNDLE OFF)', config)
             candidate = source / 'artifacts/releases/sdk-candidates/GlobalSend-Apple-fixture'
             candidate.mkdir(parents=True)
             framework = candidate / 'GlobalSendCore.xcframework'

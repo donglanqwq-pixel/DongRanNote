@@ -203,6 +203,15 @@ def build_sdk(source, output):
             )
         swiftc.chmod(0o755)
         env['PATH'] = os.pathsep.join((tools, env['PATH']))
+        # Build-HttpDependencies uses vtool and Get-Item on the flat probe
+        # executable. CMake otherwise nests it inside a .app on iOS. Only
+        # change that project, not Runner or the other dependency builds.
+        toolchain = Path(tools) / 'probe.cmake'
+        toolchain.write_text(
+            'if(CMAKE_PROJECT_NAME STREQUAL "gs_https_dependency_probe")\n'
+            '  set(CMAKE_MACOSX_BUNDLE OFF)\n'
+            'endif()\n', encoding='utf-8')
+        env['CMAKE_TOOLCHAIN_FILE'] = str(toolchain)
         with log.open('w', encoding='utf-8') as stream:
             subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File',
                             str(source / SDK_SCRIPT)], cwd=source, env=env, stdout=stream,
