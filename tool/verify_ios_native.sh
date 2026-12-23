@@ -6,7 +6,7 @@ set -euo pipefail
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   cat <<'HELP'
 Usage: bash tool/verify_ios_native.sh
-Requires Xcode 26+, an iPad Simulator, Python 3.9+, PowerShell 7, CMake, Ninja and Flutter.
+Requires Xcode 26+, an iPad Simulator, Python 3.9+, CMake, Ninja and Flutter.
 FLUTTER_BIN overrides Flutter. IOS_SIMULATOR_ID selects an available iPad UDID.
 Simulator boot is bounded to 180 seconds. XCTest failure is never suppressed.
 Tests use local ad-hoc signing, not a developer certificate or provisioning.

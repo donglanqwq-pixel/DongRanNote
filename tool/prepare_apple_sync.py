@@ -15,6 +15,8 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
+from apple_sdk_build import CORE, REQUIRED_FILES, build_archives
+
 
 PROJECT = Path(__file__).resolve().parents[1]
 BUNDLED_SOURCE = 'third_party/globalsend_sdk/apple/GlobalSend-AppleSDK-source.zip'
@@ -67,35 +69,24 @@ def archive_members(archive):
             raise ValueError(f'Duplicate SDK source entry: {name}')
         names.add(name)
         members.append(entry)
-    if SDK_SCRIPT not in names:
-        raise ValueError(f'Official source archive is missing {SDK_SCRIPT}')
+    if f'{CORE}/CMakeLists.txt' not in names:
+        raise ValueError(f'Official source archive is missing {CORE}/CMakeLists.txt')
     return members
 
 
 def validate_bundle(bundle):
-    core = 'packages/globalsend_core/'
     with ZipFile(bundle) as archive:
         names = {entry.filename for entry in archive_members(archive)}
-        required = {
-            core + name for name in (
-                'CMakeLists.txt', 'cmake/Build-HttpDependencies.ps1',
-                'cmake/Test-AppleTransferExecution.ps1', 'include/globalsend/gs.h',
-                'bindings/apple/GlobalSendCore.h', 'bindings/apple/module.modulemap',
-                'bindings/apple/LinkProbe.cpp', 'bindings/apple/ImportProbe.swift',
-                'third_party/sqlite/sqlite3.c', 'src/platform/apple_peer_tls.mm',
-                'src/apple_listener_abi.cpp', 'src/engine_owner_abi.cpp',
-                'src/platform/apple_key.cpp', 'src/identity/relay_sign_input.h',
-            )
-        }
-        required.update((
-            'test/sdk/apple/transfer_execution_probe.swift',
-            'artifacts/downloads/cpp-sdk/https-deps/curl-8.23.0.tar.xz',
-            'artifacts/downloads/cpp-sdk/https-deps/mbedtls-4.1.2.tar.bz2',
+        required = set(REQUIRED_FILES)
+        required.update(f'{CORE}/{name}' for name in (
+            'bindings/apple/GlobalSendCore.h', 'bindings/apple/module.modulemap',
+            'src/apple_listener_abi.cpp', 'src/engine_owner_abi.cpp',
+            'src/identity/relay_sign_input.h',
         ))
         missing = required - names
         if missing:
             raise ValueError(f'Incomplete Apple SDK: {sorted(missing)}')
-        header = archive.read(core + 'include/globalsend/gs.h')
+        header = archive.read(f'{CORE}/include/globalsend/gs.h')
         if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x0001007e\)',
                          header, re.IGNORECASE):
             raise ValueError('Expected Apple SDK ABI 1.126')
@@ -176,97 +167,72 @@ def linker_config(slices):
     return '\n'.join(lines)
 
 
+def compile_sdk(source, work, platforms, output):
+    log = output / 'sdk-build.log'
+    build = work / 'build'
+    build.mkdir()
+    try:
+        with log.open('w', encoding='utf-8') as stream:
+            archives = build_archives(source, build, platforms, stream)
+    except subprocess.CalledProcessError:
+        print(log.read_text(encoding='utf-8', errors='replace')[-4000:], file=sys.stderr)
+        raise
+    for platform in platforms:
+        if not archives[platform].stat().st_size:
+            raise RuntimeError(f'Empty SDK archive for {platform}')
+    return archives
+
+
 def build_sdk(source, output):
+    """Only the explicit manual packaging command needs both platforms."""
     if sys.platform != 'darwin':
         raise RuntimeError('Apple SDK compilation requires macOS and full Xcode')
-    for program in ('pwsh', 'xcodebuild', 'xcrun', 'cmake', 'ninja', 'python3'):
-        if shutil.which(program) is None:
-            raise RuntimeError(f'Missing Apple build tool: {program}')
-    log = output / 'sdk-build.log'
-    # Xcode sets the target SDK even for host tools. The upstream build runs
-    # a macOS Swift probe first, then explicitly selects each iOS SDK.
-    env = {k: os.environ[k] for k in (
-        'HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'LC_ALL', 'DEVELOPER_DIR',
-        'TMPDIR', 'TMP', 'TEMP',
-    ) if k in os.environ}
-    # Xcode puts the raw toolchain swiftc ahead of /usr/bin on PATH. The
-    # coordinator probe runs on this Mac and needs the macOS standard library.
-    # Scope the SDK to bare swiftc only: the device and simulator builds use
-    # xcrun --sdk explicitly, and CMake must not inherit a macOS SDKROOT.
-    with tempfile.TemporaryDirectory(dir=output, prefix='host-tools-') as tools:
-        swiftc = Path(tools) / 'swiftc'
-        with swiftc.open('w', encoding='utf-8', newline='\n') as script:
-            script.write(
-                '#!/bin/sh\nset -eu\n'
-                'sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)\n'
-                'exec /usr/bin/xcrun --sdk macosx swiftc -sdk "$sdk" "$@"\n'
-            )
-        swiftc.chmod(0o755)
-        env['PATH'] = os.pathsep.join((tools, env['PATH']))
-        # Build-HttpDependencies uses vtool and Get-Item on the flat probe
-        # executable. CMake otherwise nests it inside a .app on iOS. Only
-        # change that project, not Runner or the other dependency builds.
-        toolchain = Path(tools) / 'probe.cmake'
-        toolchain.write_text(
-            'if(CMAKE_PROJECT_NAME STREQUAL "gs_https_dependency_probe")\n'
-            '  set(CMAKE_MACOSX_BUNDLE OFF)\n'
-            'endif()\n', encoding='utf-8')
-        env['CMAKE_TOOLCHAIN_FILE'] = str(toolchain)
-        with log.open('w', encoding='utf-8') as stream:
-            subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File',
-                            str(source / SDK_SCRIPT)], cwd=source, env=env, stdout=stream,
-                           stderr=subprocess.STDOUT, check=True)
-    candidates = list((source / 'artifacts/releases/sdk-candidates').glob(
-        'GlobalSend-Apple-*/candidate.json'))
-    if len(candidates) != 1:
-        raise RuntimeError('Fresh official SDK build did not produce one candidate')
-    candidate = json.loads(candidates[0].read_text(encoding='utf-8-sig'))
-    framework = Path(candidate['framework']).resolve(strict=True)
-    if not framework.is_relative_to(source.resolve()):
-        raise ValueError('SDK candidate points outside its isolated build')
+    platforms = ('iphoneos', 'iphonesimulator')
+    framework = source / 'GlobalSendCore.xcframework'
+    with tempfile.TemporaryDirectory(dir=output, prefix='work-') as tmp:
+        work = Path(tmp)
+        archives = compile_sdk(source, work, platforms, output)
+        headers = work / 'Headers'
+        shutil.copytree(source / CORE / 'include/globalsend', headers / 'globalsend')
+        for name in ('GlobalSendCore.h', 'module.modulemap'):
+            shutil.copyfile(source / CORE / 'bindings/apple' / name, headers / name)
+        command = ['xcodebuild', '-create-xcframework']
+        for platform in platforms:
+            command.extend(['-library', str(archives[platform]), '-headers', str(headers)])
+        subprocess.run([*command, '-output', str(framework)], check=True)
     return framework
-
-
-def install_slices(framework, output):
-    slices = framework_slices(framework)
-    for variant, platform in (('device', 'iphoneos'), ('simulator', 'iphonesimulator')):
-        directory = output / platform
-        directory.mkdir(exist_ok=True)
-        archive = directory / 'libGlobalSendCore.a'
-        temporary = archive.with_suffix('.tmp')
-        shutil.copyfile(slices[variant]['archive'], temporary)
-        os.replace(temporary, archive)
 
 
 def prepare_xcode(output):
     if sys.platform != 'darwin':
         raise RuntimeError('Runner SDK build requires macOS/Xcode')
     import fcntl
+    platform = os.environ.get('PLATFORM_NAME', 'iphoneos')
+    if platform not in ('iphoneos', 'iphonesimulator'):
+        raise ValueError(f'Unsupported Runner platform: {platform}')
     bundle = PROJECT / BUNDLED_SOURCE
+    directory = output / platform
+    directory.mkdir(exist_ok=True)
+    archive = directory / 'libGlobalSendCore.a'
+    stamp = directory / 'prepared.json'
     with (output / 'prepare.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        stamp = output / 'prepared.json'
+        script = Path(__file__)
         signature = json.dumps({
             'inputs': [(p.stat().st_size, p.stat().st_mtime_ns)
-                       for p in (bundle, Path(__file__))],
+                       for p in (bundle, script, script.with_name('apple_sdk_build.py'))],
+            'platform': platform,
             'xcode': os.environ.get('XCODE_PRODUCT_BUILD_VERSION'),
         })
-        libraries = [output / sdk / 'libGlobalSendCore.a'
-                     for sdk in ('iphoneos', 'iphonesimulator')]
         if (stamp.is_file() and stamp.read_text(encoding='utf-8') == signature
-                and all(p.is_file() and p.stat().st_size for p in libraries)):
+                and archive.is_file() and archive.stat().st_size):
             return
         validate_bundle(bundle)
         stamp.unlink(missing_ok=True)
         with tempfile.TemporaryDirectory(dir=output, prefix='work-') as tmp:
             source = extract_source(bundle, tmp)
-            try:
-                framework = build_sdk(source, output)
-            except subprocess.CalledProcessError:
-                print((output / 'sdk-build.log').read_text(encoding='utf-8',
-                      errors='replace')[-4000:], file=sys.stderr)
-                raise
-            install_slices(framework, output)
+            archives = compile_sdk(source, Path(tmp), (platform,), output)
+            os.replace(archives[platform], archive)
         stamp.write_text(signature, encoding='utf-8')
 
 
@@ -330,7 +296,9 @@ def main():
     if args.source_archive is not None:
         source = extract_source(args.source_archive.resolve(strict=True), output)
         report.update(sourceArchive=str(args.source_archive.resolve()),
-                      sourceDirectory=str(source), officialBuildScript=str(source / SDK_SCRIPT))
+                      sourceDirectory=str(source),
+                      officialBuildScript=str(source / SDK_SCRIPT)
+                      if (source / SDK_SCRIPT).is_file() else None)
         if args.build_sdk:
             framework = build_sdk(source, output)
     if framework is not None:

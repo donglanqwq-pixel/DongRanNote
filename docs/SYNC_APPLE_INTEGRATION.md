@@ -90,15 +90,17 @@ Flutter 的[插件清理回调](https://api.flutter.dev/ios-embedder/protocol_fl
 
 ## Mac 构建与验收条件
 
-在 Mac 上使用 Flutter 3.50.0、完整 Xcode 26+（部署下限仍为 iOS 15）、PowerShell 7、CMake 3.22+、Ninja 和 Python 3.9+。如工具未装齐，可用 Homebrew 安装缺失项：`brew install cmake ninja python`、`brew install --cask powershell`。选择完整 Xcode 并完成首次启动后，在解压的项目根目录执行：
+在 Mac 上使用 Flutter 3.50.0、完整 Xcode 26+（部署下限仍为 iOS 15）、CMake 3.22+、Ninja 和 Python 3.9+。如工具未装齐，可用 Homebrew 安装缺失项：`brew install cmake ninja python`。选择完整 Xcode 并完成首次启动后，在解压的项目根目录执行：
 
 ```sh
 flutter pub get
 flutter build ios --release --no-codesign
 ```
 
-也可在 Xcode 中正常构建 Runner。首次构建由 **Build GlobalSend SDK** 解压 `third_party/globalsend_sdk/apple/GlobalSend-AppleSDK-source.zip`，调用包内原版 `Build-AppleSdk.ps1`，从生成的 XCFramework 选出真机 arm64 和模拟器 arm64／x86_64 静态库。源码包、准备脚本和 Xcode 版本不变时复用产物。无需先构建 SDK 或手动添加框架。
+也可在 Xcode 中直接构建 Runner。**Build GlobalSend SDK** 从随包源码编译 curl、Mbed TLS 和 GlobalSend 的正式静态库目标 `globalsend_apple_archive_inputs`。真机和 IPA 只构建 iPhoneOS arm64；选择模拟器时才构建模拟器 arm64／x86_64。两种产物在 `build/apple-sync/<平台>/` 下分别缓存。更换源码包、构建脚本或 Xcode 后自动重建。
 
-Debug 与 Release（含 Profile）从第一次构建起就包含 `ios/Flutter/NoteSyncSDK.xcconfig`，根据 `PLATFORM_NAME` 选择静态库，保留 FFI 导出。**Verify GlobalSend SDK** 在链接后对 Runner 每个架构运行 `xcrun nm`，缺少关键符号直接停止构建。构建日志及导出记录见 `build/apple-sync/sdk-build.log` 和 `build/apple-sync/runner-symbols.json`。若只需检查源码库存，运行 `python3 tool/prepare_apple_sync.py --check-bundle`。
+只有手动运行 `python3 -B tool/prepare_apple_sync.py --source-archive <源码包路径> --build-sdk` 才会打包双平台 XCFramework。Note 的两种构建入口都不调用 SDK 的验收脚本，也不编译其 Swift、HTTPS 或其他测试程序。
+
+Debug、Profile 与 Release 均使用 `ios/Flutter/NoteSyncSDK.xcconfig`，根据 `PLATFORM_NAME` 选择静态库，保留 FFI 导出。**Verify GlobalSend SDK** 在链接后对 Runner 每个架构运行 `xcrun nm`，缺少关键符号直接停止构建。构建日志及导出记录见 `build/apple-sync/sdk-build.log` 和 `build/apple-sync/runner-symbols.json`。若只需检查源码库存，运行 `python3 tool/prepare_apple_sync.py --check-bundle`。
 
 真机验收还需检查本地网络授权、Keychain、系统 TLS、笔记与附件收发、冷恢复及 engine 退出。IPv4 组播受 Apple 签名授权限制，独立登录不依赖组播。

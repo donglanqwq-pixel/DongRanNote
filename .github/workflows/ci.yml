@@ -95,7 +95,7 @@ jobs:
           xcodebuild -version
           major="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
           test "$major" -ge 26
-          for tool in cmake ninja pwsh; do command -v "$tool"; done
+          for tool in cmake ninja tar; do command -v "$tool"; done
           python3 tool/prepare_apple_sync.py --check-bundle
       - name: iPad Simulator native bridge XCTest
         run: bash tool/verify_ios_native.sh

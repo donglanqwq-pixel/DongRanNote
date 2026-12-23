@@ -2,7 +2,7 @@
 
 当前版本：0.4.2。
 
-[iPad／iPhone 构建](docs/SYNC_APPLE_INTEGRATION.md#mac-构建与验收条件)：使用 Xcode 26+、PowerShell 7、CMake、Ninja 和 Python 3.9+。在项目根目录运行 `flutter pub get` 和 `flutter build ios --release --no-codesign`，Runner 自动编译、链接并检查随包的 GlobalSend SDK。
+[iPad／iPhone 构建](docs/SYNC_APPLE_INTEGRATION.md#mac-构建与验收条件)：使用 Xcode 26+、CMake、Ninja 和 Python 3.9+。在项目根目录运行 `flutter pub get` 和 `flutter build ios --release --no-codesign`，Runner 自动编译、链接并检查随包的 GlobalSend SDK。
 
 [未签名 IPA](docs/IOS_MANUAL_SIGNING.md) 仅由仓库所有者在 GitHub Actions 中手动构建。推送、标签和拉取请求不会触发构建。
 

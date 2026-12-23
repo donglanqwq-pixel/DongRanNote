@@ -137,7 +137,8 @@ def verify_zip(archive: Path, destination: Path, prefix: str, metadata: dict) ->
     project = destination / prefix
     if (project / 'ios/Runner.xcodeproj/project.pbxproj').is_file():
         validate_bundle(project / BUNDLED_SOURCE)
-        for path in ('ios/Flutter/NoteSyncSDK.xcconfig', 'tool/prepare_apple_sync.py'):
+        for path in ('ios/Flutter/NoteSyncSDK.xcconfig', 'tool/prepare_apple_sync.py',
+                     'tool/apple_sdk_build.py'):
             if not (project / path).is_file():
                 raise ValueError(f'Missing Apple SDK build input: {path}')
     return len(entries)

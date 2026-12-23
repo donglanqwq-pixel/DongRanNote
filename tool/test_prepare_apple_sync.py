@@ -5,15 +5,17 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import stat
 import sys
 import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile, ZipInfo
 
+import apple_sdk_build as production
 import prepare_apple_sync as prepare
 
 
@@ -25,10 +27,12 @@ class AppleSyncPreparation(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def source(self, extra=None):
+    def source(self, extra=None, *, include_script=True):
         archive = self.root / 'official-source.zip'
         with ZipFile(archive, 'w') as z:
-            z.writestr(prepare.SDK_SCRIPT, 'param()\n# upstream build entry\n')
+            z.writestr('packages/globalsend_core/CMakeLists.txt', 'cmake_minimum_required(VERSION 3.20)\n')
+            if include_script:
+                z.writestr(prepare.SDK_SCRIPT, 'param()\n# upstream build entry\n')
             z.writestr('packages/globalsend_core/bindings/dart/pubspec.yaml', 'name: globalsend_native')
             if extra is not None:
                 if isinstance(extra, str):
@@ -88,6 +92,23 @@ class AppleSyncPreparation(unittest.TestCase):
                              'tf-psa-crypto/framework/CMakeLists.txt'):
                     self.assertIn('mbedtls-4.1.2/' + name, names)
 
+    def test_bundle_does_not_require_sdk_acceptance_programs_or_scripts(self):
+        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        stripped = self.root / 'production-source.zip'
+        removed = []
+        with ZipFile(bundle) as original, ZipFile(stripped, 'w') as target:
+            for entry in original.infolist():
+                name = entry.filename
+                filename = Path(name).name.lower()
+                if (name == prepare.SDK_SCRIPT or name.startswith(('test/', 'tests/'))
+                        or '/test/' in name or '/tests/' in name
+                        or 'probe' in filename or filename.startswith('test-')):
+                    removed.append(name)
+                    continue
+                target.writestr(entry, original.read(entry))
+        self.assertTrue(removed)
+        prepare.validate_bundle(stripped)
+
     def test_bundle_abi_accepts_upper_and_lowercase_hex_and_rejects_previous_abi(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         header_name = 'packages/globalsend_core/include/globalsend/gs.h'
@@ -117,6 +138,24 @@ class AppleSyncPreparation(unittest.TestCase):
         self.assertIsNone(result['runnerLinkConfiguration'])
         self.assertFalse(result['appleRuntimeEnabled'])
         self.assertFalse(result['macRuntimeVerified'])
+
+    def test_source_requires_cmake_but_not_the_upstream_build_script(self):
+        archive = self.source(include_script=False)
+        with ZipFile(archive) as source:
+            names = {entry.filename for entry in prepare.archive_members(source)}
+        self.assertIn('packages/globalsend_core/CMakeLists.txt', names)
+        self.assertNotIn(prepare.SDK_SCRIPT, names)
+        output = self.root / 'staging-without-script'
+        output.mkdir()
+        source = prepare.extract_source(archive, output)
+        self.assertTrue((source / 'packages/globalsend_core/CMakeLists.txt').is_file())
+
+    def test_upstream_script_alone_is_not_a_buildable_source(self):
+        archive = self.root / 'script-only.zip'
+        with ZipFile(archive, 'w') as source:
+            source.writestr(prepare.SDK_SCRIPT, 'param()')
+        with ZipFile(archive) as source, self.assertRaises(ValueError):
+            prepare.archive_members(source)
 
     def test_source_validation_precedes_writes(self):
         for path in ('../escape', '/absolute', 'packages/../../escape',
@@ -198,26 +237,66 @@ class AppleSyncPreparation(unittest.TestCase):
         self.assertIn('-export_dynamic', link)
         self.assertIn('ENABLE_DEBUG_DYLIB = NO', link)
 
-    def test_xcode_stages_both_archives_and_recovers_a_missing_slice(self):
-        from unittest.mock import MagicMock
+    def archive_builder(self, calls):
+        def build(source, output, platforms, log):
+            self.assertTrue((source / 'packages/globalsend_core/CMakeLists.txt').is_file())
+            calls.append(platforms)
+            products = {}
+            for platform in platforms:
+                product = output / platform / 'libGlobalSendCore.a'
+                product.parent.mkdir(parents=True, exist_ok=True)
+                product.write_bytes(b'!<arch>\nfixture-' + str(len(calls)).encode())
+                products[platform] = product
+            return products
+        return build
+
+    def test_xcode_defaults_to_device_and_recovers_a_missing_archive(self):
         output = self.root / 'build/apple-sync'
         output.mkdir(parents=True)
-        framework = self.framework()
-        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        calls = []
+        environment = dict(os.environ)
+        environment.pop('PLATFORM_NAME', None)
+        environment['XCODE_PRODUCT_BUILD_VERSION'] = 'fixture-xcode-1'
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.dict(sys.modules, fcntl=MagicMock()), \
+                patch.object(prepare.sys, 'platform', 'darwin'), \
+                patch.object(prepare, 'build_archives', side_effect=self.archive_builder(calls)):
+            prepare.prepare_xcode(output)
+            prepare.prepare_xcode(output)
+            self.assertEqual(calls, [('iphoneos',)])
+            product = output / 'iphoneos/libGlobalSendCore.a'
+            self.assertEqual(product.read_bytes(), b'!<arch>\nfixture-1')
+            self.assertTrue((output / 'iphoneos/prepared.json').is_file())
+            self.assertFalse((output / 'iphonesimulator').exists())
+            product.unlink()
+            prepare.prepare_xcode(output)
+            self.assertEqual(calls, [('iphoneos',), ('iphoneos',)])
+            self.assertEqual(product.read_bytes(), b'!<arch>\nfixture-2')
+
+    def test_xcode_platforms_have_independent_caches_and_products(self):
+        output = self.root / 'build/apple-sync'
+        output.mkdir(parents=True)
+        calls = []
         with patch.dict(sys.modules, fcntl=MagicMock()), \
                 patch.object(prepare.sys, 'platform', 'darwin'), \
-                patch.object(prepare, 'build_sdk', return_value=framework) as build:
-            prepare.prepare_xcode(output)
-            prepare.prepare_xcode(output)
-            self.assertEqual(build.call_count, 1)
-            for sdk in ('iphoneos', 'iphonesimulator'):
-                path = output / sdk / 'libGlobalSendCore.a'
-                self.assertEqual(path.read_bytes(), b'!<arch>\nfixture')
-            path.unlink()
-            prepare.prepare_xcode(output)
-            self.assertEqual(build.call_count, 2)
-            self.assertTrue(path.is_file())
-            self.assertTrue(bundle.is_file())
+                patch.object(prepare, 'build_archives', side_effect=self.archive_builder(calls)), \
+                patch.dict(os.environ, XCODE_PRODUCT_BUILD_VERSION='fixture-xcode-1'):
+            for platform in ('iphoneos', 'iphonesimulator', 'iphoneos', 'iphonesimulator'):
+                with patch.dict(os.environ, PLATFORM_NAME=platform):
+                    prepare.prepare_xcode(output)
+            self.assertEqual(calls, [('iphoneos',), ('iphonesimulator',)])
+            for platform, generation in (('iphoneos', 1), ('iphonesimulator', 2)):
+                product = output / platform / 'libGlobalSendCore.a'
+                self.assertEqual(product.read_bytes(), b'!<arch>\nfixture-' + str(generation).encode())
+                self.assertTrue((output / platform / 'prepared.json').is_file())
+            with patch.dict(os.environ, PLATFORM_NAME='iphonesimulator',
+                            XCODE_PRODUCT_BUILD_VERSION='fixture-xcode-2'):
+                prepare.prepare_xcode(output)
+            self.assertEqual(calls, [('iphoneos',), ('iphonesimulator',), ('iphonesimulator',)])
+            self.assertEqual((output / 'iphoneos/libGlobalSendCore.a').read_bytes(),
+                             b'!<arch>\nfixture-1')
+            self.assertEqual((output / 'iphonesimulator/libGlobalSendCore.a').read_bytes(),
+                             b'!<arch>\nfixture-3')
 
     def test_build_requires_mac_and_does_not_invoke_a_subprocess_on_windows(self):
         with patch.object(prepare.sys, 'platform', 'win32'), \
@@ -226,41 +305,116 @@ class AppleSyncPreparation(unittest.TestCase):
                 prepare.build_sdk(self.root, self.root)
             run.assert_not_called()
 
-    def test_mac_build_invokes_only_the_original_powershell_entry(self):
-        source = self.root / 'isolated-source'
-        source.mkdir()
+    def test_manual_mac_build_packages_production_archives_as_an_xcframework(self):
+        source = self.root / 'manual-source'
+        headers = source / 'packages/globalsend_core/bindings/apple'
+        headers.mkdir(parents=True)
+        (source / 'packages/globalsend_core/CMakeLists.txt').write_text(
+            'cmake_minimum_required(VERSION 3.20)', encoding='utf-8')
+        (headers / 'GlobalSendCore.h').write_text('// public header', encoding='utf-8')
+        (headers / 'module.modulemap').write_text('module GlobalSendCore {}', encoding='utf-8')
+        public_headers = source / 'packages/globalsend_core/include/globalsend'
+        public_headers.mkdir(parents=True)
+        (public_headers / 'gs.h').write_text('// public C API', encoding='utf-8')
+        output = self.root / 'manual-output'
+        output.mkdir()
+        framework = self.framework()
+        calls = []
 
-        def build(command, **options):
-            self.assertEqual(command, ['pwsh', '-NoProfile', '-NonInteractive', '-File',
-                                       str(source / prepare.SDK_SCRIPT)])
-            self.assertEqual(options['cwd'], source)
+        def package(command, **options):
+            self.assertEqual(command[:2], ['xcodebuild', '-create-xcframework'])
             self.assertTrue(options['check'])
-            env = options['env']
-            self.assertNotIn('SDKROOT', env)
-            self.assertNotIn('IPHONEOS_DEPLOYMENT_TARGET', env)
-            self.assertEqual(env['DEVELOPER_DIR'], '/Applications/Xcode.app/Contents/Developer')
-            host = Path(env['PATH'].split(os.pathsep)[0]) / 'swiftc'
-            script = host.read_bytes()
-            self.assertNotIn(b'\r', script)
-            self.assertIn(b'xcrun --sdk macosx --show-sdk-path', script)
-            self.assertIn(b'xcrun --sdk macosx swiftc -sdk "$sdk" "$@"', script)
-            config = Path(env['CMAKE_TOOLCHAIN_FILE']).read_text(encoding='utf-8')
-            self.assertIn('if(CMAKE_PROJECT_NAME STREQUAL "gs_https_dependency_probe")', config)
-            self.assertIn('set(CMAKE_MACOSX_BUNDLE OFF)', config)
-            candidate = source / 'artifacts/releases/sdk-candidates/GlobalSend-Apple-fixture'
-            candidate.mkdir(parents=True)
-            framework = candidate / 'GlobalSendCore.xcframework'
-            framework.mkdir()
-            (candidate / 'candidate.json').write_text(json.dumps(dict(framework=str(framework))),
-                                                     encoding='utf-8')
+            archives = [Path(command[index + 1]) for index, value in enumerate(command)
+                        if value == '-library']
+            self.assertEqual(len(archives), 2)
+            for archive in archives:
+                self.assertEqual(archive.read_bytes(), b'!<arch>\nfixture-1')
+            header_directories = [Path(command[index + 1]) for index, value in enumerate(command)
+                                  if value == '-headers']
+            self.assertEqual(len(header_directories), 2)
+            for directory in header_directories:
+                self.assertEqual((directory / 'globalsend/gs.h').read_text(encoding='utf-8'),
+                                 '// public C API')
+                self.assertTrue((directory / 'GlobalSendCore.h').is_file())
+                self.assertTrue((directory / 'module.modulemap').is_file())
+            destination = Path(command[command.index('-output') + 1])
+            shutil.copytree(framework, destination)
+            return prepare.subprocess.CompletedProcess(command, 0)
 
-        with patch.dict(os.environ, SDKROOT='/iphoneos', IPHONEOS_DEPLOYMENT_TARGET='15.0',
-                        DEVELOPER_DIR='/Applications/Xcode.app/Contents/Developer'), \
-                patch.object(prepare.sys, 'platform', 'darwin'), \
-                patch.object(prepare.shutil, 'which', return_value='/tool'), \
-                patch.object(prepare.subprocess, 'run', side_effect=build):
-            result = prepare.build_sdk(source, self.root)
-        self.assertTrue(result.is_relative_to(source))
+        with patch.object(prepare.sys, 'platform', 'darwin'), \
+                patch.object(prepare, 'build_archives', side_effect=self.archive_builder(calls)), \
+                patch.object(prepare.subprocess, 'run', side_effect=package) as run:
+            result = prepare.build_sdk(source, output)
+        self.assertEqual(calls, [('iphoneos', 'iphonesimulator')])
+        run.assert_called_once()
+        self.assertEqual(set(prepare.framework_slices(result)), {'device', 'simulator'})
+
+    def test_production_driver_builds_only_sdk_archives_without_running_probes(self):
+        source = self.root / 'production-source'
+        for name in production.REQUIRED_FILES:
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'production fixture')
+        output = self.root / 'production-output'
+        output.mkdir()
+        commands = []
+
+        def run(command, **options):
+            commands.append(command)
+            self.assertTrue(options['check'])
+            self.assertEqual(options['cwd'], output.resolve())
+            self.assertNotIn('SDKROOT', options['env'])
+            self.assertNotIn('CMAKE_TOOLCHAIN_FILE', options['env'])
+            if command[0] == '/usr/bin/tar':
+                destination = Path(command[command.index('-C') + 1])
+                if destination.name == 'mbedtls-release':
+                    for relative in ('CMakeLists.txt', 'tf-psa-crypto/CMakeLists.txt',
+                                     'framework/CMakeLists.txt',
+                                     'tf-psa-crypto/framework/CMakeLists.txt'):
+                        path = destination / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text('# official dependency fixture', encoding='utf-8')
+            elif command[:2] == ['cmake', '--build'] and '--target' in command:
+                self.assertEqual(command[command.index('--target') + 1],
+                                 'globalsend_apple_archive_inputs')
+                directory = Path(command[2])
+                directory.mkdir(parents=True, exist_ok=True)
+                archives = []
+                for index in range(5):
+                    archive = directory / f'input-{index}.a'
+                    archive.write_bytes(b'!<arch>\nfixture')
+                    archives.append(str(archive))
+                (directory / 'apple-sdk-archives-MinSizeRel.txt').write_text(
+                    '\n'.join(archives), encoding='utf-8')
+            elif command[0] == 'xcrun':
+                flag = '-o' if 'libtool' in command else '-output'
+                product = Path(command[command.index(flag) + 1])
+                product.write_bytes(b'!<arch>\nproduction')
+            return production.subprocess.CompletedProcess(command, 0)
+
+        with patch.dict(os.environ, SDKROOT='/unwanted-sdk',
+                        CMAKE_TOOLCHAIN_FILE='/unwanted-toolchain'), \
+                patch.object(production.subprocess, 'run', side_effect=run):
+            products = production.build_archives(
+                source, output, ('iphoneos', 'iphonesimulator'), io.StringIO())
+        self.assertEqual(set(products), {'iphoneos', 'iphonesimulator'})
+        for product in products.values():
+            self.assertTrue(product.is_relative_to(output.resolve()))
+            self.assertEqual(product.read_bytes(), b'!<arch>\nproduction')
+        configurations = [command for command in commands
+                          if command[0] == 'cmake' and '-S' in command
+                          and command[command.index('-S') + 1] == str(source.resolve() / production.CORE)]
+        self.assertEqual(len(configurations), 3)
+        for command in configurations:
+            self.assertIn('-DGLOBALSEND_BUILD_STATIC_SDK=ON', command)
+            self.assertIn('-DGLOBALSEND_BUILD_TESTS=OFF', command)
+        sdk_builds = [command for command in commands if '--target' in command]
+        self.assertEqual(len(sdk_builds), 3)
+        for command in commands:
+            self.assertIn(command[0], ('/usr/bin/tar', 'cmake', 'xcrun'))
+            self.assertFalse(any('probe' in argument.lower() for argument in command))
+            if command[0] == 'xcrun':
+                self.assertTrue('libtool' in command or 'lipo' in command)
 
     def test_runner_checks_exports_separately_for_each_architecture(self):
         binary = self.root / 'Runner'

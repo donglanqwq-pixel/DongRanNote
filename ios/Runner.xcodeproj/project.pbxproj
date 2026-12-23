@@ -275,9 +275,9 @@
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = ();
-			inputPaths = ("$(PROJECT_DIR)/../tool/prepare_apple_sync.py", "$(PROJECT_DIR)/../third_party/globalsend_sdk/apple/GlobalSend-AppleSDK-source.zip", );
+			inputPaths = ("$(PROJECT_DIR)/../tool/prepare_apple_sync.py", "$(PROJECT_DIR)/../tool/apple_sdk_build.py", "$(PROJECT_DIR)/../third_party/globalsend_sdk/apple/GlobalSend-AppleSDK-source.zip", );
 			name = "Build GlobalSend SDK";
-			outputPaths = ("$(PROJECT_DIR)/../build/apple-sync/iphoneos/libGlobalSendCore.a", "$(PROJECT_DIR)/../build/apple-sync/iphonesimulator/libGlobalSendCore.a", );
+			outputPaths = ("$(PROJECT_DIR)/../build/apple-sync/$(PLATFORM_NAME)/libGlobalSendCore.a", );
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -eu\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"\ncd \"$PROJECT_DIR/..\"\nexport TMPDIR=\"$PWD/build/tool-temp\"\nmkdir -p \"$TMPDIR\"\nexport TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\nexec python3 -B tool/prepare_apple_sync.py --xcode\n";
