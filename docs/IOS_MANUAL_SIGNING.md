@@ -4,10 +4,16 @@
 
 仅仓库所有者可在 GitHub Actions 中手动运行 [未签名 IPA 工作流](../.github/workflows/unsigned-ipa.yml)。选择 **Run workflow** 和要构建的分支。推送、标签、拉取请求以及其他工作流均不会构建 IPA。
 
+工作流使用 macOS 15、Xcode 26.3（17C529）、Flutter 3.50.0、Python 3.12.10、CMake 4.5.1 和 Ninja 1.13.2。找不到指定 Xcode 时，工作流会在下载依赖前停止。构建工具安装在当前任务的虚拟环境中。
+
+Flutter 依赖以 `pubspec.lock` 为准。构建前将 [Swift 依赖锁](../ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved) 同步到 Xcode 工程和工作区两个入口。配置后和编译后都核对实际依赖的提交号。升级插件时，请在 Mac 上确认新的解析结果，连同依赖锁一起提交。
+
 运行成功后，在这次运行的 **Artifacts** 中下载 `dongran-note-ios-unsigned`。
 
 包内的 `DongRanNote-unsigned.ipa` 是 **手动签名输入**，不是已签名安装包；
 不能直接点开安装。解压 artifact 外层 ZIP 后，保留 IPA 原文件。
+
+构建失败时，先看失败步骤的日志，再下载 `dongran-note-ios-diagnostics`（保留 7 天）。`configure.log` 记录 Xcode 配置和依赖解析，`compile.log` 记录 Flutter 与 Xcode 编译，`sdk-build.log` 记录 GlobalSend 原生构建，`package.log` 记录导出与封装检查。只收集已生成的日志，过滤环境变量导出行和常见凭据。若在检出或准备工具前失败，直接查看 Actions 步骤输出。
 
 ## 校验与状态
 
@@ -15,9 +21,7 @@
 Bundle ID、版本和大小。macOS/Linux 可用 `shasum -a 256 -c ...ipa.sha256`
 核对。Windows 可用 `Get-FileHash ...ipa -Algorithm SHA256` 比对。
 
-打包器检查 iPhoneOS 声明、ARM64 Mach-O 头、可执行权限和归档完整性，
-保留包内安全符号链接，拒绝逃逸路径和签名私钥/描述文件。它不替代
-Xcode 构建、代码签名验证、Simulator 测试或真机验收。
+工作流要求 Bundle ID 为 `com.donglan.dongrannote`，版本与构建号取自当前提交的 `pubspec.yaml`。打包前和封装后均核对这些字段、主程序执行权限及每个 Mach-O 切片的真机平台。支持单架构和多切片 ARM64，拒绝混入模拟器。上传前还会检查归档完整性、Flutter 资源和 SDK 导出。
 
 模拟器 XCTest 独立运行。需要验证原生桥时，在 Mac 上执行 `bash tool/verify_ios_native.sh`。
 
@@ -37,14 +41,15 @@ Xcode 构建、代码签名验证、Simulator 测试或真机验收。
 先准备 [Apple SDK 构建工具](SYNC_APPLE_INTEGRATION.md#mac-构建与验收条件)。以下命令也适用于不含 Git 历史的源码包。
 
 ```sh
-flutter pub get
-flutter build ios --release --no-codesign
+flutter pub get --enforce-lockfile
+flutter build ios --release --no-codesign --no-pub
 python3 tool/package_unsigned_ios.py \
   --app build/ios/iphoneos/Runner.app \
+  --expected-bundle-id com.donglan.dongrannote \
+  --expected-version "$(awk '/^version:/ {print $2}' pubspec.yaml)" \
   --output build/ios/DongRanNote-unsigned.ipa
+python3 tool/check_ios_ipa.py build/ios/DongRanNote-unsigned.ipa
 ```
-
-21 项打包器回归使用合成测试夹具，不应被写成 21 项 iOS 真机测试。
 
 模拟器测试仅使用本地 ad-hoc 身份（`-`）启动测试宿主，不使用开发者证书。
 这不改变之前构建的 iPhoneOS release / IPA，它们仍未进行安装用签名。

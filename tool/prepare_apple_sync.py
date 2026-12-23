@@ -223,6 +223,7 @@ def prepare_xcode(output):
                        for p in (bundle, script, script.with_name('apple_sdk_build.py'))],
             'platform': platform,
             'xcode': os.environ.get('XCODE_PRODUCT_BUILD_VERSION'),
+            'tools': os.environ.get('NOTE_IPA_TOOLS_BIN'),
         })
         if (stamp.is_file() and stamp.read_text(encoding='utf-8') == signature
                 and archive.is_file() and archive.stat().st_size):
@@ -245,7 +246,7 @@ def verify_runner(binary):
     architectures = subprocess.run(
         ['xcrun', 'lipo', '-archs', str(binary)], capture_output=True, text=True,
         check=True, timeout=90).stdout.split()
-    if not architectures or any(a not in ('arm64', 'x86_64') for a in architectures):
+    if not architectures or any(a not in ('arm64', 'arm64e', 'x86_64') for a in architectures):
         raise ValueError('Unexpected Runner architecture inventory')
     for arch in architectures:
         result = subprocess.run(

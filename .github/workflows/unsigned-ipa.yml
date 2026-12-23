@@ -13,97 +13,109 @@ concurrency:
 env:
   CI: 'true'
   FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  BUNDLE_ID: com.donglan.dongrannote
 
 jobs:
   unsigned-ipa:
-    # Check both the original requester and the actor requesting a rerun.
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: macos-15
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Use project-local temporary files
-        shell: bash
+      - name: Select Xcode 26.3 (17C529)
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/build/tool-temp"
+          mkdir -p build/tool-temp build/ipa-logs build/unsigned-provenance
           for name in TEMP TMP TMPDIR; do
             echo "$name=$GITHUB_WORKSPACE/build/tool-temp" >> "$GITHUB_ENV"
           done
-      - uses: actions/setup-python@v5
+          for app in /Applications/Xcode_26.3.app /Applications/Xcode_26.3.0.app; do
+            if [[ -d "$app/Contents/Developer" ]]; then
+              export DEVELOPER_DIR="$app/Contents/Developer"
+              break
+            fi
+          done
+          xcodebuild -version | tee build/unsigned-provenance/xcode-version.txt build/ipa-logs/setup.log
+          if ! grep -Fxq 'Xcode 26.3' build/unsigned-provenance/xcode-version.txt ||
+             ! grep -Fxq 'Build version 17C529' build/unsigned-provenance/xcode-version.txt; then
+            echo '::error::This runner does not have the required Xcode 26.3 (17C529).'
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.12'
-      - uses: subosito/flutter-action@v2
+          python-version: '3.12.10'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.50.0'
           channel: stable
           cache: true
-      - name: Select Xcode 26+ for the bundled Apple SDK
-        shell: bash
+      - name: Pin native build tools and record inputs
         run: |
           set -euo pipefail
-          selected_xcode="$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-          versions = []
-          for app in Path('/Applications').glob('Xcode_*.app'):
-              match = re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)', app.stem)
-              if match and int(match[1].split('.')[0]) >= 26:
-                  versions.append((tuple(map(int, match[1].split('.'))), app))
-          if versions:
-              print(f'{max(versions)[1]}/Contents/Developer')
-          PY
-          )"
-          if [[ -n "$selected_xcode" ]]; then
-            export DEVELOPER_DIR="$selected_xcode"
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          fi
-          xcodebuild -version
-          major="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
-          test "$major" -ge 26
-          for tool in cmake ninja tar; do command -v "$tool"; done
-          python3 tool/prepare_apple_sync.py --check-bundle
-      - name: Record source and build toolchain
-        shell: bash
+          exec > >(tee -a build/ipa-logs/setup.log) 2>&1
+          python3 -m venv build/ipa-tools
+          source build/ipa-tools/bin/activate
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps cmake==4.5.1 ninja==1.13.2
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          echo "FLUTTER_XCODE_NOTE_IPA_TOOLS_BIN=$VIRTUAL_ENV/bin" >> "$GITHUB_ENV"
+          { python3 --version; cmake --version; ninja --version; } | tee build/unsigned-provenance/tools.txt
+          git rev-parse HEAD > build/unsigned-provenance/source-commit.txt
+          python3 -B tool/ios_release_inputs.py prepare
+          flutter --version --machine > build/unsigned-provenance/flutter-version.json
+          python3 -B tool/prepare_apple_sync.py --check-bundle
+      - name: Resolve locked Flutter and Swift packages
         run: |
           set -euo pipefail
-          mkdir -p build/ios/unsigned-provenance
-          git rev-parse HEAD > build/ios/unsigned-provenance/source-commit.txt
-          flutter --version --machine > build/ios/unsigned-provenance/flutter-version.json
-          xcodebuild -version > build/ios/unsigned-provenance/xcode-version.txt
-      - name: Resolve Flutter packages
-        run: flutter pub get
+          flutter pub get --enforce-lockfile 2>&1 | tee build/ipa-logs/packages.log
+          flutter build ios --release --no-codesign --no-pub --config-only --verbose > build/ipa-logs/configure.log 2>&1
+          python3 -B tool/ios_release_inputs.py check 2>&1 | tee -a build/ipa-logs/configure.log
       - name: Build iPhoneOS release without signing
-        shell: bash
+        timeout-minutes: 45
         run: |
           set -euo pipefail
-          flutter build ios --release --no-codesign --verbose > build/ios-release.log 2>&1 || {
-            grep -iE 'error:|error \(xcode\)|fatal error|failed to build|build failed' build/ios-release.log | tail -80 || true
-            if [[ -f build/apple-sync/sdk-build.log ]]; then tail -80 build/apple-sync/sdk-build.log; fi
-            exit 1
-          }
-      - name: Package and verify unsigned IPA
-        shell: bash
+          flutter build ios --release --no-codesign --no-pub --verbose > build/ipa-logs/compile.log 2>&1
+          python3 -B tool/ios_release_inputs.py check 2>&1 | tee -a build/ipa-logs/compile.log
+      - name: Verify Runner and packaged IPA
         run: |
           set -euo pipefail
-          python3 tool/prepare_apple_sync.py --verify-runner build/ios/iphoneos/Runner.app/Runner
-          python3 tool/package_unsigned_ios.py --app build/ios/iphoneos/Runner.app --output build/ios/DongRanNote-unsigned.ipa
-          file build/ios/iphoneos/Runner.app/Runner > build/ios/unsigned-provenance/executable-format.txt
+          app=build/ios/iphoneos/Runner.app
+          ipa=build/ios/DongRanNote-unsigned.ipa
+          exec > >(tee build/ipa-logs/package.log) 2>&1
+          python3 -B tool/prepare_apple_sync.py --verify-runner "$app/Runner"
+          python3 -B tool/package_unsigned_ios.py --app "$app" --output "$ipa" \
+            --expected-bundle-id "$BUNDLE_ID" --expected-version "$(cat build/unsigned-provenance/version.txt)"
+          python3 -B tool/check_ios_ipa.py "$ipa" --bundle-id "$BUNDLE_ID" | tee build/unsigned-provenance/ipa-inventory.json
+          file "$app/Runner" > build/unsigned-provenance/executable-format.txt
       - name: Upload unsigned IPA for download
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dongran-note-ios-unsigned
           path: |
             build/ios/DongRanNote-unsigned.ipa
             build/ios/DongRanNote-unsigned.ipa.sha256
             build/ios/DongRanNote-unsigned.ipa.json
-            build/ios/unsigned-provenance/
+            build/unsigned-provenance/
             build/apple-sync/runner-symbols.json
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+      - name: Collect sanitized build logs
+        if: failure()
+        run: python3 -B tool/ios_failure_logs.py
+      - name: Upload failure diagnostics only
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dongran-note-ios-diagnostics
+          path: build/ipa-diagnostics/*.log
+          if-no-files-found: ignore
+          retention-days: 7

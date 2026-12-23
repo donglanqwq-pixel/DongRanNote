@@ -426,7 +426,7 @@ class AppleSyncPreparation(unittest.TestCase):
             self.assertTrue(options['check'])
             self.assertEqual(options['timeout'], 90)
             if command[1] == 'lipo':
-                return prepare.subprocess.CompletedProcess(command, 0, 'arm64 x86_64\n')
+                return prepare.subprocess.CompletedProcess(command, 0, 'arm64 arm64e\n')
             text = '\n'.join('_' + s for s in prepare.REQUIRED_EXPORTS)
             return prepare.subprocess.CompletedProcess(command, 0, text)
 
@@ -435,7 +435,7 @@ class AppleSyncPreparation(unittest.TestCase):
             result = self.command('--verify-runner', binary)
         self.assertTrue(result['exportedSymbolsVerified'])
         self.assertFalse(result['macRuntimeVerified'])
-        self.assertEqual([c[3] for c in calls[1:]], ['arm64', 'x86_64'])
+        self.assertEqual([c[3] for c in calls[1:]], ['arm64', 'arm64e'])
         self.assertFalse((self.root / 'build/apple-sync/NoteSyncSDK.generated.xcconfig').exists())
 
     def test_a_missing_export_in_one_slice_fails_the_runner_check(self):

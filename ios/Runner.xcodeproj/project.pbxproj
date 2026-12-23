@@ -280,7 +280,7 @@
 			outputPaths = ("$(PROJECT_DIR)/../build/apple-sync/$(PLATFORM_NAME)/libGlobalSendCore.a", );
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"\ncd \"$PROJECT_DIR/..\"\nexport TMPDIR=\"$PWD/build/tool-temp\"\nmkdir -p \"$TMPDIR\"\nexport TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\nexec python3 -B tool/prepare_apple_sync.py --xcode\n";
+			shellScript = "set -eu\nexport PATH=\"${NOTE_IPA_TOOLS_BIN:+$NOTE_IPA_TOOLS_BIN:}/opt/homebrew/bin:/usr/local/bin:$PATH\"\ncd \"$PROJECT_DIR/..\"\nexport TMPDIR=\"$PWD/build/tool-temp\"\nmkdir -p \"$TMPDIR\"\nexport TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\nexec python3 -B tool/prepare_apple_sync.py --xcode\n";
 		};
 		73CEAAC94C07000000000002 /* Verify GlobalSend SDK */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -292,7 +292,7 @@
 			outputPaths = ();
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"\ncd \"$PROJECT_DIR/..\"\nexport TMPDIR=\"$PWD/build/tool-temp\"\nmkdir -p \"$TMPDIR\"\nexport TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\nexec python3 -B tool/prepare_apple_sync.py --verify-runner \"$TARGET_BUILD_DIR/$EXECUTABLE_PATH\"\n";
+			shellScript = "set -eu\nexport PATH=\"${NOTE_IPA_TOOLS_BIN:+$NOTE_IPA_TOOLS_BIN:}/opt/homebrew/bin:/usr/local/bin:$PATH\"\ncd \"$PROJECT_DIR/..\"\nexport TMPDIR=\"$PWD/build/tool-temp\"\nmkdir -p \"$TMPDIR\"\nexport TMP=\"$TMPDIR\" TEMP=\"$TMPDIR\"\nexec python3 -B tool/prepare_apple_sync.py --verify-runner \"$TARGET_BUILD_DIR/$EXECUTABLE_PATH\"\n";
 		};
 		3B06AD1E1E4923F5004D2608 /* Thin Binary */ = {
 			isa = PBXShellScriptBuildPhase;
