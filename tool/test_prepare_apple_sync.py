@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import stat
@@ -234,6 +235,15 @@ class AppleSyncPreparation(unittest.TestCase):
                                        str(source / prepare.SDK_SCRIPT)])
             self.assertEqual(options['cwd'], source)
             self.assertTrue(options['check'])
+            env = options['env']
+            self.assertNotIn('SDKROOT', env)
+            self.assertNotIn('IPHONEOS_DEPLOYMENT_TARGET', env)
+            self.assertEqual(env['DEVELOPER_DIR'], '/Applications/Xcode.app/Contents/Developer')
+            host = Path(env['PATH'].split(os.pathsep)[0]) / 'swiftc'
+            script = host.read_bytes()
+            self.assertNotIn(b'\r', script)
+            self.assertIn(b'xcrun --sdk macosx --show-sdk-path', script)
+            self.assertIn(b'xcrun --sdk macosx swiftc -sdk "$sdk" "$@"', script)
             candidate = source / 'artifacts/releases/sdk-candidates/GlobalSend-Apple-fixture'
             candidate.mkdir(parents=True)
             framework = candidate / 'GlobalSendCore.xcframework'
@@ -241,7 +251,9 @@ class AppleSyncPreparation(unittest.TestCase):
             (candidate / 'candidate.json').write_text(json.dumps(dict(framework=str(framework))),
                                                      encoding='utf-8')
 
-        with patch.object(prepare.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, SDKROOT='/iphoneos', IPHONEOS_DEPLOYMENT_TARGET='15.0',
+                        DEVELOPER_DIR='/Applications/Xcode.app/Contents/Developer'), \
+                patch.object(prepare.sys, 'platform', 'darwin'), \
                 patch.object(prepare.shutil, 'which', return_value='/tool'), \
                 patch.object(prepare.subprocess, 'run', side_effect=build):
             result = prepare.build_sdk(source, self.root)

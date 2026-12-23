@@ -78,8 +78,23 @@ jobs:
           xcodebuild -version > build/ios/unsigned-provenance/xcode-version.txt
       - name: Resolve Flutter packages
         run: flutter pub get
+      - name: Build bundled GlobalSend SDK outside the iPhoneOS build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the same cache key as Runner's Build GlobalSend SDK phase.
+          XCODE_PRODUCT_BUILD_VERSION="$(xcodebuild -version | awk '/^Build version / {print $3}')"
+          test -n "$XCODE_PRODUCT_BUILD_VERSION"
+          export XCODE_PRODUCT_BUILD_VERSION
+          python3 -B tool/prepare_apple_sync.py --xcode
       - name: Build iPhoneOS release without signing
-        run: flutter build ios --release --no-codesign
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign --verbose > build/ios-release.log 2>&1 || {
+            grep -iE 'error:|error \(xcode\)|fatal error|failed to build|build failed' build/ios-release.log | tail -80 || true
+            exit 1
+          }
       - name: Package and verify unsigned IPA
         shell: bash
         run: |

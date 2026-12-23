@@ -189,10 +189,24 @@ def build_sdk(source, output):
         'HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'LC_ALL', 'DEVELOPER_DIR',
         'TMPDIR', 'TMP', 'TEMP',
     ) if k in os.environ}
-    with log.open('w', encoding='utf-8') as stream:
-        subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File',
-                        str(source / SDK_SCRIPT)], cwd=source, env=env, stdout=stream,
-                       stderr=subprocess.STDOUT, check=True)
+    # Xcode puts the raw toolchain swiftc ahead of /usr/bin on PATH. The
+    # coordinator probe runs on this Mac and needs the macOS standard library.
+    # Scope the SDK to bare swiftc only: the device and simulator builds use
+    # xcrun --sdk explicitly, and CMake must not inherit a macOS SDKROOT.
+    with tempfile.TemporaryDirectory(dir=output, prefix='host-tools-') as tools:
+        swiftc = Path(tools) / 'swiftc'
+        with swiftc.open('w', encoding='utf-8', newline='\n') as script:
+            script.write(
+                '#!/bin/sh\nset -eu\n'
+                'sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)\n'
+                'exec /usr/bin/xcrun --sdk macosx swiftc -sdk "$sdk" "$@"\n'
+            )
+        swiftc.chmod(0o755)
+        env['PATH'] = os.pathsep.join((tools, env['PATH']))
+        with log.open('w', encoding='utf-8') as stream:
+            subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File',
+                            str(source / SDK_SCRIPT)], cwd=source, env=env, stdout=stream,
+                           stderr=subprocess.STDOUT, check=True)
     candidates = list((source / 'artifacts/releases/sdk-candidates').glob(
         'GlobalSend-Apple-*/candidate.json'))
     if len(candidates) != 1:
