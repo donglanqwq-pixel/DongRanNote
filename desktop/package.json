@@ -1,0 +1,64 @@
+{
+  "name": "dongran-note-desktop",
+  "version": "0.3.1",
+  "private": true,
+  "description": "冬冉Note desktop wrapper for the bundled Flutter Web application",
+  "author": "DongRan Note contributors",
+  "license": "UNLICENSED",
+  "main": "electron/main.cjs",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "prepare:web": "node scripts/prepare-web.mjs",
+    "test": "node --test test/*.test.cjs",
+    "install:runtime": "install-electron",
+    "start": "electron .",
+    "dist:windows": "node scripts/build-windows.mjs",
+    "check:artifacts": "node scripts/check-artifacts.mjs"
+  },
+  "devDependencies": {
+    "electron": "45.3.1",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <11.0.1": "11.0.1"
+  },
+  "build": {
+    "appId": "app.qingjian.notes.desktop",
+    "productName": "冬冉Note",
+    "copyright": "Copyright © 2026 DongRan Note contributors",
+    "directories": { "output": "../build/windows-desktop", "buildResources": "resources" },
+    "files": ["electron/**/*.cjs", "package.json"],
+    "extraResources": [ { "from": "web", "to": "web", "filter": ["**/*"] } ],
+    "asar": true,
+    "afterPack": "scripts/after-pack.cjs",
+    "npmRebuild": false,
+    "electronLanguages": ["zh-CN", "en-US"],
+    "forceCodeSigning": false,
+    "win": {
+      "target": [ { "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] } ],
+      "icon": "resources/icon.ico",
+      "executableName": "QingjianNotes",
+      "requestedExecutionLevel": "asInvoker",
+      "signExecutable": false
+    },
+    "nsis": {
+      "artifactName": "DongRanNote-${version}-windows-x64-setup.${ext}",
+      "script": "resources/installer.nsi",
+      "oneClick": false,
+      "perMachine": false,
+      "packElevateHelper": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": false,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "冬冉Note",
+      "runAfterFinish": false
+    },
+    "portable": {
+      "artifactName": "DongRanNote-${version}-windows-x64-portable.${ext}",
+      "unpackDirName": false,
+      "requestExecutionLevel": "user"
+    }
+  }
+}

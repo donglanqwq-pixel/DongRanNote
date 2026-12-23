@@ -1,0 +1,23 @@
+name: Prepare native test dependency
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dependency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the exact PDFium release used by the locked dependency
+        shell: bash
+        run: |
+          mkdir dependency
+          curl --fail --location --retry 2 --max-time 120 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8125/pdfium-linux-x64.tgz' -o dependency/pdfium-linux-x64.tgz
+          cd dependency
+          sha256sum pdfium-linux-x64.tgz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfium-linux-test-dependency
+          path: dependency/
+          compression-level: 0
+          retention-days: 1

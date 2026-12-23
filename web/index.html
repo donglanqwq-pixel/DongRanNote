@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="description" content="冬冉Note：本地优先的手写笔记，连续纸页，安静书写。支持 PDF、图片与完整备份。">
+  <meta name="theme-color" content="#59545e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="冬冉Note">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="manifest" href="manifest.json">
+  <title>冬冉Note · 留下思考的痕迹</title>
+  <style>
+    :root { color-scheme:light dark; --paper:#f7f5f1; --ink:#29282d; --muted:#716a77; --note-glass:#1c1c1e9e; --note-glass-border:#ffffff40; }
+    * { box-sizing:border-box; }
+    html,body { margin:0; width:100%; height:100%; background:var(--paper); }
+    #loading { position:fixed; inset:0; z-index:2147483647; background:var(--paper);
+      min-height:100%; min-height:100dvh; display:grid; place-content:center;
+      padding:32px max(24px,env(safe-area-inset-left)); color:var(--ink);
+      font:15px system-ui,-apple-system,sans-serif; text-align:center; gap:14px;
+      transition:opacity .2s ease; }
+    #loading img { margin:0 auto 6px; border-radius:18px; animation:arrive .45s ease both; }
+    #loading strong { font-size:25px; font-weight:600; letter-spacing:.04em; }
+    #loading small { color:var(--muted); line-height:1.8; max-width:360px; }
+    #loading .line { height:2px; width:64px; margin:8px auto; background:#d4cfd7; border-radius:2px; overflow:hidden; }
+    #loading .line::after { content:""; display:block; width:32px; height:100%; background:#59545e;
+      animation:loading 1.5s ease-in-out infinite; }
+    #loading button { margin:auto; padding:10px 20px; border:1px solid #bdb7c2; border-radius:12px;
+      background:transparent; color:inherit; font:inherit; cursor:pointer; }
+    #loading [hidden] { display:none; }
+    #loading.failed .line { display:none; }
+    @keyframes loading { from { transform:translateX(-32px); } to { transform:translateX(64px); } }
+    @keyframes arrive { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:translateY(0); } }
+    @media (prefers-color-scheme:dark) { :root { --paper:#1c1b1e; --ink:#eeecef; --muted:#c7c3ca; --note-glass:#2c2e36b8; --note-glass-border:#ffffff33; } }
+    :root[data-note-theme="light"] { --note-glass:#1c1c1e9e; --note-glass-border:#ffffff40; }
+    :root[data-note-theme="dark"] { --note-glass:#2c2e36b8; --note-glass-border:#ffffff33; }
+    #note-update { position:fixed; inset:auto max(12px,env(safe-area-inset-right))
+        calc(16px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+      width:auto; max-width:390px; max-height:calc(100dvh - 48px); overflow:auto;
+      margin:0 auto; z-index:2147483647; padding:16px; border:1px solid var(--note-glass-border);
+      border-radius:14px; background:var(--note-glass); color:#fff;
+      font:14px/1.5 system-ui,-apple-system,sans-serif;
+      -webkit-backdrop-filter:blur(30px); backdrop-filter:blur(30px); }
+    #note-update { opacity:0; transform:translateY(8px);
+      transition:opacity .18s ease-in-out, transform .18s ease-in-out; }
+    #note-update[open].visible { opacity:1; transform:translateY(0); }
+    #note-update.closing { pointer-events:none; }
+    #note-update:not([open]) { display:none; }
+    #note-update::backdrop { background:#11131940; }
+    #note-update [hidden] { display:none; }
+    .note-update-status { display:flex; align-items:flex-start; gap:12px; }
+    .note-update-status svg { width:20px; height:20px; flex:none; margin-top:2px; color:#bfdbfe; }
+    #note-update-title { margin:0; font-size:16px; font-weight:600; outline:none; }
+    #note-update-message { margin:4px 0 0; color:#e2e4ea; overflow-wrap:anywhere; }
+    #note-update-actions { display:flex; flex-wrap:wrap; justify-content:flex-end;
+      align-items:center; gap:8px; margin-top:12px; }
+    #note-update button { min-height:44px; max-width:100%; padding:8px 14px;
+      border:0; border-radius:8px; color:inherit; background:transparent;
+      font:inherit; font-weight:600; cursor:pointer; }
+    #note-update button:hover { background:#ffffff1f; }
+    #note-update button:active { background:#ffffff33; }
+    #note-update button:focus-visible { outline:2px solid #c2dcff; outline-offset:2px; }
+    #note-update #note-update-apply { background:#bfdbfe; color:#182639; }
+    #note-update #note-update-apply:hover { background:#d1e5ff; }
+    #note-update #note-update-apply:active { background:#a7cafa; }
+    #note-update-progress { height:3px; margin-top:14px; border-radius:2px;
+      background:#ffffff25; overflow:hidden; }
+    #note-update-progress::before { content:""; display:block; width:36%; height:100%;
+      background:#93c5fd; border-radius:inherit; animation:note-update-slide 1.35s ease-in-out infinite; }
+    @keyframes note-update-slide { from { transform:translateX(-100%); } to { transform:translateX(280%); } }
+  </style>
+</head>
+<body>
+  <div id="loading" role="status" aria-live="polite">
+    <img src="icons/Icon-192.png" width="68" height="68" alt="">
+    <strong>冬冉Note</strong>
+    <small id="loading-message">正在打开本地笔记库…</small>
+    <div class="line" aria-hidden="true"></div>
+    <button id="loading-retry" type="button" hidden>重新加载</button>
+  </div>
+  <dialog id="note-update" aria-labelledby="note-update-title" aria-describedby="note-update-message">
+    <div class="note-update-status" role="status">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>
+      </svg>
+      <div><h2 id="note-update-title" tabindex="-1"></h2><p id="note-update-message"></p></div>
+    </div>
+    <div id="note-update-progress" aria-hidden="true" hidden></div>
+    <div id="note-update-actions">
+      <button id="note-update-later" type="button">稍后</button>
+      <button id="note-update-apply" type="button">保存并更新</button>
+    </div>
+  </dialog>
+  <noscript>请启用 JavaScript 以打开冬冉Note。笔记存放在本机浏览器中，请定期导出备份。</noscript>
+  <script src="app_updates.js"></script>
+  <script src="app_startup.js"></script>
+  <script id="note-bootstrap" src="flutter_bootstrap.js" async></script>
+</body>
+</html>

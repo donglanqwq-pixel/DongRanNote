@@ -1,0 +1,232 @@
+// Private source data stays in an external, ignored input artifact.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:lightweight_notes/core/geometry.dart';
+import 'package:lightweight_notes/core/ink.dart';
+import 'package:lightweight_notes/core/models.dart';
+import 'package:lightweight_notes/core/scribble.dart';
+import 'package:lightweight_notes/core/scribble_contact.dart';
+
+import 'package:lightweight_notes/core/scribble_eraser.dart' as candidate;
+
+import 'baseline_eraser.dart' as baseline;
+
+Map<String, dynamic> geometry(NoteObject o) {
+  final points = [
+    for (final s in inkDisplaySamples(o)) objectToPage(o, s.point.offset),
+  ];
+  var length = 0.0;
+  for (var i = 1; i < points.length; i++) {
+    length += (points[i] - points[i - 1]).distance;
+  }
+  final b = objectBounds(o);
+  return {
+    'length': length,
+    'bounds': [b.left, b.top, b.right, b.bottom],
+    'points': [
+      for (final p in points) [p.dx, p.dy],
+    ],
+  };
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('p1 strict per-unit and per-object real executor comparison', () {
+    const input = String.fromEnvironment('RANGE_INPUT');
+    const output = String.fromEnvironment('RANGE_OUTPUT');
+    expect(File(output).existsSync(), isFalse);
+    final data = jsonDecode(
+      utf8.decode(gzip.decode(File(input).readAsBytesSync())),
+    ) as Map;
+    final model = ScribbleEraseRecognizer.load(
+      File('assets/models/model_config.json').readAsStringSync(),
+    );
+    final pages = {
+      for (final e in (data['pages'] as Map).entries)
+        e.key as String: [
+          for (final o in e.value['objects']) NoteObject.fromJson(o),
+        ],
+    };
+    final units = <Map<String, dynamic>>[];
+    final originalGeometry = <String, dynamic>{};
+    for (final u in data['units']) {
+      final pageIds = {for (final f in u['fragments']) f['page_id'] as String};
+      final original = {for (final pid in pageIds) pid: pages[pid]!};
+      final baselinePages = {
+        for (final p in original.entries) p.key: List<NoteObject>.of(p.value),
+      };
+      final candidatePages = {
+        for (final p in original.entries) p.key: List<NoteObject>.of(p.value),
+      };
+      final origins = {
+        for (final list in original.values)
+          for (final o in list) o.id: o.id,
+      };
+      final oldOrigins = Map<String, String>.of(origins),
+          newOrigins = Map<String, String>.of(origins);
+      var gate = false, oldAborts = 0, newAborts = 0;
+      final fragments = <Map<String, dynamic>>[];
+      void apply(
+        Map<String, List<NoteObject>> state,
+        Map<String, String> ids,
+        String pid,
+        InkEraseResult result,
+      ) {
+        String? parent;
+        for (final o in result.objects) {
+          if (ids.containsKey(o.id)) {
+            parent = ids[o.id];
+          }
+          expect(parent, isNotNull);
+          ids[o.id] = parent!;
+        }
+        state[pid] = result.objects;
+      }
+
+      final grouped =
+          u['identity'] == 'user_confirmed_per_scope' &&
+          u['fragments'].length > 1;
+      if (grouped) {
+        for (final pid in pageIds) {
+          final fragments = <List<Offset>>[
+            for (final f in u['fragments'])
+              if (f['page_id']==pid)
+                [for (final p in f['points'])
+                  Offset((p[0] as num).toDouble(), (p[1] as num).toDouble())],
+          ];
+          final page=data['pages'][pid];
+          final fresh=candidate.erasePageScribbleInk(candidatePages[pid]!,fragments,Size(page['width']*1.0,page['height']*1.0));
+          newAborts += fresh.aborted ? 1 : 0;
+          apply(candidatePages, newOrigins, pid, fresh);
+        }
+      }
+      for (final f in u['fragments']) {
+        final pid = f['page_id'] as String;
+        final pts = [
+          for (final p in f['points'])
+            Offset((p[0] as num).toDouble(), (p[1] as num).toDouble()),
+        ];
+        final p = data['pages'][pid];
+        final contact = ScribbleContactPage(
+          clip: Rect.fromLTWH(0, 0, p['width'] * 1.0, p['height'] * 1.0),
+          fragments: [pts],
+          objects: original[pid]!,
+        );
+        final classified = model.classify(
+          pts,
+          hasInkTargets: f['target'],
+          durationMs: f['ms'] * 1.0,
+          sensitivity: ScribbleSensitivity.standard,
+          hasOpposingInkContact: (axis) =>
+              hasOpposingScribbleInkContact([contact], axis),
+        );
+        gate = gate || classified.isErase;
+        final old = baseline.eraseScribbleInk(baselinePages[pid]!, pts);
+        final fresh = grouped
+            ? InkEraseResult(
+                candidatePages[pid]!,
+                changed: false,
+                affectedStrokes: 0, candidateCount: 0,
+              )
+            : candidate.eraseScribbleInk(candidatePages[pid]!, pts);
+        oldAborts += old.aborted ? 1 : 0;
+        newAborts += fresh.aborted ? 1 : 0;
+        apply(baselinePages, oldOrigins, pid, old);
+        apply(candidatePages, newOrigins, pid, fresh);
+        fragments.add({
+          'page_id': pid,
+          'point_count': pts.length,
+          'standard_gate': classified.isErase,
+          'reason': classified.reason,
+          'baseline_aborted': old.aborted,
+          'candidate_aborted': grouped ? null : fresh.aborted,
+        });
+      }
+      final objects = <Map<String, dynamic>>[];
+      for (final entry in original.entries) {
+        final pid = entry.key;
+        final scopes = {
+          for (final a in u['associations'])
+            if (a['page_id'] == pid) a['scope_id'],
+        };
+        for (final o in entry.value) {
+          final truth = data['pages'][pid]['truths'][o.id];
+          var label = truth['truth'] as String;
+          if (label == 'delete_whole' || label == 'delete_inside_only') {
+            if (!(truth['scope_ids'] as List).any(scopes.contains)) {
+              label = 'outside_current_scope';
+            } else if (u['scope_state'] == 'multiple_scope_unresolved') {
+              label = 'association_unresolved';
+            }
+          }
+          Map<String, dynamic> outcome(
+            Map<String, List<NoteObject>> state,
+            Map<String, String> ids,
+          ) {
+            final left = state[pid]!.where((x) => ids[x.id] == o.id).toList();
+            final unchanged = left.length == 1 && identical(left.single, o);
+            return {
+              'status': left.isEmpty
+                  ? 'full'
+                  : unchanged
+                  ? 'unchanged'
+                  : 'partial',
+              'remaining_count': left.length,
+              'remaining_fragments': unchanged
+                  ? <dynamic>[]
+                  : [for (final x in left) geometry(x)],
+            };
+          }
+
+          objects.add({
+            'object_id': o.id,
+            'page_id': pid,
+            'truth': label,
+            'reference': truth,
+            'geometry_key': '$pid:${o.id}',
+            'baseline': outcome(baselinePages, oldOrigins),
+            'candidate': outcome(candidatePages, newOrigins),
+          });
+          originalGeometry.putIfAbsent('$pid:${o.id}', () => geometry(o));
+        }
+      }
+      units.add({
+        'id': u['id'],
+        'group': u['group'],
+        'identity': u['identity'],
+        'source_rows': u['source_rows'],
+        'scope_state': u['scope_state'],
+        'associations': u['associations'],
+        'gate_standard': gate,
+        'forced_executor': true,
+        'candidate_execution_mode': grouped
+            ? 'same_action_page_regions'
+            : 'observed_fragment',
+        'baseline_aborts': oldAborts,
+        'candidate_aborts': newAborts,
+        'fragments': fragments,
+        'objects': objects,
+      });
+    }
+    File(output).writeAsBytesSync(
+      gzip.encode(
+        utf8.encode(
+          jsonEncode({
+            'policy': data['policy'],
+            'source': data['source'],
+            'original_geometry': originalGeometry,
+            'units': units,
+          }),
+        ),
+      ),
+    );
+    print(
+      'Evaluated ${units.length} independent p1 units; gate and forced execution remain separate.',
+    );
+  }, timeout: const Timeout(Duration(minutes: 10)));
+}
+
+

@@ -1,0 +1,7 @@
+// Known before the first Xcode build; no generated include to miss.
+NOTE_SYNC_SDK_ARCHIVE = $(PROJECT_DIR)/../build/apple-sync/$(PLATFORM_NAME)/libGlobalSendCore.a
+OTHER_LDFLAGS = $(inherited) -Xlinker -force_load -Xlinker "$(NOTE_SYNC_SDK_ARCHIVE)" -Xlinker -export_dynamic -framework Network -framework Security -framework CoreFoundation -lc++ -lobjc
+// Keep public C entry points reachable from DynamicLibrary.process() and dlsym.
+ENABLE_DEBUG_DYLIB = NO
+DEAD_CODE_STRIPPING = NO
+STRIP_STYLE = non-global

@@ -1,0 +1,102 @@
+name: Build unsigned IPA (manual only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  unsigned-ipa:
+    # Check both the original requester and the actor requesting a rerun.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use project-local temporary files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/build/tool-temp"
+          for name in TEMP TMP TMPDIR; do
+            echo "$name=$GITHUB_WORKSPACE/build/tool-temp" >> "$GITHUB_ENV"
+          done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - name: Select Xcode 26+ for the bundled Apple SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          selected_xcode="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          versions = []
+          for app in Path('/Applications').glob('Xcode_*.app'):
+              match = re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)', app.stem)
+              if match and int(match[1].split('.')[0]) >= 26:
+                  versions.append((tuple(map(int, match[1].split('.'))), app))
+          if versions:
+              print(f'{max(versions)[1]}/Contents/Developer')
+          PY
+          )"
+          if [[ -n "$selected_xcode" ]]; then
+            export DEVELOPER_DIR="$selected_xcode"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          major="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
+          test "$major" -ge 26
+          for tool in cmake ninja pwsh; do command -v "$tool"; done
+          python3 tool/prepare_apple_sync.py --check-bundle
+      - name: Record source and build toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios/unsigned-provenance
+          git rev-parse HEAD > build/ios/unsigned-provenance/source-commit.txt
+          flutter --version --machine > build/ios/unsigned-provenance/flutter-version.json
+          xcodebuild -version > build/ios/unsigned-provenance/xcode-version.txt
+      - name: Resolve Flutter packages
+        run: flutter pub get
+      - name: Build iPhoneOS release without signing
+        run: flutter build ios --release --no-codesign
+      - name: Package and verify unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tool/prepare_apple_sync.py --verify-runner build/ios/iphoneos/Runner.app/Runner
+          python3 tool/package_unsigned_ios.py --app build/ios/iphoneos/Runner.app --output build/ios/DongRanNote-unsigned.ipa
+          file build/ios/iphoneos/Runner.app/Runner > build/ios/unsigned-provenance/executable-format.txt
+      - name: Upload unsigned IPA for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: dongran-note-ios-unsigned
+          path: |
+            build/ios/DongRanNote-unsigned.ipa
+            build/ios/DongRanNote-unsigned.ipa.sha256
+            build/ios/DongRanNote-unsigned.ipa.json
+            build/ios/unsigned-provenance/
+            build/apple-sync/runner-symbols.json
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

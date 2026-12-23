@@ -1,0 +1,67 @@
+name: Split verification toolchain
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Completed Prepare offline Flutter verification toolchain run ID (artifact must still exist)'
+        type: string
+        required: true
+permissions:
+  actions: read
+  contents: read
+jobs:
+  split:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flutter-offline-toolchain
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: offline
+      - name: Verify and split without modifying tools
+        shell: bash
+        run: |
+          cd offline
+          sha256sum -c SHA256SUMS.txt
+          tar -cf ../offline-tools.tar .
+          cd ..
+          mkdir parts
+          split -b 400M -d -a 2 offline-tools.tar parts/toolchain.part-
+          sha256sum parts/* > parts/SHA256SUMS.parts.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-part-00
+          path: parts/toolchain.part-00
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-part-01
+          path: parts/toolchain.part-01
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-part-02
+          path: parts/toolchain.part-02
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-part-03
+          path: parts/toolchain.part-03
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-part-04
+          path: parts/toolchain.part-04
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-checksums
+          path: parts/SHA256SUMS.parts.txt
+          retention-days: 1

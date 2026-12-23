@@ -1,0 +1,18 @@
+include: package:flutter_lints/flutter.yaml
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - web/**
+    - linux/**
+    # Private dataset archives carry frozen comparison sources, not app code.
+    - ml_workspace/datasets/raw/**
+    - ml_workspace/datasets/processed/**
+    - ml_workspace/datasets/labels/**
+    # Preserve the generated upstream icon table without applying app lints.
+    - third_party/lucide_icons_flutter/lib/lucide_icons.dart
+    - windows/**
+linter:
+  rules:
+    avoid_print: false

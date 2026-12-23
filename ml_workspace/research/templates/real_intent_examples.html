@@ -1,0 +1,235 @@
+<div id="dn-real-intent">
+  <div class="viz-controls">
+    <label class="form-label" for="dn-real-case">真实笔迹
+      <select class="form-select" id="dn-real-case"></select>
+    </label>
+    <label class="form-check form-switch">
+      <input class="form-check-input" id="dn-real-result" type="checkbox" checked>
+      <span class="form-check-label">回放删除结果</span>
+    </label>
+  </div>
+  <div class="dn-real-summary" aria-live="polite">
+    <h3 id="dn-real-title"></h3>
+    <div class="viz-row"><span id="dn-real-label"></span><span id="dn-real-verdict"></span></div>
+  </div>
+  <div class="dn-real-score">
+    <div class="dn-real-score-label"><span>整笔模型得分 <output class="tabular-nums" id="dn-real-score"></output></span><span class="text-small text-muted">固定门槛 0.487230</span></div>
+    <div class="dn-real-meter" role="img" id="dn-real-meter"><div id="dn-real-fill"></div><div class="dn-real-threshold"></div></div>
+    <div class="dn-real-scale text-small text-muted"><span>0</span><span>1</span></div>
+  </div>
+  <svg id="dn-real-drawing" viewBox="0 0 640 300" role="img" aria-labelledby="dn-real-svg-title dn-real-svg-desc">
+    <title id="dn-real-svg-title">真实轨迹及落笔前正文</title>
+    <desc id="dn-real-svg-desc">蓝色为已有正文，橙色为本例真实轨迹。删除结果开启后，真实被删部分与删除轨迹同步淡出，保留部分不动。得分始终来自完整原始输入。</desc>
+    <g id="dn-real-stage"></g>
+  </svg>
+  <div class="viz-row text-small dn-real-legend"><span><span class="dn-real-body-key"></span>落笔前正文</span><span><span class="dn-real-trace-key"></span>本例轨迹</span></div>
+  <div class="dn-real-playback">
+    <button type="button" class="btn btn-primary" id="dn-real-play">重播</button>
+    <div class="dn-real-seek">
+      <label class="dn-real-score-label text-small" for="dn-real-progress">等弧长慢放 <output class="tabular-nums" id="dn-real-progress-label">100%</output></label>
+      <input type="range" class="form-range" id="dn-real-progress" min="0" max="1000" step="1" value="1000">
+    </div>
+  </div>
+  <div id="dn-real-detail" class="text-small" aria-live="polite"></div>
+  <details>
+    <summary class="cursor-interaction">本例的 12 项特征</summary>
+    <table class="table table-sm"><thead><tr><th scope="col">特征</th><th scope="col" class="text-end">实际值</th></tr></thead><tbody id="dn-real-features"></tbody></table>
+  </details>
+  <div class="text-small text-muted">ExtraTrees · 450 棵树 · 12 项特征 · 普通档</div>
+</div>
+<style>
+  #dn-real-intent { display:grid; gap:var(--font-size-base); }
+  #dn-real-intent .dn-real-summary { display:grid; gap:calc(var(--font-size-base)*.3); }
+  #dn-real-intent .dn-real-score { display:grid; gap:calc(var(--font-size-base)*.35); }
+  #dn-real-intent .dn-real-score-label { display:flex; justify-content:space-between; align-items:center; gap:calc(var(--font-size-base)*.5); flex-wrap:wrap; }
+  #dn-real-intent .dn-real-meter { height:10px; position:relative; background:color-mix(in srgb,var(--foreground) 8%,transparent); }
+  #dn-real-intent #dn-real-fill { height:100%; width:0; background:var(--viz-series-1); }
+  #dn-real-intent .dn-real-threshold { position:absolute; left:48.72295544455185%; top:-3px; bottom:-3px; width:2px; background:var(--foreground); }
+  #dn-real-intent .dn-real-scale { display:flex; justify-content:space-between; }
+  #dn-real-intent #dn-real-drawing { width:100%; height:300px; display:block; overflow:hidden; }
+  #dn-real-intent .dn-real-body { fill:none; stroke:var(--blue); stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
+  #dn-real-intent .dn-real-trace { fill:none; stroke:var(--orange); stroke-width:3; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
+  #dn-real-intent .dn-real-tip { fill:var(--orange); }
+  #dn-real-intent .dn-real-legend > span { display:inline-flex; align-items:center; gap:calc(var(--font-size-base)*.4); }
+  #dn-real-intent .dn-real-body-key, #dn-real-intent .dn-real-trace-key { display:inline-block; width:20px; height:3px; background:var(--blue); }
+  #dn-real-intent .dn-real-trace-key { background:var(--orange); }
+  #dn-real-intent .dn-real-playback { display:flex; align-items:center; gap:var(--font-size-base); }
+  #dn-real-intent .dn-real-seek { flex:1; min-width:0; display:grid; gap:calc(var(--font-size-base)*.2); }
+  #dn-real-intent #dn-real-detail { overflow-wrap:anywhere; }
+  #dn-real-intent details > table { margin-top:calc(var(--font-size-base)*.5); }
+  @media(max-width:480px) { #dn-real-intent #dn-real-drawing { height:240px; } }
+  @media(prefers-reduced-motion:reduce) { #dn-real-intent #dn-real-fill { transition:none; } }
+</style>
+<script type="application/json" id="dn-real-data">__REAL_DATA__</script>
+<script>
+(() => {
+  const root=document.getElementById('dn-real-intent');
+  const get=id=>root.querySelector('#'+id);
+  const dataset=JSON.parse(document.getElementById('dn-real-data').textContent);
+  const examples=dataset.examples;
+  const selector=get('dn-real-case'), stage=get('dn-real-stage');
+  const slider=get('dn-real-progress'), play=get('dn-real-play');
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  const namespace='http://www.w3.org/2000/svg', duration=5000;
+  const featureNames=['明显折返次数','路长／跨度','轨迹回访比例','首尾距离／路长','累计转向／π','空间分布次轴／主轴',
+    '同一正文最大穿越次数','多次穿越正文比例','冗余穿越比例','至少四次穿越的正文数','穿越位置离散度','穿越中心偏移'];
+  const resultToggle=get('dn-real-result');
+  let index=Math.min(7,examples.length-1), progress=0, playing=false, animation=0, currentLayer, trace, tip, affectedBefore, affectedAfter;
+  let cumulative=[], total=0;
+  let layerNumber=0, currentMaskId='';
+  const make=(name,attributes={})=>{
+    const node=document.createElementNS(namespace,name);
+    Object.entries(attributes).forEach(([key,value])=>node.setAttribute(key,String(value)));
+    return node;
+  };
+  const pathData=points=>points.map((p,i)=>(i?'L':'M')+p[0]+','+p[1]).join(' ');
+  const save=()=>{
+    if(window.openai?.setWidgetState) window.openai.setWidgetState({
+      modelContent:{sampleId:examples[index].id,referenceLabel:examples[index].label,score:examples[index].score,prediction:examples[index].prediction},
+      privateContent:{index,progress,showResult:resultToggle.checked}
+    }).catch(()=>{});
+  };
+  function prefix(points,fraction){
+    if(fraction>=1) return points;
+    const distance=total*fraction, result=[points[0]];
+    for(let i=1;i<points.length;i++){
+      if(cumulative[i]<=distance) result.push(points[i]);
+      else {
+        const length=cumulative[i]-cumulative[i-1];
+        const part=length ? (distance-cumulative[i-1])/length : 0;
+        result.push([points[i-1][0]+(points[i][0]-points[i-1][0])*part,
+          points[i-1][1]+(points[i][1]-points[i-1][1])*part]);
+        break;
+      }
+    }
+    return result;
+  }
+  function updateProgress(){
+    if(trace){
+      // Timeline input takes ownership from any in-flight result-toggle fade.
+      [affectedBefore,affectedAfter,trace].forEach(node=>node.getAnimations().forEach(animation=>animation.cancel()));
+      const sample=examples[index];
+      const hasOutcome=!!sample.outcome_counts && resultToggle.checked;
+      const visible=prefix(sample.trace,hasOutcome?Math.min(1,progress/.8):progress);
+      trace.setAttribute('d',pathData(visible));
+      const fade=hasOutcome?(progress>=1?1:Math.max(0,(progress-.8)/.2)):0;
+      affectedBefore.setAttribute('opacity',String(.65*(1-fade)));
+      const hasRetainedParts=!!sample.affected_after?.length;
+      // Surviving fragments are drawn once at fixed alpha, even during toggles.
+      affectedAfter.setAttribute('opacity',hasRetainedParts?'.65':'0');
+      if(hasRetainedParts)affectedBefore.setAttribute('mask','url(#'+currentMaskId+')');
+      else affectedBefore.removeAttribute('mask');
+      trace.setAttribute('opacity',String(1-fade));
+      const last=visible[visible.length-1];
+      tip.setAttribute('cx',last[0]);tip.setAttribute('cy',last[1]);
+      tip.setAttribute('opacity',progress>0 && progress<(hasOutcome ? .8 : 1) ? '1' : '0');
+    }
+    slider.value=Math.round(progress*1000);
+    get('dn-real-progress-label').textContent=Math.round(progress*100)+'%';
+    play.textContent=playing?'暂停':progress>=1?'重播':'播放';
+  }
+  function stop(){cancelAnimationFrame(animation);playing=false;updateProgress();}
+  function choose(next,animate=true,at=null){
+    stop();index=next;selector.value=String(index);
+    const sample=examples[index];
+    progress=at??(sample.outcome_counts ? .8 : 1);
+    get('dn-real-title').textContent=sample.title+' · 第 '+sample.page+' 页'+(sample.diagnostic_partial?' · 局删案例':'');
+    get('dn-real-title').setAttribute('data-tooltip',sample.id);
+    get('dn-real-label').textContent='原标注：'+(sample.label?'删除笔迹':'普通书写');
+    const incorrect=Number(sample.prediction)!==sample.label;
+    const verdict=get('dn-real-verdict');
+    verdict.textContent='应用判定：'+(sample.prediction?'删除意图':'保留笔迹')+(incorrect?'（误判）':'');
+    verdict.classList.toggle('text-destructive',incorrect);
+    const output=get('dn-real-score');output.textContent=sample.score.toFixed(6);
+    output.setAttribute('data-tooltip',String(sample.score));
+    const fill=get('dn-real-fill'), oldWidth=fill.style.width||'0%';
+    fill.getAnimations().forEach(animation=>animation.cancel());
+    fill.style.width=(sample.score*100)+'%';
+    if(animate&&!reduced.matches)fill.animate([{width:oldWidth},{width:fill.style.width}],{duration:280,easing:'ease-out'});
+    get('dn-real-meter').setAttribute('aria-label','完整模型得分 '+sample.score+'，固定阈值 '+dataset.threshold);
+    const counts=sample.outcome_counts;
+    get('dn-real-detail').textContent=sample.group+' · '+(sample.label?'删除标注':'普通书写')+
+      (sample.label?'':' '+sample.id)+(counts?' · 整删 '+(counts.full||0)+' 笔 · 局删 '+(counts.partial||0)+' 笔 · 保留 '+(counts.unchanged||0)+' 笔':'')+
+      (incorrect?' · 本例触发识别，但执行回放未修改已有正文。':'');
+    const table=get('dn-real-features');table.replaceChildren();
+    sample.features.forEach((value,i)=>{
+      const row=document.createElement('tr'), label=document.createElement('th'), cell=document.createElement('td');
+      label.scope='row';label.textContent=featureNames[i];
+      cell.className='text-end tabular-nums';cell.textContent=value===null?'缺失':Number.isInteger(value)?String(value):value.toFixed(6);
+      row.append(label,cell);table.append(row);
+    });
+    const old=currentLayer;
+    // Cancel old transitions before replacing layers during rapid selection.
+    stage.querySelectorAll('g').forEach(layer=>layer.getAnimations().forEach(a=>a.cancel()));
+    stage.replaceChildren();
+    currentLayer=make('g');
+    currentMaskId='dn-real-retain-mask-'+(++layerNumber);
+    const definitions=make('defs');
+    // White/black are luminance-mask arithmetic, never visible chart colors.
+    const retainMask=make('mask',{id:currentMaskId,maskUnits:'userSpaceOnUse',x:0,y:0,width:640,height:300});
+    retainMask.append(make('rect',{x:0,y:0,width:640,height:300,fill:'white'}),
+      make('path',{d:(sample.affected_after||[]).map(pathData).join(' '),fill:'none',stroke:'black','stroke-width':3.6,'stroke-linecap':'round','stroke-linejoin':'round','vector-effect':'non-scaling-stroke'}));
+    definitions.append(retainMask);
+    const body=make('path',{class:'dn-real-body',opacity:.65,d:sample.body.map(pathData).join(' ')});
+    affectedBefore=make('path',{class:'dn-real-body',d:(sample.affected_before||[]).map(pathData).join(' ')});
+    affectedAfter=make('path',{class:'dn-real-body',d:(sample.affected_after||[]).map(pathData).join(' ')});
+    trace=make('path',{class:'dn-real-trace'});tip=make('circle',{class:'dn-real-tip',r:3});
+    currentLayer.append(definitions,body,affectedBefore,affectedAfter,trace,tip);stage.append(currentLayer);
+    cumulative=[0];total=0;
+    sample.trace.slice(1).forEach((p,i)=>{total+=Math.hypot(p[0]-sample.trace[i][0],p[1]-sample.trace[i][1]);cumulative.push(total);});
+    updateProgress();
+    get('dn-real-drawing').setAttribute('aria-label',sample.title+'第'+sample.page+'页，'+
+      (sample.label?'删除':'普通书写')+'真实笔迹，模型得分'+sample.score.toFixed(6)+'，'+verdict.textContent);
+    if(animate && !reduced.matches && old){
+      old.setAttribute('aria-hidden','true');stage.insertBefore(old,currentLayer);
+      old.animate([{opacity:1,transform:'translateY(0px)'},{opacity:0,transform:'translateY(-8px)'}],{duration:220,easing:'ease-out'}).finished.then(()=>old.remove()).catch(()=>old.remove());
+      currentLayer.animate([{opacity:0,transform:'translateY(8px)'},{opacity:1,transform:'translateY(0px)'}],{duration:260,easing:'ease-out'});
+    }
+  }
+  for(const label of [0,1]){
+    const group=document.createElement('optgroup');group.label=label?'删除笔迹 · 含真实局删案例':'普通书写 · 含一例误判';
+    examples.forEach((sample,i)=>{
+      if(sample.label!==label)return;
+      const option=document.createElement('option');option.value=String(i);
+      option.textContent=sample.group+' · '+sample.title+((sample.prediction?1:0)!==sample.label?' · 误判':'')+(sample.diagnostic_partial?' · 局删案例':'');group.append(option);
+    });selector.append(group);
+  }
+  selector.addEventListener('change',()=>{choose(Number(selector.value));save();});
+  resultToggle.addEventListener('change',()=>{
+    const nodes=[affectedBefore,affectedAfter,trace];
+    const old=nodes.map(node=>Number(getComputedStyle(node).opacity));
+    stop();
+    updateProgress();
+    if(!reduced.matches)nodes.forEach((node,i)=>{
+      node.getAnimations().forEach(animation=>animation.cancel());
+      node.animate([{opacity:old[i]},{opacity:Number(node.getAttribute('opacity')||0)}],{duration:220,easing:'ease-out'});
+    });
+    save();
+  });
+  slider.addEventListener('input',()=>{const requested=Number(slider.value)/1000;stop();progress=requested;updateProgress();});
+  slider.addEventListener('change',save);
+  play.addEventListener('click',()=>{
+    if(playing){stop();save();return;}
+    if(reduced.matches){progress=1;updateProgress();save();return;}
+    if(progress>=1)progress=0;
+    const initial=progress, start=performance.now();playing=true;updateProgress();
+    const step=now=>{
+      progress=Math.min(1,initial+(now-start)/duration);updateProgress();
+      if(progress<1) animation=requestAnimationFrame(step);
+      else {playing=false;updateProgress();save();}
+    };animation=requestAnimationFrame(step);
+  });
+  reduced.addEventListener('change',()=>{if(reduced.matches)stop();});
+  const applyState=state=>{
+    const saved=state?.privateContent;
+    if(!saved||!Number.isInteger(saved.index)||!examples[saved.index]||!Number.isFinite(saved.progress))return;
+    const desired=Math.max(0,Math.min(1,saved.progress));
+    const sameResult=typeof saved.showResult!=='boolean'||saved.showResult===resultToggle.checked;
+    if(saved.index===index&&Math.abs(desired-progress)<.001&&sameResult)return;
+    if(typeof saved.showResult==='boolean')resultToggle.checked=saved.showResult;
+    choose(saved.index,false,desired);
+  };
+  choose(index,false);applyState(window.openai?.widgetState);
+  window.addEventListener('openai:set_globals',event=>applyState(event.detail?.globals?.widgetState));
+})();
+</script>

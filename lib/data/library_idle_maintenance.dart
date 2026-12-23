@@ -1,0 +1,235 @@
+part of 'library_repository.dart';
+
+/// Optional derived data. No worker is part of the authoritative save queue:
+/// any foreground operation revokes its generation, without waiting for a page.
+class _IdleLibraryWork {
+  _IdleLibraryWork(this.repo);
+  final LibraryRepository repo;
+  PageBlockStore? get blocks =>
+      repo.store is PageBlockStore ? repo.store as PageBlockStore : null;
+  DerivedCache? get cache => blocks?.derivedCache;
+  bool stopping = false;
+  Future<bool>? inFlight;
+  bool _initialized = false;
+  int _ticket = 0;
+  int? _reclamationFailedAt;
+  final Map<String, int> _tasks = {};
+
+  bool get _reclaimTrash =>
+      (blocks?.hasPendingTrashReclamation ?? false) &&
+      _reclamationFailedAt != repo._catalogRevision;
+  bool get hasWork =>
+      !stopping && (_reclaimTrash || !_initialized || _tasks.isNotEmpty);
+
+  void _schedule(String key) {
+    // Reinsert changed work behind pending pages; each key has one latest ticket.
+    _tasks.remove(key);
+    _tasks[key] = ++_ticket;
+  }
+
+  void invalidatePage(String key) {
+    if (stopping || repo._closed || !_initialized) return;
+    if (blocks!.pageRootFor(key) == null) return;
+    _schedule(key);
+    repo._notifyIdleWork();
+  }
+
+  void committed(
+    Map<String, Uint8List> writes,
+    Set<String> deletes,
+    Set<String> changedPages,
+  ) {
+    if (!_initialized) return; // The initial scan sees the committed catalog.
+    for (final key in deletes) {
+      if (key.startsWith('page/')) _tasks.remove(key);
+      if (key.startsWith('notebook/')) {
+        _tasks.remove('n/${key.substring(9)}');
+      }
+    }
+    for (final key in changedPages) {
+      if (blocks!.pageRootFor(key) != null) _schedule(key);
+      final id = key.split('/')[1];
+      if (!deletes.contains('notebook/$id')) _schedule('n/$id');
+    }
+    for (final key in writes.keys) {
+      if (key.startsWith('notebook/')) _schedule('n/${key.substring(9)}');
+    }
+  }
+
+  Future<void> prune() async {
+    final target = cache;
+    if (target == null) return;
+    await target.retainKeys({
+      for (final page in blocks!.packablePageKeys) 'p/$page',
+      for (final page in blocks!.packablePageKeys) 's/$page',
+      for (final page in blocks!.packablePageKeys) 'ocr/$page',
+      for (final id in repo._entries.keys) 'n/$id',
+      for (final id in repo._entries.keys) 'c/$id',
+    });
+  }
+
+  Future<String?> _version(NotebookCatalogEntry note) async {
+    final roots = <String>[];
+    for (final p in note.pageIds) {
+      final root = blocks!.pageRootFor('page/${note.id}/$p');
+      if (root == null) return null;
+      roots.add(root);
+    }
+    return contentDigest(encodeJson([1, note.toMetadata(), roots]));
+  }
+
+  Future<bool> step(bool Function() stillIdle) {
+    if (inFlight case final running?) return running;
+    final work = _step(stillIdle).whenComplete(() => inFlight = null);
+    return inFlight = work;
+  }
+
+  Future<bool> _step(bool Function() stillIdle) async {
+    final target = cache;
+    if (target == null || stopping || repo._closed) return false;
+    final revision = repo._catalogRevision, epoch = repo._foregroundEpoch;
+    bool active() =>
+        !stopping &&
+        !repo._closed &&
+        repo._foregroundWork == 0 &&
+        repo._foregroundEpoch == epoch &&
+        repo._catalogRevision == revision &&
+        stillIdle();
+    if (!active()) return hasWork;
+    if (_reclaimTrash) {
+      try {
+        final complete = await blocks!.reclaimTrashStep(shouldContinue: active);
+        if (complete && active()) await prune();
+      } on Exception {
+        _reclamationFailedAt = revision;
+        repo.recoveryWarning = '逻辑清理已提交，旧数据文件空间回收未完成；可稍后再次运行维护。';
+      }
+      return hasWork;
+    }
+    if (!_initialized) {
+      await prune();
+      if (!active()) return true;
+      for (final note in repo._entries.values) {
+        for (final p in note.pageIds) {
+          _schedule('page/${note.id}/$p');
+        }
+        _schedule('n/${note.id}');
+      }
+      _initialized = true;
+    }
+    if (_tasks.isEmpty) return false;
+    final key = _tasks.keys.first, ticket = _tasks.values.first;
+    try {
+      if (key.startsWith('page/')) {
+        await blocks!.preparePagePack(key, shouldContinue: active);
+      } else {
+        final note = repo._entries[key.substring(2)];
+        if (note == null) {
+          if (_tasks[key] == ticket) _tasks.remove(key);
+          return hasWork;
+        }
+        final version = await _version(note);
+        if (version != null &&
+            active() &&
+            !await target.containsVersion(key, version) &&
+            active()) {
+          Notebook? model = repo._notebooks[note.id];
+          if (model == null) {
+            final pages = <NotePage>[];
+            for (final id in note.pageIds) {
+              if (!active()) return true;
+              final page = await blocks!.readPageForMaintenance(
+                'page/${note.id}/$id',
+                shouldContinue: active,
+              );
+              if (!active()) return true;
+              if (page == null) throw const FormatException('已提交页面缺失');
+              pages.add(page);
+            }
+            model = Notebook.fromMetadata(note.toMetadata(), pages);
+          }
+          final bytes = await prepareNotebookExportEntry(
+            model,
+            shouldContinue: active,
+          );
+          if (bytes != null &&
+              bytes.length <= derivedCacheMaxEntryBytes &&
+              active()) {
+            await target.put(key, version, bytes);
+          }
+        }
+      }
+    } on Exception {
+      // Best effort, once for this generation. The authoritative read path
+      // still reports corruption when the user opens, verifies or exports.
+    }
+    if (active() && _tasks[key] == ticket) _tasks.remove(key);
+    return hasWork;
+  }
+
+  Future<Uint8List> exportBackup({
+    Future<Uint8List?> Function(String id)? readAsset,
+  }) async {
+    final target = cache;
+    Future<Uint8List> uncached() async =>
+        encodeArchiveAsync(await repo._snapshot(), backup: true);
+    if (readAsset == null && (target == null || repo._entries.isEmpty)) {
+      return uncached();
+    }
+    final entries = <String, PreparedNotebookExportEntry>{};
+    for (final note in repo._entries.values) {
+      if (target == null) break;
+      final version = await _version(note);
+      if (version == null) continue;
+      final key = 'n/${note.id}';
+      final bytes = await target.get(key, version);
+      if (bytes == null) {
+        _schedule(key);
+        continue;
+      }
+      try {
+        final entry = await parsePreparedNotebookExportEntry(bytes);
+        if (entry.id == note.id && entry.folderId == note.folderId) {
+          entries[note.id] = entry;
+        } else {
+          await target.remove(key);
+          _schedule(key);
+        }
+      } on InvalidPreparedNotebookExportEntry {
+        await target.remove(key);
+        _schedule(key);
+      }
+    }
+    if (entries.isEmpty && readAsset == null) return uncached();
+    final ordered = <PreparedNotebookExportEntry>[];
+    final needed = settingsAssetIds(repo.settings);
+    for (final note in repo._entries.values) {
+      var entry = entries[note.id];
+      if (entry == null) {
+        final model = await repo._loadNotebook(note.id);
+        entry = await prepareLiveNotebookExportEntry(model);
+      }
+      needed.addAll(entry.assetIds);
+      ordered.add(entry);
+    }
+    final assets = <String, AssetRecord>{}, assetBytes = <String, Uint8List>{};
+    for (final id in needed) {
+      final metadata = repo._assets[id],
+          bytes = await (readAsset ?? repo.readAsset)(id);
+      if (metadata == null || bytes == null) {
+        throw const FormatException('备份引用的资源缺失');
+      }
+      assets[id] = metadata;
+      assetBytes[id] = bytes;
+    }
+    await repo._validateRead();
+    return assemblePreparedBackup(
+      notebooks: ordered,
+      folders: repo.folders,
+      settings: repo.settings,
+      assets: assets,
+      assetBytes: assetBytes,
+      recent: repo.recent,
+    );
+  }
+}

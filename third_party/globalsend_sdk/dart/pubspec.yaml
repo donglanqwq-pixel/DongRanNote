@@ -1,0 +1,8 @@
+name: globalsend_native
+description: Thin Dart FFI binding for the shared GlobalSend C ABI.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: ^3.13.2
+dependencies:
+  ffi: ^2.1.4

@@ -1,0 +1,19 @@
+name: lucide_icons_flutter
+description: Default-weight Lucide icons from lucide_icons_flutter.
+version: 4.0.3
+publish_to: none
+homepage: https://lucide.dev
+repository: https://github.com/vqh2602/lucide-flutter-main
+
+environment:
+  sdk: ^3.0.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  fonts:
+    - family: Lucide
+      fonts:
+        - asset: assets/lucide.ttf

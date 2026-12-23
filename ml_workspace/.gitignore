@@ -1,0 +1,10 @@
+datasets/raw/*
+datasets/processed/*
+datasets/labels/*
+exports/*
+!datasets/**/.gitkeep
+!exports/.gitkeep
+__pycache__/
+*.pyc
+.venv/
+.cache/

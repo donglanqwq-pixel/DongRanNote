@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>开发专用轨迹采集（不进入正式应用）</title>
+<style>
+body{font:16px system-ui;margin:24px;background:#f3f1ea;color:#263b34}main{max-width:1050px;margin:auto}h1{font-size:24px}label{display:inline-block;margin:6px 12px 6px 0}input,select,button{padding:9px;border:1px solid #bcc8c0;border-radius:7px}button{background:#285a4b;color:white}canvas{width:100%;height:480px;background:white;border:1px solid #bcc8c0;touch-action:none;margin:16px 0}p{line-height:1.6}.warning{padding:12px;background:#fff2c8}#status{font-weight:600}
+</style>
+<main>
+<h1>手写删除意图 · 开发采样工作台</h1>
+<p class="warning">此页面只供开发测试。不会上传数据，不属于正式 App。请先征得知情同意；参与者与会话只用随机代号。训练集需包含中文、英文、公式、描粗、排线等困难负样本，不能只录删除手势。</p>
+<label><input id="consent" type="checkbox"> 我已知情同意本次匿名轨迹采样</label><br>
+<label>参与者代号 <input id="participant" value="p_anonymous" maxlength="50"></label>
+<label>会话代号 <input id="session" maxlength="50"></label>
+<label>设备代号 <input id="device" value="ipad_test" maxlength="50"></label>
+<label>意图标签 <select id="label"><option value="0">0 正常书写（负样本）</option><option value="1">1 反复涂划删除（正样本）</option></select></label>
+<canvas id="canvas" width="1000" height="480"></canvas>
+<div><button id="keep">保留这条轨迹</button> <button id="discard">丢弃／重画</button> <button id="export">导出本会话 JSONL</button></div>
+<p id="status">请使用 Apple Pencil／触控笔；鼠标和手指不被采样。</p>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), canvas=$('canvas'), ctx=canvas.getContext('2d');
+$('session').value='session_'+new Date().toISOString().replace(/[^0-9]/g,'').slice(0,14);
+let points=[], rows=[], active=null, started=0;
+function clear(){ctx.clearRect(0,0,canvas.width,canvas.height);points=[];active=null;}
+function status(text){$('status').textContent=text;}
+function append(event){
+  const bounds=canvas.getBoundingClientRect();
+  const x=(event.clientX-bounds.left)*canvas.width/bounds.width;
+  const y=(event.clientY-bounds.top)*canvas.height/bounds.height;
+  const sample={x,y,t:event.timeStamp-started,p:event.pressure,
+    tilt:Number.isFinite(event.altitudeAngle)?Math.PI/2-event.altitudeAngle:null,
+    orientation:Number.isFinite(event.azimuthAngle)?event.azimuthAngle:null,
+    tilt_x:event.tiltX,tilt_y:event.tiltY};
+  const prev=points.at(-1);points.push(sample);
+  ctx.lineWidth=2;ctx.strokeStyle='#22534c';ctx.lineCap='round';ctx.beginPath();
+  if(prev)ctx.moveTo(prev.x,prev.y);else ctx.moveTo(x,y);ctx.lineTo(x,y);ctx.stroke();
+}
+canvas.addEventListener('pointerdown',event=>{
+  if(event.pointerType!=='pen'){status('未采样：仅接收触控笔。');return;}
+  if(!$('consent').checked){status('未采样：必须先取得知情同意。');return;}
+  if(points.length){status('先保留或丢弃上一条轨迹。');return;}
+  active=event.pointerId;started=event.timeStamp;canvas.setPointerCapture(active);append(event);
+});
+canvas.addEventListener('pointermove',event=>{
+  if(event.pointerId!==active)return;
+  for(const e of (event.getCoalescedEvents?.() || [event]))append(e);
+});
+canvas.addEventListener('pointerup',event=>{
+  if(event.pointerId!==active)return;append(event);active=null;status(`轨迹完成：${points.length} 点。请核对意图标签再保留。`);
+});
+canvas.addEventListener('pointercancel',()=>{clear();status('系统取消，已丢弃未完成轨迹。');});
+$('discard').onclick=()=>{clear();status(`本会话已保留 ${rows.length} 条。`);};
+$('keep').onclick=()=>{
+  if(!$('consent').checked||active!==null||points.length<4){status('请同意采样并完成至少4点的触控笔轨迹。');return;}
+  const participant=$('participant').value.trim(),session=$('session').value.trim(),device=$('device').value.trim();
+  if(!participant||!session||!device){status('请填写匿名参与者、会话和设备代号。');return;}
+  rows.push({sample_id:crypto.randomUUID(),participant_id:participant,session_id:session,
+    device_id:device,source:'real',consent:true,label:Number($('label').value),points:[...points]});
+  clear();status(`已保留 ${rows.length} 条；只在本页内存中，关闭前请导出。`);
+};
+$('export').onclick=()=>{
+  if(!rows.length){status('没有已保留轨迹。');return;}
+  const blob=new Blob([rows.map(row=>JSON.stringify(row)).join('\n')+'\n'],{type:'application/x-ndjson'});
+  const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;
+  link.download='consented_trajectories.jsonl';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+</script>
+</html>

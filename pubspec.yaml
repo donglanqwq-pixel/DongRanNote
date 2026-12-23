@@ -1,0 +1,66 @@
+name: lightweight_notes
+description: Local-first handwriting notebook for iPad, with a cloud-verifiable Flutter web build.
+publish_to: none
+version: 0.4.2+45
+environment:
+  sdk: '>=3.13.0 <4.0.0'
+  flutter: '>=3.47.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  archive: ^4.6.0
+  crypto: ^3.0.6
+  qr: ^3.0.3
+  url_launcher: ^6.3.3
+  path_provider: ^2.1.5
+  idb_shim: ^2.6.1
+  file_picker: ^10.3.10
+  image_picker: ^1.2.1
+  pdfrx: ^2.12.0
+  pdf: ^3.11.3
+  image: ^4.5.4
+  share_plus: ^12.0.1
+  cross_file: ^0.3.5
+  web: ^1.1.1
+  vector_math: ^2.2.0
+  lucide_icons_flutter:
+    path: third_party/lucide_icons_flutter
+  globalsend_native:
+    path: third_party/globalsend_sdk/dart
+  material_ui: ^1.11.0
+  cupertino_ui: ^1.1.6
+  markdown: ^7.4.0
+  val_latex_flutter: ^1.0.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/models/scribble_intent_v2.json
+    - assets/branding/app-icon.png
+    - assets/branding/winter-window.jpg
+    - assets/templates/snow-night.jpg
+    - path: assets/fonts/OFL.txt
+      platforms: [web]
+    - path: assets/fonts/OFL-NotoSerifSC.txt
+      platforms: [web]
+    - path: assets/fonts/OFL-NotoSansMono.txt
+      platforms: [web]
+    - path: assets/fonts/NotoSansSC-Regular.ttf
+      platforms: [web]
+    - path: assets/fonts/NotoSerifSC-Regular.ttf
+      platforms: [web]
+    - path: assets/fonts/NotoSansMono-Regular.ttf
+      platforms: [web]
+    - path: assets/fonts/pdf-math-paths.bin
+      platforms: [android, ios]
+    - path: assets/licenses/DejaVu-LICENSE.txt
+      platforms: [android, ios]
+    - assets/licenses/lucide-1.70.0-LICENSE.txt
+    - path: third_party/globalsend_sdk/licenses/
+      platforms: [windows, android]

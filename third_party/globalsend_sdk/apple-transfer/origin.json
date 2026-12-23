@@ -1,0 +1,16 @@
+{
+  "sourceArchive": "../apple/GlobalSend-AppleSDK-source.zip",
+  "members": [
+    "packages/globalsend_core/bindings/apple/TransferExecution.swift",
+    "packages/globalsend_core/bindings/apple/AppleTransferExecution.swift"
+  ],
+  "upstreamArchive": "GlobalSend-AppleSDK-source-20261220-210530-09d3b0d7.zip",
+  "copiedUnmodified": true,
+  "validation": {
+    "appleCompilation": "not_run",
+    "reason": "No Mac, Swift or Xcode is available in this Windows workspace.",
+    "requiredXcode": "26+",
+    "minimumIOS": "15.0"
+  },
+  "abi": "1.121"
+}

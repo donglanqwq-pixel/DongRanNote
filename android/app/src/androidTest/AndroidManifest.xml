@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name="com.donglan.dongrannote.DragPipePeerActivity"
+            android:exported="true" />
+        <provider android:name="com.donglan.dongrannote.DragPipePeerProvider"
+            android:authorities="com.donglan.dongrannote.test.drop-fixture"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

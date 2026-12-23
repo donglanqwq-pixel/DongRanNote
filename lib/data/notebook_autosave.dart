@@ -1,0 +1,83 @@
+import 'dart:async';
+
+import '../core/models.dart';
+
+/// Retains the latest immutable editor state. Idle editors have no timer.
+class NotebookAutosave {
+  NotebookAutosave({required this.save, required this.onErrorChanged});
+
+  static const maxDirtyAge = Duration(minutes: 2);
+  static const operationLimit = 64;
+  final Future<void> Function(Notebook) save;
+  final void Function(Object?) onErrorChanged;
+  Notebook? _pending;
+  Future<void>? _running;
+  Timer? _timer;
+  int _operations = 0;
+  bool _due = false;
+  Object? _error;
+  StackTrace? _errorStack;
+
+  bool get hasPendingChanges =>
+      _running != null || _pending != null || _error != null;
+
+  void schedule(Notebook note) {
+    _pending = note;
+    _operations++;
+    if (_operations == operationLimit) {
+      _timer?.cancel();
+      // Never start storage encoding inside the stroke commit callback.
+      _timer = Timer(Duration.zero, _checkpoint);
+    } else {
+      _timer ??= Timer(maxDirtyAge, _checkpoint);
+    }
+  }
+
+  void _checkpoint() {
+    _timer?.cancel();
+    _timer = null;
+    if (_running != null) {
+      _due = true;
+      return;
+    }
+    final note = _pending;
+    if (note == null) return;
+    _operations = 0;
+    _pending = null;
+    _due = false;
+    final completed = Completer<void>();
+    _running = completed.future;
+    unawaited(() async {
+      try {
+        await save(note);
+        _error = null;
+        _errorStack = null;
+        onErrorChanged(null);
+      } catch (error, stack) {
+        _error = error;
+        _errorStack = stack;
+        onErrorChanged(error);
+      } finally {
+        _running = null;
+        if (_due && _pending != null) _checkpoint();
+        completed.complete();
+      }
+    }());
+  }
+
+  /// Force every admitted edit to storage; errors are reported to the editor.
+  /// Failed writes are retried only with a new edit or an explicit retry.
+  Future<void> settle() async {
+    while (_pending != null || _running != null) {
+      if (_pending != null) _checkpoint();
+      await _running;
+    }
+  }
+
+  Future<void> flush() async {
+    await settle();
+    if (_error case final error?) {
+      Error.throwWithStackTrace(error, _errorStack!);
+    }
+  }
+}

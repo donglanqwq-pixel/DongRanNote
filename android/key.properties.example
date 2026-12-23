@@ -1,0 +1,7 @@
+# Copy to android/key.properties. That local file and all keystores are ignored by Git.
+# Create and protect your own signing key; no private key is included in this project.
+# Resolve relative storeFile paths from the android/ directory, or use an absolute path.
+storeFile=/absolute/path/to/your-release-key.jks
+storePassword=replace-with-your-store-password
+keyAlias=upload
+keyPassword=replace-with-your-key-password

@@ -1,0 +1,86 @@
+name: Build installable development packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Choose only the additional platform packages needed'
+        type: choice
+        options: [all, android, windows]
+        default: all
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  android:
+    if: inputs.target == 'all' || inputs.target == 'android'
+    name: Android APK and native tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android build tools
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - name: Build development-signed release APKs
+        run: flutter build apk --release --split-per-abi
+      - name: Native file admission tests
+        working-directory: android
+        # AGP 9 enables only the debug unit-test variant unless requested.
+        run: ./gradlew :app:testReleaseUnitTest -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false
+      - name: Validate signatures, package and native alignment
+        run: bash tool/verify_android_apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dongran-note-android-development-apks
+          path: build/app/outputs/flutter-apk/*release.apk
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  windows:
+    if: inputs.target == 'all' || inputs.target == 'windows'
+    name: Flutter native Windows bundle
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - run: ./tool/test_windows_native.ps1
+        shell: pwsh
+      - run: ./tool/build_windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dongran-note-windows-native-x64
+          path: artifacts/releases/windows-native/*.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

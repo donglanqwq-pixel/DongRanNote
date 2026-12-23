@@ -1,0 +1,64 @@
+name: Audit reproducible public dependencies
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install fonttools==4.63.0
+      - name: Reconstruct font locally and record metadata only
+        shell: bash
+        run: |
+          mkdir audit
+          python - <<'PY'
+          import urllib.request, hashlib, json
+          from fontTools.ttLib import TTFont
+          from fontTools.varLib.instancer import instantiateVariableFont
+          url='https://raw.githubusercontent.com/google/fonts/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf'
+          data=urllib.request.urlopen(url,timeout=60).read()
+          open('/tmp/source.ttf','wb').write(data)
+          f=TTFont('/tmp/source.ttf',recalcTimestamp=False)
+          f=instantiateVariableFont(f,{'wght':400},inplace=True)
+          f.recalcTimestamp=False
+          f.save('/tmp/regular.ttf')
+          built=open('/tmp/regular.ttf','rb').read()
+          result={'source_url':url,'source_sha256':hashlib.sha256(data).hexdigest(),'static_sha256':hashlib.sha256(built).hexdigest(),'fonttools':'4.63.0','weight':400,'source_bytes':len(data),'static_bytes':len(built)}
+          open('audit/font-reconstruction.json','w').write(json.dumps(result,indent=2))
+          print(json.dumps(result))
+          PY
+      - name: Read public application scripts without signing in or sending user data
+        shell: bash
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.parse, pathlib, json
+          from html.parser import HTMLParser
+          base='https://123.207.180.163/globalsend/app/'
+          class Parser(HTMLParser):
+              def __init__(self): super().__init__(); self.urls=[]
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=='script' and 'src' in a: self.urls.append(urllib.parse.urljoin(base,a['src']))
+          page=urllib.request.urlopen(base,timeout=25).read(2_000_000)
+          pathlib.Path('audit/globalsend-public.html').write_bytes(page)
+          p=Parser(); p.feed(page.decode())
+          saved=[]
+          for i,url in enumerate(p.urls[:6]):
+              if urllib.parse.urlparse(url).netloc != urllib.parse.urlparse(base).netloc: continue
+              data=urllib.request.urlopen(url,timeout=25).read(5_000_000)
+              name=f'globalsend-public-{i}.js'
+              pathlib.Path('audit',name).write_bytes(data)
+              saved.append({'url':url,'file':name,'bytes':len(data)})
+          pathlib.Path('audit/public-script-manifest.json').write_text(json.dumps(saved,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-dependency-audit
+          path: audit/
+          retention-days: 3

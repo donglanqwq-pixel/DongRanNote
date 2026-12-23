@@ -1,0 +1,137 @@
+name: Flutter verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Run Web verification, iOS Simulator tests, or both; no IPA'
+        type: choice
+        options: [all, web, ios]
+        default: all
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verification-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  linux-web:
+    if: inputs.target != 'ios'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Unsigned iOS packaging regression (synthetic fixtures)
+        run: |
+          python3 -W error tool/test_package_unsigned_ios.py
+          python3 -W error tool/test_ios_native_contract.py
+          python3 -W error tool/test_prepare_apple_sync.py
+      - name: ZIP and XZ source delivery round trips
+        run: python3 -W error tool/test_source_package.py --temp-root build/source-package-regression
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install PDF native build dependency
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Verify and build offline web
+        run: bash tool/verify.sh --web
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-web-verification
+          path: |
+            artifacts/reports/verification/
+            coverage/lcov.info
+            build/web/
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 9
+
+  ios-simulator:
+    if: inputs.target != 'web'
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - name: Select Xcode 26+ for the bundled Apple SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          selected_xcode="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          versions = []
+          for app in Path('/Applications').glob('Xcode_*.app'):
+              match = re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)', app.stem)
+              if match and int(match[1].split('.')[0]) >= 26:
+                  versions.append((tuple(map(int, match[1].split('.'))), app))
+          if versions:
+              print(f'{max(versions)[1]}/Contents/Developer')
+          PY
+          )"
+          if [[ -n "$selected_xcode" ]]; then
+            export DEVELOPER_DIR="$selected_xcode"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          major="$(xcodebuild -version | awk '/^Xcode / {split($2, v, "."); print v[1]}')"
+          test "$major" -ge 26
+          for tool in cmake ninja pwsh; do command -v "$tool"; done
+          python3 tool/prepare_apple_sync.py --check-bundle
+      - name: iPad Simulator native bridge XCTest
+        run: bash tool/verify_ios_native.sh
+      - name: Preserve native dependency locks
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import json
+          import shutil
+          target = Path('artifacts/reports/verification/ios-dependency-locks')
+          target.mkdir(parents=True, exist_ok=True)
+          files = []
+          for name in ('Package.resolved', 'Podfile.lock'):
+              for source in sorted(Path('ios').rglob(name)):
+                  if source.is_file():
+                      destination = target / source
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(source, destination)
+                      files.append({'path': source.as_posix(),
+                                    'sha256': hashlib.sha256(source.read_bytes()).hexdigest()})
+          (target / 'manifest.json').write_text(json.dumps({'files': files}, indent=2) + '\n')
+          print(f'Preserved {len(files)} native dependency lock files')
+          PY
+      - name: Publish native validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-native-validation
+          path: |
+            artifacts/reports/verification/
+            build/apple-sync/sdk-build.log
+            build/apple-sync/runner-symbols.json
+            !artifacts/reports/verification/**/DerivedData/**
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 9

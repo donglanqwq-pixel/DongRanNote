@@ -1,0 +1,37 @@
+name: Prepare offline Flutter verification toolchain
+
+# Manual only: normal source changes must not repeatedly upload a large SDK.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - run: flutter precache --web
+      - name: Resolve application dependencies when source is present
+        run: if [ -f pubspec.yaml ]; then flutter pub get; fi
+      - name: Pack tools without credentials
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/offline-tools"
+          sdk="$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")"
+          pub="${PUB_CACHE:-$HOME/.pub-cache}"
+          tar -czf "$RUNNER_TEMP/offline-tools/flutter.tar.gz" -C "$(dirname "$sdk")" "$(basename "$sdk")"
+          tar --exclude=credentials.json --exclude=log --exclude=_temp -czf "$RUNNER_TEMP/offline-tools/pub-cache.tar.gz" -C "$pub" .
+          cd "$RUNNER_TEMP/offline-tools"
+          sha256sum *.tar.gz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flutter-offline-toolchain
+          path: ${{ runner.temp }}/offline-tools/
+          compression-level: 0
+          retention-days: 1

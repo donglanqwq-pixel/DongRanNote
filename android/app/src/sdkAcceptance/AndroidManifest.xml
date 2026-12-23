@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application
+        android:name="com.donglan.dongrannote.SdkAcceptanceApplication"
+        android:networkSecurityConfig="@xml/note_sdk_acceptance_network"
+        tools:replace="android:name">
+        <activity android:name="com.donglan.dongrannote.MainActivity"
+            android:enabled="false" />
+        <activity android:name="com.donglan.dongrannote.SdkAcceptanceActivity"
+            android:exported="true" android:launchMode="singleTask"
+            android:theme="@style/LaunchTheme" android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">
+            <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/NormalTheme" />
+            <meta-data android:name="flutter_deeplinking_enabled" android:value="false" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

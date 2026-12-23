@@ -1,0 +1,41 @@
+name: Development source snapshot
+
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Export source and history without account configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/snapshot"
+          git fsck --full
+          git bundle create "$RUNNER_TEMP/snapshot/dongran-note.bundle" --all
+          git bundle verify "$RUNNER_TEMP/snapshot/dongran-note.bundle"
+          git rev-parse HEAD > "$RUNNER_TEMP/snapshot/source-commit.txt"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/snapshot/source.tar.gz" HEAD
+      - name: Acquire the exact PDFium dependency used by pdfium_dart 0.4.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 120 \
+            'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8125/pdfium-linux-x64.tgz' \
+            --output "$RUNNER_TEMP/snapshot/pdfium-linux-x64.tgz"
+          tar -tzf "$RUNNER_TEMP/snapshot/pdfium-linux-x64.tgz" > "$RUNNER_TEMP/snapshot/pdfium-files.txt"
+          cd "$RUNNER_TEMP/snapshot"
+          sha256sum dongran-note.bundle source.tar.gz pdfium-linux-x64.tgz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: development-source-and-test-runtime
+          path: ${{ runner.temp }}/snapshot/
+          if-no-files-found: error
+          retention-days: 3

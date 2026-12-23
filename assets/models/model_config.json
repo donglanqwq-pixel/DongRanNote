@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "kind": "rule_baseline",
+  "feature_schema": "scribble_geometry_v1",
+  "feature_names": ["reversals", "path_ratio", "revisit_ratio", "straightness", "turn_ratio", "extent", "duration_ms"],
+  "limits": {
+    "min_reversals": 4,
+    "min_path_ratio": 4.0,
+    "min_revisit_ratio": 0.18,
+    "max_straightness": 0.25,
+    "min_extent": 12
+  },
+  "context_route": {
+    "version": "coherent_sweep_contact_v1",
+    "role": "metadata_only_not_runtime_switch",
+    "implementation": "lib/core/scribble.dart + lib/core/scribble_contact.dart",
+    "scope": "rule_baseline_standard_sensitive_after_original_rejection",
+    "requires": "existing_unlocked_ink_segment_contact_in_both_axis_directions",
+    "offline_parity": "context_free_python_remains_scribble_geometry_v1"
+  },
+  "validation": {
+    "scope": "synthetic_geometry_and_private_single_author_offline_replay",
+    "human_handwriting_evaluated": false,
+    "release_note": "Reversible on-device rule baseline. Offline single-author replay does not establish participant-disjoint or device-level false-positive and recall performance."
+  }
+}
