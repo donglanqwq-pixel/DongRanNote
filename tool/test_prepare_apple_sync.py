@@ -92,6 +92,23 @@ class AppleSyncPreparation(unittest.TestCase):
                              'tf-psa-crypto/framework/CMakeLists.txt'):
                     self.assertIn('mbedtls-4.1.2/' + name, names)
 
+    def test_staged_peer_tls_keeps_mapped_data_alive_with_an_explicit_objc_type(self):
+        output = self.root / 'staging-peer-tls'
+        output.mkdir()
+        source = prepare.extract_source(prepare.PROJECT / prepare.BUNDLED_SOURCE, output)
+        peer_tls = (source / production.CORE / 'src/platform/apple_peer_tls.mm').read_text(
+            encoding='utf-8')
+        self.assertIn(
+            '__attribute__((objc_precise_lifetime)) dispatch_data_t const mapped =\n'
+            '        dispatch_data_create_map(read->data, &bytes, &received);', peer_tls)
+        self.assertIn('std::memcpy(output, bytes, received);', peer_tls)
+        for path in (source / production.CORE / 'src').rglob('*'):
+            if path.suffix not in ('.mm', '.m', '.cpp', '.h'):
+                continue
+            with self.subTest(source=path.relative_to(source)):
+                self.assertNotRegex(path.read_text(encoding='utf-8'),
+                                    r'objc_precise_lifetime\)\)\s+(?:const\s+)?auto\b')
+
     def test_bundle_does_not_require_sdk_acceptance_programs_or_scripts(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         stripped = self.root / 'production-source.zip'
