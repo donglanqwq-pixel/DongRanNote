@@ -17,10 +17,14 @@ import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'glass_tone_pair_test.dart' show expectedGlassBlur;
+
 import 'text_font_menu_visual_test.dart' show loadMenuFonts;
 
-const _output = 'artifacts/reports/verification/adaptive-glass-20261126/legacy-scenes';
-const _baselineOutput = 'artifacts/reports/verification/light-surface-darkening-20261126';
+const _output =
+    'artifacts/reports/verification/adaptive-glass-20261126/legacy-scenes';
+const _baselineOutput =
+    'artifacts/reports/verification/light-surface-darkening-20261126';
 const _phase = String.fromEnvironment('SURFACE_PHASE', defaultValue: 'after');
 const _compareBaseline = bool.fromEnvironment('COMPARE_SURFACE_BASELINE');
 
@@ -102,41 +106,39 @@ Future<void> _capture(WidgetTester tester, GlobalKey key, String scene) async {
 }
 
 void main() {
-  testWidgets('surface tokens pair theme tint with adaptive library filter', (
-    tester,
-  ) async {
-    for (final dark in [false, true]) {
-      late Color surface;
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: ThemeData(
-            brightness: dark ? Brightness.dark : Brightness.light,
+  testWidgets(
+    'surface tokens keep neutral adaptive library filter without tint',
+    (tester) async {
+      for (final dark in [false, true]) {
+        late Color surface;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(
+              brightness: dark ? Brightness.dark : Brightness.light,
+            ),
+            home: Builder(
+              builder: (context) {
+                surface = NoteGlassSurface.backgroundOf(context);
+                return const LibraryGlassSurface(child: SizedBox.expand());
+              },
+            ),
           ),
-          home: Builder(
-            builder: (context) {
-              surface = NoteGlassSurface.backgroundOf(context);
-              return const LibraryGlassSurface(child: SizedBox.expand());
-            },
+        );
+        await tester.pumpAndSettle();
+        expect(surface, Colors.transparent);
+        final library = tester.widget<NoteGlassSurface>(
+          find.descendant(
+            of: find.byType(LibraryGlassSurface),
+            matching: find.byType(NoteGlassSurface),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(surface, dark ? const Color(0x0f151820) : const Color(0x0ffff9f0));
-      final library = tester.widget<NoteGlassSurface>(
-        find.descendant(
-          of: find.byType(LibraryGlassSurface),
-          matching: find.byType(NoteGlassSurface),
-        ),
-      );
-      expect(library.materialColor, isNull);
-      expect(library.backgroundBlurSigma, 0);
-      expect(library.paintBackground, isTrue);
-    }
-    expect(
-      NoteGlassSurface.blurFor(.5),
-      ui.ImageFilter.blur(sigmaX: 15, sigmaY: 15),
-    );
-  });
+        );
+        expect(library.materialColor, isNull);
+        expect(library.backgroundBlurSigma, 0);
+        expect(library.paintBackground, isTrue);
+      }
+      expect(NoteGlassSurface.blurFor(.5), expectedGlassBlur(15));
+    },
+  );
   for (final scene in [
     ('light', false, 1180.0, 1.0),
     ('dark', true, 1180.0, 1.0),
@@ -242,7 +244,7 @@ void main() {
     for (final progress in [0.0, .25, .5, 1.0]) {
       expect(
         NoteGlassSurface.blurFor(progress),
-        ui.ImageFilter.blur(sigmaX: 30 * progress, sigmaY: 30 * progress),
+        expectedGlassBlur(30 * progress),
       );
     }
     expect(tester.takeException(), isNull);

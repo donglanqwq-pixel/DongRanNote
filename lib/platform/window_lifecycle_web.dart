@@ -6,10 +6,13 @@ import 'package:web/web.dart' as web;
 /// This bridge exposes only a save barrier, never files, Node, or app data.
 void installWindowCloseHandler({
   required Future<bool> Function() prepareToClose,
+  required Future<void> Function() closeSync,
   required bool Function() hasPendingChanges,
 }) {
-  JSPromise<JSBoolean> prepare() =>
-      prepareToClose().then((ready) => ready.toJS).toJS;
+  JSPromise<JSBoolean> prepare() => prepareToClose().then((ready) async {
+    if (ready) await closeSync();
+    return ready.toJS;
+  }).toJS;
   web.window.setProperty('qingjianFlushBeforeClose'.toJS, prepare.toJS);
   web.window.addEventListener(
     'beforeunload',

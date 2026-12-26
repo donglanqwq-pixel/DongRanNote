@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 
 import '../data/derived_cache.dart';
 import '../data/derived_cache_codec.dart';
+import '../data/idle_page_scope.dart';
 
 class FileDerivedCache implements DerivedCache {
   FileDerivedCache(this.directory);
@@ -71,25 +72,43 @@ class FileDerivedCache implements DerivedCache {
   @override
   Future<void> put(String key, String version, Uint8List data) async {
     try {
-      if (_closed || data.length > derivedCacheMaxEntryBytes) return;
+      if (_closed ||
+          !mayContinueIdleWork ||
+          data.length > derivedCacheMaxEntryBytes) {
+        return;
+      }
       final bytes = await encodeCacheEntry(key, version, data);
       if (bytes == null) return;
       await _run<void>(null, () async {
+        if (!mayContinueIdleWork) return;
         final target = _file(key);
         final entries = <({File file, FileStat stat})>[];
         var total = 0;
         await for (final entity in directory.list(followLinks: false)) {
+          if (!mayContinueIdleWork) return;
           if (entity is! File) continue;
-          if (entity.path.endsWith('.pending') || entity.path == target.path) {
+          if (entity.path == target.path) continue;
+          if (entity.path.endsWith('.pending')) {
             await entity.delete();
           } else if (entity.path.endsWith('.entry')) {
             final stat = await entity.stat();
+            if (!mayContinueIdleWork) return;
             entries.add((file: entity, stat: stat));
             total += stat.size;
+            // This running total is already a lower bound on occupied space.
+            // Initial prefetch need not stat the rest merely to refuse eviction.
+            if (total + bytes.length > derivedCacheMaxBytes &&
+                stopPrefetchBeforeEviction()) {
+              return;
+            }
           }
         }
-        entries.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
+        if (!mayContinueIdleWork) return;
+        if (total + bytes.length > derivedCacheMaxBytes) {
+          entries.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
+        }
         // Delete before staging: even the pending publication fits the hard cap.
+        if (await target.exists()) await target.delete();
         for (final entry in entries) {
           if (total + bytes.length <= derivedCacheMaxBytes) break;
           await entry.file.delete();

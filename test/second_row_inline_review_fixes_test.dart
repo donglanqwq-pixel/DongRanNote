@@ -144,9 +144,11 @@ void main() {
                 bytes: data.buffer,
                 numChannels: 4,
               );
-              await File(
+              final outputFile = File(
                 'artifacts/reports/verification/paste-menu-state-20261125/${image ? 'image' : 'text'}-${shortcut ? 'keyboard' : 'button'}.jpg',
-              ).writeAsBytes(img.encodeJpg(raster, quality: 86));
+              );
+              await outputFile.parent.create(recursive: true);
+              await outputFile.writeAsBytes(img.encodeJpg(raster, quality: 86));
             } finally {
               frame.dispose();
             }
@@ -240,9 +242,13 @@ void main() {
       final bytes = (await frame.toByteData(format: ui.ImageByteFormat.png))!
           .buffer
           .asUint8List();
-      await File(
+      final outputFile = File(
         'artifacts/reports/verification/second-row-inline-20261117/390.0-false-export-review-fixed.jpg',
-      ).writeAsBytes(img.encodeJpg(img.decodePng(bytes)!, quality: 86));
+      );
+      await outputFile.parent.create(recursive: true);
+      await outputFile.writeAsBytes(
+        img.encodeJpg(img.decodePng(bytes)!, quality: 86),
+      );
       frame.dispose();
     });
     expect(tester.takeException(), isNull);

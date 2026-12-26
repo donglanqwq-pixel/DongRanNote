@@ -86,6 +86,7 @@ class _RelayInbox {
   void schedule([int delay = 0]) {
     if (!allowed) return;
     if (owner.closing ||
+        owner.draining ||
         owner.executionPaused ||
         _active != null ||
         _timer != null) {
@@ -93,7 +94,7 @@ class _RelayInbox {
     }
     _timer = Timer(Duration(milliseconds: delay), () {
       _timer = null;
-      if (owner.closing || owner.executionPaused || !allowed) return;
+      if (owner.closing || owner.draining || owner.executionPaused || !allowed) return;
       final mobile = owner.androidTransport?.mobile;
       final round = mobile?.round;
       var next = 5000;

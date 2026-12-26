@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -15,8 +16,15 @@ class NoteWindows extends StatefulWidget {
   final Widget child;
   final Widget Function(Widget editor) editorApp;
 
-  static NoteWindowsState? of(BuildContext context) =>
-      context.findAncestorStateOfType<NoteWindowsState>();
+  static bool get supported =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+  static NoteWindowsState? of(BuildContext context) {
+    // Only the desktop entry point mounts this host. Tests can also mount one
+    // explicitly to exercise desktop menus at phone-sized viewports.
+    if (!kDebugMode && !supported) return null;
+    return context.findAncestorStateOfType<NoteWindowsState>();
+  }
 
   /// Coordinate a library action only with editors it can affect. The editor
   /// hosting its own settings already supplies a save barrier for both panes.
@@ -32,9 +40,7 @@ class NoteWindows extends StatefulWidget {
       return action();
     }
     final ownView = View.of(context).viewId;
-    final affectedFolders = {
-      for (final folder in folders) ...repository.descendantFolderIds(folder),
-    };
+    final affectedFolders = repository.folderSubtreeIds(folders);
     final ids = {
       for (final id in {...host._notes.keys, ...host._opening.keys})
         if (host._notes[id]?.viewId != ownView &&
@@ -46,8 +52,11 @@ class NoteWindows extends StatefulWidget {
           id,
     };
     if (ids.isEmpty) return action();
-    return NoteSyncEditorGuard.forRepository(repository)
-        .withSavedEditors(ids, action);
+    final guard = NoteSyncEditorGuard.forRepository(repository);
+    return guard.withSavedEditors(ids, () async {
+      guard.beforePublish(ids);
+      return await action();
+    });
   }
 
   @override

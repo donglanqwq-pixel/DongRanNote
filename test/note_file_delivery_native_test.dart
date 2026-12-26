@@ -144,6 +144,11 @@ void main() {
         await ask('start');
         const filename = '原稿（普通导出）完整名称.dlbackup';
         final id = 'note-export_${config['runId']}';
+        final timings = <String, dynamic>{};
+        report['timingsMs'] = timings;
+        void mark(String key) =>
+            timings[key] = DateTime.now().millisecondsSinceEpoch;
+        mark('send');
         final admitted = await sender.sendFile(
           requestId: id,
           recipient: selected,
@@ -151,6 +156,7 @@ void main() {
           filename: filename,
           mimeType: 'application/zip',
         );
+        mark('admitted');
         expect(admitted.stage, NoteFileDeliveryStage.queued);
         expect(
           sender.pendingCount,
@@ -160,7 +166,9 @@ void main() {
         expect((await ask('status'))['saved'], isEmpty);
         report['queuedIsNotSaved'] = true;
         print('file admission queued; draining original sender');
+        mark('closing');
         await sender.close();
+        mark('closed');
         controller = null;
 
         final sdkRoot = NoteSyncProfileStore.forProvider(repository.store)
@@ -211,6 +219,7 @@ void main() {
           store.close();
         }
         sender = await open();
+        mark('reopened');
         expect(sender.deviceId, source['deviceId']);
         expect(
           (await NoteSyncProfileStore.forProvider(
@@ -266,6 +275,7 @@ void main() {
         );
         await Future<void>.delayed(const Duration(milliseconds: 1000));
         final finalStatus = await ask('status');
+        timings['downloads'] = finalStatus['downloads'];
         expect(finalStatus['saved'], hasLength(1));
         expect(finalStatus['errors'], isEmpty);
         expect(

@@ -112,10 +112,10 @@ void main() {
           expect(active('橡皮擦'), isTrue);
           expect(active('圈选'), isFalse);
           await tester.runAsync(() => _capture(captureKey, 'lift'));
-          await tester.pump(const Duration(milliseconds: 599));
+          await tester.pump(const Duration(milliseconds: 399));
           expect(active('橡皮擦'), isTrue);
           expect(banners, ['橡皮擦']);
-          await tester.runAsync(() => _capture(captureKey, 'buffer-599ms'));
+          await tester.runAsync(() => _capture(captureKey, 'buffer-399ms'));
           await tester.pump(const Duration(milliseconds: 1));
         }
         expect(active('橡皮擦'), isFalse);
@@ -248,7 +248,7 @@ void main() {
         isNot(contains(eraseTarget)),
       );
       expect(canvas.coordinator.pencilTool, InputTool.eraser);
-      await tester.pump(const Duration(milliseconds: 599));
+      await tester.pump(const Duration(milliseconds: 399));
       expect(canvas.coordinator.pencilTool, InputTool.eraser);
       await tester.pump(const Duration(milliseconds: 1));
       expect(canvas.coordinator.pencilTool, InputTool.pen);

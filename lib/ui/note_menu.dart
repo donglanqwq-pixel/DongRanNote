@@ -360,7 +360,6 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
   );
   final _focusAncestors = <FocusNode>[];
   bool _initialFocusClaimed = false;
-  bool _awaitingInitialFocus = false;
   bool _focusScheduled = false;
   bool selected = false;
   int? _activeIndex;
@@ -369,14 +368,6 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
     index,
     () => FocusNode(debugLabel: 'Menu command $index'),
   );
-
-  int get _firstEnabledIndex {
-    for (var i = 0; i < widget.entries.length; i++) {
-      final entry = widget.entries[i];
-      if (entry is PopupMenuItem<T> && entry.enabled) return i;
-    }
-    return -1;
-  }
 
   @override
   void didChangeDependencies() {
@@ -400,13 +391,10 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusScheduled = false;
       if (!mounted || selected) return;
-      final inToolbarPopover = InheritedToolbarPopover.of(context);
-      final firstEnabled = _firstEnabledIndex;
-      final useCommandFocus = inToolbarPopover && firstEnabled >= 0;
+      // Entry belongs to the container until a pointer or keyboard action
+      // chooses a row, including menus hosted inside the toolbar.
       final focus = _activeIndex != null
           ? _focusFor(_activeIndex!)
-          : useCommandFocus
-          ? _focusFor(firstEnabled)
           : _menuFocus;
       if (focus.context == null ||
           !focus.canRequestFocus ||
@@ -414,7 +402,6 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
         return;
       }
       _initialFocusClaimed = true;
-      _awaitingInitialFocus = _activeIndex == null && useCommandFocus;
       focus.requestFocus();
     });
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -434,7 +421,6 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
 
   void _activate(int index, {bool followPointer = false}) {
     if (selected) return;
-    _awaitingInitialFocus = false;
     if (_activeIndex != index) setState(() => _activeIndex = index);
     final focus = _focusFor(index);
     if (followPointer && focus.canRequestFocus && !focus.hasFocus) {
@@ -504,11 +490,7 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
                               },
                               onFocusChange: (focused) {
                                 if (focused && item.enabled) {
-                                  if (_awaitingInitialFocus) {
-                                    _awaitingInitialFocus = false;
-                                  } else {
-                                    _activate(i);
-                                  }
+                                  _activate(i);
                                 }
                               },
                               style:
@@ -880,7 +862,7 @@ class NoteGlassSurface extends StatelessWidget {
     final motion =
         NoteMotionInteraction.motionOf(context) ??
         (route is PopupRoute ? route.animation : null);
-    Widget surface(double progress) => ClipRRect(
+    Widget surface(double progress, Widget material) => ClipRRect(
       borderRadius: corners,
       child: BackdropFilter(
         enabled: paintBackground && progress > 0,
@@ -889,17 +871,18 @@ class NoteGlassSurface extends StatelessWidget {
           sigma: backgroundBlurSigma,
           brightness: Theme.of(context).brightness,
         ),
-        child: Opacity(opacity: reveal, child: _material(context)),
+        child: Opacity(opacity: reveal, child: material),
       ),
     );
     // Attaching the shared panel glass must not remount the toolbar or
     // reset its horizontal scroll position under the active command.
     if (!_inheritsMotion || motion == null) {
-      return surface(reveal);
+      return surface(reveal, _material(context));
     }
     return AnimatedBuilder(
       animation: motion,
-      builder: (_, _) => surface(motion.value),
+      child: _material(context),
+      builder: (_, child) => surface(motion.value, child!),
     );
   }
 

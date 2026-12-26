@@ -71,6 +71,14 @@ class InkRasterCache extends ChangeNotifier {
       _changes.putIfAbsent(key, ChangeNotifier.new);
 
   void retainVisible(Object owner, Set<Object> keys, {Set<Object>? requested}) {
+    final wantedKeys = requested ?? keys;
+    // Viewport density changes much more often than the set of visible strokes.
+    // Demand updates below already handle those changes; rebuilding every
+    // owner's union and retrying all old demands here just repeats that work.
+    if (setEquals(_visibility[owner] ?? const <Object>{}, keys) &&
+        setEquals(_requestedByOwner[owner] ?? const <Object>{}, wantedKeys)) {
+      return;
+    }
     if (keys.isEmpty) {
       _visibility.remove(owner);
     } else {
@@ -79,7 +87,6 @@ class InkRasterCache extends ChangeNotifier {
     _visible
       ..clear()
       ..addAll(_visibility.values.expand((keys) => keys));
-    final wantedKeys = requested ?? keys;
     if (wantedKeys.isEmpty) {
       _requestedByOwner.remove(owner);
     } else {
@@ -648,7 +655,11 @@ class InkRasterCache extends ChangeNotifier {
       }
       final preview = request.prefetch && !_entries.containsKey(request.key);
       return currentOverlap(request, latest) &&
-          (preview || request.scale * 2 >= latest.minimumScale) &&
+          // Capacity fitting may lower the raster density well below the
+          // original demand. Compare demand with demand when rejecting stale
+          // jobs; otherwise a valid budget-fitted first image is discarded
+          // before recording and the same unfulfillable job retries forever.
+          (preview || request.minimumScale * 2 >= latest.minimumScale) &&
           (request.prefetch || request.scale <= latest.scale * 2) &&
           !_ready(latest);
     }
@@ -855,11 +866,15 @@ class InkRasterCache extends ChangeNotifier {
     _demands.remove(key);
     vectorFallbackMicros.remove(key);
     vectorFallbackCalls.remove(key);
+    final previousBytes = bytes;
     final entry = _entries.remove(key);
     if (entry != null) _drop(entry);
     final fallback = _fallbacks.remove(key);
     if (fallback != null) _drop(fallback);
-    _retryDemands();
+    // Native retained groups are composed of per-stroke raster leaves. Dropping
+    // a group without pixels, or one member of a shared atlas, frees no capacity.
+    // Retry blocked demands only when the last surface reference is released.
+    if (bytes < previousBytes) _retryDemands();
   }
 
   @override

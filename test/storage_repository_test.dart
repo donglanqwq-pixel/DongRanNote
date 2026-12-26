@@ -32,6 +32,46 @@ void main() {
     },
   );
 
+  test(
+    'overlapping roots preserve hierarchy and deletion groups after reopening',
+    () async {
+      final child = await repository.createFolder('章节');
+      final parent = await repository.createFolder('课程');
+      final sibling = await repository.createFolder('复习', parentId: parent.id);
+      await repository.moveFolder(child.id, parent.id);
+      final note = await repository.createNotebook('习题', folderId: child.id);
+      final selected = [child.id, parent.id, child.id];
+      expect(repository.folderSubtreeIds(selected), {
+        parent.id,
+        child.id,
+        sibling.id,
+      });
+      final before = store.commitCount;
+      await repository.moveFolder(child.id, parent.id);
+      await repository.renameFolder(child.id, ' 章节 ');
+      await repository.moveNotebooks([note.id], child.id);
+      await repository.renameNotebook(note.id, '习题');
+      await repository.setPinned(note.id, false);
+      expect(store.commitCount, before);
+      await repository.trashLibraryItems(folderIds: selected);
+      final deletedAt = repository.catalogEntry(note.id)!.deletedAt;
+      expect(deletedAt, isNotNull);
+      await repository.trashNotebooks([note.id]);
+      await repository.trashFolder(parent.id);
+      expect(store.commitCount, before + 1);
+      final cold = await LibraryRepository.openCatalog(store: store);
+      addTearDown(cold.close);
+      expect(cold.catalogEntry(note.id)!.deletedAt, deletedAt);
+      await cold.restoreLibraryItems(folderIds: selected);
+      expect(cold.folder(child.id)!.parentId, parent.id);
+      expect(cold.folder(sibling.id)!.deletedAt, isNull);
+      expect(cold.catalogEntry(note.id)!.deletedAt, isNull);
+      expect(cold.catalogEntry(note.id)!.folderId, child.id);
+      expect(cold.notebooks, isEmpty);
+      expect(store.commitCount, before + 2);
+    },
+  );
+
   test('trash subtree restores only the same deletion operation', () async {
     final root = await repository.createFolder('课程');
     final child = await repository.createFolder('数学', parentId: root.id);

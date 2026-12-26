@@ -13,7 +13,8 @@ import 'package:material_ui/material_ui.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
-  const directory = 'artifacts/reports/verification/frontend-toolbar-round/brush';
+  const directory =
+      'artifacts/reports/verification/frontend-toolbar-round/brush';
   final boundary = GlobalKey();
 
   Future<void> mount(
@@ -97,6 +98,10 @@ void main() {
     final changes = <BrushPreset>[];
     await mount(tester, onChanged: changes.add);
     final control = find.byKey(const ValueKey('brush-opacity'));
+    Finder opacityValue(String value) => find.descendant(
+      of: find.ancestor(of: control, matching: find.byType(NoteColorSlider)),
+      matching: find.text(value),
+    );
     final rect = tester.getRect(control);
     for (final value in [0.0, .5, 1.0]) {
       // Pointer hit testing includes the full slider width, including endpoints.
@@ -106,7 +111,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(changes.last.opacity, closeTo(value, .001));
       expect(tester.widget<Slider>(control).value, closeTo(value, .001));
-      expect(find.text('${(value * 100).round()}%'), findsOneWidget);
+      expect(opacityValue('${(value * 100).round()}%'), findsOneWidget);
       await shot(tester, 'opacity-${(value * 100).round()}');
     }
     final drag = await tester.startGesture(
@@ -115,21 +120,21 @@ void main() {
     await drag.moveTo(rect.centerLeft);
     await tester.pump();
     expect(changes.last.opacity, 0);
-    expect(find.text('0%'), findsOneWidget);
+    expect(opacityValue('0%'), findsOneWidget);
     await drag.moveTo(rect.center);
     await tester.pump();
     expect(changes.last.opacity, closeTo(.5, .001));
-    expect(find.text('50%'), findsOneWidget);
+    expect(opacityValue('50%'), findsOneWidget);
     await drag.moveTo(rect.centerRight);
     await tester.pump();
     expect(changes.last.opacity, 1);
-    expect(find.text('100%'), findsOneWidget);
+    expect(opacityValue('100%'), findsOneWidget);
     await drag.up();
     for (final value in [0.0, .5, 1.0]) {
       tester.widget<Slider>(control).onChanged!(value);
       await tester.pump();
       expect(changes.last.opacity, value);
-      expect(find.text('${(value * 100).round()}%'), findsOneWidget);
+      expect(opacityValue('${(value * 100).round()}%'), findsOneWidget);
     }
   });
 

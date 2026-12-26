@@ -622,9 +622,13 @@ void main() {
       editor.setPage(1);
       editor.selectIds(secondInk.map((object) => object.id));
       final before = editor.notebook;
+      // Cross the ink to activate erasing; a perimeter alone is a lasso.
+      final sweep = [..._scribble(_region), _region.bottomRight];
       editor.eraseScribbleAcrossPages({
-        0: [_scribble(_region)],
-        1: [_scribble(_region.shift(const Offset(0, 100)))],
+        0: [sweep],
+        1: [
+          [for (final point in sweep) point + const Offset(0, 100)],
+        ],
       });
       expect(editor.undoCount, 1);
       expect(saves, 1);

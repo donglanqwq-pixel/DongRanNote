@@ -71,7 +71,7 @@ except subprocess.CalledProcessError as error:
     sys.exit(error.returncode)
 PY
 "$flutter_bin" pub get 2>&1 | tee "$run_dir/pub-get.log"
-"$flutter_bin" build ios --simulator --debug --no-codesign 2>&1 | tee "$run_dir/build.log"
+"$flutter_bin" build ios --simulator --debug --no-codesign --no-pub 2>&1 | tee "$run_dir/build.log"
 # Only the Simulator test host is ad-hoc signed (identity '-'). No distribution
 # or development identity, profile, account login, or automatic provisioning.
 xcodebuild \

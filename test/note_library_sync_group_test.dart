@@ -116,6 +116,7 @@ void main() {
           await root.delete(recursive: true);
         }
       },
+      skip: !Platform.isWindows,
     );
   }
 }

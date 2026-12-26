@@ -15,6 +15,7 @@ import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/ui/note_painter.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
+import 'support/host_pdfium.dart';
 
 const _black = Color(0xFF000000);
 
@@ -225,16 +226,7 @@ void main() {
       Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache')
           .absolute
           .path;
-      for (final path in [
-        'build/native_assets/linux/libpdfium.so',
-        'build/native_assets/macos/libpdfium.dylib',
-        'build/native_assets/windows/pdfium.dll',
-      ]) {
-        if (File(path).existsSync()) {
-          Pdfrx.pdfiumModulePath = File(path).absolute.path;
-          break;
-        }
-      }
+      useHostPdfium();
       final outputDir = Directory(
         'artifacts/reports/verification/native-system-fonts/exports',
       )..createSync(recursive: true);

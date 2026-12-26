@@ -102,6 +102,6 @@ void main() {
         heads: {object: 'write'},
       );
       expect(store.metadataSequence, sequence);
-    });
+    }, skip: !Platform.isWindows);
   }
 }

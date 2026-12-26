@@ -48,7 +48,7 @@ class ExternalDropReceiver {
     );
   }
   final bool Function(Offset) accept;
-  final Future<void> Function(List<ExternalDropPayload>) onDrop;
+  final Future<void> Function(List<ExternalDropPayload>, List<String>) onDrop;
   final bool Function(Offset) onBegin;
   final void Function(String) onError;
   final bool documents, pdf;
@@ -185,11 +185,16 @@ class ExternalDropReceiver {
     }
     _busy = true;
     try {
+      final failures = <String>[];
       final payloads = files.isNotEmpty
-          ? await _fromFiles(files, point, accompanyingText: text)
-          : await _fromOffer(html, uriList, text, point);
-      if (_disposed || payloads.isEmpty) return;
-      await onDrop(payloads);
+          ? await _fromFiles(files, point, failures, accompanyingText: text)
+          : await _fromOffer(html, uriList, text, point, failures);
+      if (_disposed) return;
+      if (payloads.isNotEmpty) {
+        await onDrop(payloads, failures);
+      } else if (failures.isNotEmpty) {
+        onError(failures.join('\n'));
+      }
     } catch (e) {
       if (!_disposed) {
         onError(e is FormatException ? e.message : '拖入失败，请使用导入图片或粘贴');
@@ -204,9 +209,10 @@ class ExternalDropReceiver {
     String uriList,
     String text,
     Offset point,
+    List<String> failures,
   ) async {
     final sources = _imageSources(html, uriList);
-    if (sources.isNotEmpty) return _fromSources(sources, point);
+    if (sources.isNotEmpty) return _fromSources(sources, point, failures);
     if (text.trim().isEmpty || uriList.trim().isNotEmpty) return const [];
     return [
       ExternalDropPayload(
@@ -218,10 +224,11 @@ class ExternalDropReceiver {
 
   Future<List<ExternalDropPayload>> _fromFiles(
     List<web.File> files,
-    Offset point, {
+    Offset point,
+    List<String> failures, {
     required String accompanyingText,
   }) async {
-    // Count and declared sizes are checked before any bytes are read.
+    // Count and aggregate declared sizes are checked before reading any bytes.
     final hasText = accompanyingText.trim().isNotEmpty;
     if (files.length + (hasText ? 1 : 0) > _maxBatchItems) {
       throw FormatException(
@@ -232,58 +239,79 @@ class ExternalDropReceiver {
     for (final file in files) {
       if (_acceptDocument(file.name)) {
         documentBytes += file.size;
-        if (file.size <= 0 ||
-            documentBytes > ExternalDropPayload.maxDocumentBytes) {
-          throw const FormatException('拖入文件为空或文档合计超过 128 MiB');
-        }
-        continue;
+      } else if (!file.name.toLowerCase().endsWith('.txt')) {
+        total += file.size;
       }
-      if (file.name.toLowerCase().endsWith('.txt')) {
-        if (file.size <= 0 ||
-            file.size > 4 * ExternalDropPayload.maxTextLength) {
-          throw const FormatException('拖入文字为空或超过 10 万字符');
-        }
-        continue;
-      }
-      if (file.size <= 0 || file.size > ExternalDropPayload.maxImageBytes) {
-        throw const FormatException('拖入图片为空或超过 16 MiB');
-      }
-      total += file.size;
+    }
+    if (documentBytes > ExternalDropPayload.maxDocumentBytes) {
+      throw const FormatException('拖入文件为空或文档合计超过 128 MiB');
     }
     if (total > _maxBatchBytes) {
       throw const FormatException('每批拖入内容不能超过 32 MiB');
     }
-    final text = hasText
-        ? ExternalDropPayload.validateText(accompanyingText)
-        : null;
     final payloads = <ExternalDropPayload>[];
     for (final file in files) {
       if (_disposed) return const [];
-      final bytes = (await file.arrayBuffer().toDart).toDart.asUint8List();
-      if (_disposed) return const [];
-      if (_acceptDocument(file.name)) {
-        payloads.add(
-          ExternalDropPayload.prepareDocument(bytes, file.name, point),
-        );
-      } else if (file.name.toLowerCase().endsWith('.txt')) {
+      try {
+        final document = _acceptDocument(file.name);
+        final plainText = file.name.toLowerCase().endsWith('.txt');
+        if (document) {
+          if (file.size <= 0) {
+            throw const FormatException('拖入文件为空或文档合计超过 128 MiB');
+          }
+        } else if (plainText) {
+          if (file.size <= 0 ||
+              file.size > 4 * ExternalDropPayload.maxTextLength) {
+            throw const FormatException('拖入文字为空或超过 10 万字符');
+          }
+        } else if (file.size <= 0 ||
+            file.size > ExternalDropPayload.maxImageBytes) {
+          throw const FormatException('拖入图片为空或超过 16 MiB');
+        }
+        final bytes = (await file.arrayBuffer().toDart).toDart.asUint8List();
+        if (_disposed) return const [];
+        if (document) {
+          payloads.add(
+            ExternalDropPayload.prepareDocument(bytes, file.name, point),
+          );
+        } else if (plainText) {
+          payloads.add(
+            ExternalDropPayload(
+              position: point,
+              name: file.name,
+              text: ExternalDropPayload.validateText(utf8.decode(bytes)),
+            ),
+          );
+        } else {
+          payloads.add(
+            await ExternalDropPayload.prepareImage(
+              bytes,
+              point,
+              name: file.name,
+            ),
+          );
+        }
+      } catch (error) {
+        failures.add(_itemError(error));
+      }
+    }
+    if (hasText) {
+      try {
         payloads.add(
           ExternalDropPayload(
             position: point,
-            name: file.name,
-            text: ExternalDropPayload.validateText(utf8.decode(bytes)),
+            text: ExternalDropPayload.validateText(accompanyingText),
           ),
         );
-      } else {
-        payloads.add(
-          await ExternalDropPayload.prepareImage(bytes, point, name: file.name),
-        );
+      } catch (error) {
+        failures.add(_itemError(error));
       }
-    }
-    if (text != null) {
-      payloads.add(ExternalDropPayload(position: point, text: text));
     }
     return payloads;
   }
+
+  String _itemError(Object error) =>
+      error is FormatException ? error.message : '拖入失败，请使用导入图片或粘贴';
 
   /// Extract only explicit img src values from the template contents. Template
   /// contents belong to a separate document without a browsing context, so
@@ -346,6 +374,7 @@ class ExternalDropReceiver {
   Future<List<ExternalDropPayload>> _fromSources(
     List<String> sources,
     Offset point,
+    List<String> failures,
   ) async {
     if (sources.length > _maxBatchItems) {
       throw const FormatException('每次最多拖入 8 张图片');
@@ -354,12 +383,13 @@ class ExternalDropReceiver {
     var total = 0;
     for (final source in sources) {
       if (_disposed) return const [];
-      final bytes = await _loadSource(source, _maxBatchBytes - total);
-      total += bytes.length;
-      if (total > _maxBatchBytes) {
-        throw const FormatException('每批拖入内容不能超过 32 MiB');
+      try {
+        final bytes = await _loadSource(source, _maxBatchBytes - total);
+        total += bytes.length;
+        payloads.add(await ExternalDropPayload.prepareImage(bytes, point));
+      } catch (error) {
+        failures.add(_itemError(error));
       }
-      payloads.add(await ExternalDropPayload.prepareImage(bytes, point));
     }
     return payloads;
   }

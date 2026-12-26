@@ -136,6 +136,9 @@ extension LibrarySyncMerge on LibraryRepository {
         for (final id in localRead.notebook.pages.map((p) => p.id))
           if (!pages.contains(id)) 'page/${revision.noteId}/$id',
       },
+      beforePublish: () => NoteSyncEditorGuard.forRepository(
+        this,
+      ).beforePublish([revision.noteId]),
     );
   });
 }

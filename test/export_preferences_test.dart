@@ -8,6 +8,63 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 
 void main() {
+  test(
+    'equivalent nested preferences do not write again, including queued calls',
+    () async {
+      final store = MemoryKeyValueStore();
+      final repo = await LibraryRepository.open(store: store);
+      addTearDown(repo.close);
+      var notifications = 0;
+      repo.preferences.addListener(() => notifications++);
+      final before = store.commitCount;
+      final first = repo.saveSettings({
+        'export': {
+          'format': 'pdf',
+          'pages': [1, 2],
+          'optional': null,
+        },
+      });
+      final second = repo.saveSettings({
+        'export': {
+          'optional': null,
+          'pages': [1, 2],
+          'format': 'pdf',
+        },
+      });
+      await Future.wait([first, second]);
+      expect(store.commitCount, before + 1);
+      expect(notifications, 1);
+      await repo.saveSettings({
+        'export': {
+          'optional': null,
+          'pages': [2, 1],
+          'format': 'pdf',
+        },
+      });
+      expect(store.commitCount, before + 2);
+      expect(notifications, 2);
+    },
+  );
+
+  test(
+    'failed preference save remains retryable and snapshots caller input',
+    () async {
+      final store = MemoryKeyValueStore();
+      final repo = await LibraryRepository.open(store: store);
+      addTearDown(repo.close);
+      final values = <dynamic>[1, 2];
+      store.failNextCommit = true;
+      final failed = repo.saveSettings({'values': values});
+      values.add(3);
+      await expectLater(failed, throwsStateError);
+      expect(repo.settings.containsKey('values'), isFalse);
+      await repo.saveSettings({
+        'values': [1, 2],
+      });
+      expect(repo.settings['values'], [1, 2]);
+    },
+  );
+
   testWidgets('dialog restores choices but uses the current note title', (
     tester,
   ) async {

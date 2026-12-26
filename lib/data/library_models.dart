@@ -8,8 +8,27 @@ const Object _unset = Object();
 
 /// Directory metadata, deliberately distinct from a saveable notebook.
 class NotebookCatalogEntry {
-  NotebookCatalogEntry(Map<String, dynamic> metadata, this.visiblePageCount)
-    : id = metadata['id'] as String,
+  factory NotebookCatalogEntry(
+    Map<String, dynamic> metadata,
+    int visiblePageCount,
+  ) {
+    final pageIds = List<String>.unmodifiable(
+      (metadata['pageIds'] as List).cast<String>(),
+    );
+    return NotebookCatalogEntry._(
+      metadata,
+      visiblePageCount,
+      pageIds,
+      pageIds.toSet(),
+    );
+  }
+
+  NotebookCatalogEntry._(
+    Map<String, dynamic> metadata,
+    this.visiblePageCount,
+    this.pageIds,
+    Set<String> uniquePageIds,
+  ) : id = metadata['id'] as String,
       title = metadata['title'] as String,
       kind = metadata.containsKey('kind')
           ? NotebookKind.parse(metadata['kind'])
@@ -29,15 +48,9 @@ class NotebookCatalogEntry {
               Map<String, dynamic>.from(metadata['newPageStyle'] as Map),
             ),
       chaptersCleared = (metadata['chapters'] as List?)?.isEmpty == true,
-      chapters = NoteChapter.parseList(
-        metadata['chapters'],
-        (metadata['pageIds'] as List).cast<String>().toSet(),
-      ),
-      pageIds = List.unmodifiable(
-        (metadata['pageIds'] as List).cast<String>(),
-      ) {
+      chapters = NoteChapter.parseList(metadata['chapters'], uniquePageIds) {
     if (pageIds.isEmpty ||
-        pageIds.toSet().length != pageIds.length ||
+        uniquePageIds.length != pageIds.length ||
         visiblePageCount < 0 ||
         visiblePageCount > pageIds.length ||
         (metadata['schemaVersion'] ?? 1) != documentSchemaVersion) {
@@ -84,18 +97,49 @@ class NotebookCatalogEntry {
     bool? pinned,
     bool? favorite,
     Object? deletedAt = _unset,
-  }) => NotebookCatalogEntry({
-    ...toMetadata(),
-    if (kind != null) 'kind': kind.name,
-    'scratchpadMode': ?scratchpadMode,
-    'title': ?title,
-    if (!identical(folderId, _unset)) 'folderId': folderId,
-    if (updatedAt != null) 'updatedAt': updatedAt.toIso8601String(),
-    'pinned': ?pinned,
-    'favorite': ?favorite,
-    if (!identical(deletedAt, _unset))
-      'deletedAt': (deletedAt as DateTime?)?.toIso8601String(),
-  }, visiblePageCount);
+  }) => NotebookCatalogEntry._copy(
+    this,
+    title: title,
+    kind: kind,
+    scratchpadMode: scratchpadMode,
+    folderId: folderId,
+    updatedAt: updatedAt,
+    pinned: pinned,
+    favorite: favorite,
+    deletedAt: deletedAt,
+  );
+
+  // Metadata edits can share the already validated immutable page and chapter
+  // lists instead of serializing and reparsing the entire outline.
+  NotebookCatalogEntry._copy(
+    NotebookCatalogEntry source, {
+    String? title,
+    NotebookKind? kind,
+    bool? scratchpadMode,
+    Object? folderId = _unset,
+    DateTime? updatedAt,
+    bool? pinned,
+    bool? favorite,
+    Object? deletedAt = _unset,
+  }) : id = source.id,
+       title = title ?? source.title,
+       kind = kind ?? source.kind,
+       scratchpadMode = scratchpadMode ?? source.scratchpadMode,
+       folderId = identical(folderId, _unset)
+           ? source.folderId
+           : folderId as String?,
+       createdAt = source.createdAt,
+       updatedAt = updatedAt?.toUtc() ?? source.updatedAt,
+       deletedAt = identical(deletedAt, _unset)
+           ? source.deletedAt
+           : (deletedAt as DateTime?)?.toUtc(),
+       pinned = pinned ?? source.pinned,
+       favorite = favorite ?? source.favorite,
+       newPageStyle = source.newPageStyle,
+       pageIds = source.pageIds,
+       chapters = source.chapters,
+       chaptersCleared = source.chaptersCleared,
+       visiblePageCount = source.visiblePageCount;
 }
 
 class NoteFolder {

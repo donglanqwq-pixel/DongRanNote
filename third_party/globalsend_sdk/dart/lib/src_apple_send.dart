@@ -184,7 +184,101 @@ typedef _AppleLimitedPumpDart = int Function(
   Pointer<_DispatchReport>,
 );
 
+typedef _AppleFilePumpC = Int32 Function(
+  Uint64,
+  Uint64,
+  _IdentityView,
+  Pointer<_DispatchOptions>,
+  Pointer<_Signer>,
+  Uint32,
+  Pointer<Void>,
+  Pointer<NativeFunction<_KnownRevokedC>>,
+  Pointer<_DispatchReport>,
+);
+typedef _AppleFilePumpDart = int Function(
+  int,
+  int,
+  _IdentityView,
+  Pointer<_DispatchOptions>,
+  Pointer<_Signer>,
+  int,
+  Pointer<Void>,
+  Pointer<NativeFunction<_KnownRevokedC>>,
+  Pointer<_DispatchReport>,
+);
+
 extension GlobalSendAppleDispatch on GlobalSendNative {
+  bool get supportsAppleFileDispatch =>
+      supportsBatchDispatch &&
+      supportsAppleDirectoryBatch &&
+      _library.providesSymbol('gs_batch_dispatch_pump_file_apple');
+
+  /// ABI 1.128. Run this exact ordinary file request on a separate worker
+  /// while sync is in flight on the same store. Keep both owners alive until
+  /// both workers return. Without a signer this is direct only; a signer
+  /// enables the existing restricted relay policy. Omitted chunk limits mean
+  /// unlimited relay body PUT chunks, not unlimited file size or permission.
+  NativeDispatchReport pumpAppleFileDispatchWork(
+    NativeDispatchWork work, {
+    required String requestId,
+    required NativeDispatchOptions options,
+    required NativeKnownRevoked knownRevoked,
+    NativeIdentitySigner? signer,
+    int? maxUploadChunks,
+  }) {
+    if (!supportsAppleFileDispatch ||
+        (signer != null && !supportsAppleRestrictedRelay)) {
+      throw const GlobalSendNativeException(4);
+    }
+    _unsigned(work.centerId, 'centerId');
+    _unsigned(work.storeId, 'storeId');
+    if (requestId.isEmpty) throw ArgumentError.value(requestId, 'requestId');
+    if (maxUploadChunks != null) {
+      if (signer == null)
+        throw ArgumentError('A relay chunk limit requires a signer');
+      RangeError.checkValueInInterval(
+        maxUploadChunks,
+        1,
+        32,
+        'maxUploadChunks',
+      );
+    }
+    final call = _library.lookupFunction<_AppleFilePumpC, _AppleFilePumpDart>(
+      'gs_batch_dispatch_pump_file_apple',
+    );
+    return using((arena) {
+      final request = _linkString(requestId, 128, arena);
+      NativeDispatchReport pump(
+        Pointer<_Signer> nativeSigner,
+        void Function() rethrowSigner,
+      ) => _pumpDispatch(
+        _library,
+        work,
+        options,
+        knownRevoked,
+        restrictedRelay: false,
+        pumpOverride: (store, center, options, context, revoked, report) {
+          final status = call(
+            store,
+            center,
+            request,
+            options,
+            nativeSigner,
+            maxUploadChunks ?? 0,
+            context,
+            revoked,
+            report,
+          );
+          rethrowSigner();
+          return status;
+        },
+      );
+      if (signer == null) return pump(nullptr, () {});
+      _requireSigner(this);
+      return _withSigner(signer, pump);
+    });
+  }
+
   /// One bounded native direct scheduling step. Keep both original owners alive
   /// until this worker returns. Callbacks are created on this calling isolate.
   NativeDispatchReport pumpAppleBatchDispatchWork(

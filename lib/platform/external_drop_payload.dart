@@ -17,6 +17,7 @@ class ExternalDropPayload {
   final Uint8List? bytes;
   final String? name;
   final bool document;
+
   static const maxImageBytes = 16 * 1024 * 1024;
   static const maxImagePixels = 24000000;
   static const maxTextLength = 100000;

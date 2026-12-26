@@ -95,6 +95,7 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
   Drag? _scrollDrag;
   double _rowExtent = 48;
   bool _singleItem = false;
+  bool _preferBelow = false;
 
   @override
   bool get wantKeepAlive => _entry != null;
@@ -223,6 +224,7 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
   Future<int?> openMenu<T>({
     required List<PopupMenuEntry<T>> entries,
     required String label,
+    bool preferBelow = false,
   }) {
     if (!mounted || entries.isEmpty) return Future.value(null);
     if (_entry != null && !_closing) {
@@ -230,6 +232,7 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
       return Future.value(null);
     }
     _label = label;
+    _preferBelow = preferBelow;
     _singleItem = entries.whereType<PopupMenuItem<T>>().length == 1;
     _menu = (context) => ConstrainedBox(
       constraints: BoxConstraints(
@@ -459,6 +462,7 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
       widget.matchSourceEdge,
       _rowExtent,
       _singleItem && widget.matchSourceEdge,
+      _preferBelow,
     );
     _geometry = layout;
     final active = _sourceEnabled && !_closing && _animation.isCompleted;
@@ -810,10 +814,11 @@ Path connectedCardMenuPath(
     fullEdge ? sourceCross / 2 : minimumThickness / 2,
   );
   final menuRadius = math.min(26.0, math.min(menu.width, menu.height) / 2);
-  final nearRadius = math.min(
-    menuRadius,
-    math.max(0.0, menuCross / 2 - half - 8),
-  );
+  // A list button stays over its row while the panel slides in from the
+  // window edge. Only the straight part of the facing edge can take the neck.
+  final edgeRoom =
+      menuCross / 2 - dot(menu.center - card.center, tangent).abs() - half;
+  final nearRadius = math.min(menuRadius, math.max(0.0, edgeRoom - 8));
   RRect body(Rect rect, bool source) {
     final r = Radius.circular(source ? cardRadius : menuRadius);
     final facing = Radius.circular(
@@ -850,7 +855,7 @@ Path connectedCardMenuPath(
     if (edge == sourceEdge && fullEdge) continue;
     final room = edge == sourceEdge
         ? sourceCross / 2 - cardRadius - half
-        : menuCross / 2 - nearRadius - half;
+        : edgeRoom - nearRadius;
     final fillet = math.max(
       0.0,
       math.min(8.0, math.min((targetEdge - sourceEdge) / 2, room)),
@@ -899,6 +904,7 @@ class _CardMenuLayout extends SingleChildLayoutDelegate {
     this.matchSourceEdge,
     this.rowExtent,
     this.singleItem,
+    this.preferBelow,
   );
   final Rect source;
   final EdgeInsets safe;
@@ -906,6 +912,7 @@ class _CardMenuLayout extends SingleChildLayoutDelegate {
   final bool matchSourceEdge;
   final double rowExtent;
   final bool singleItem;
+  final bool preferBelow;
   final changed = ValueNotifier(0);
   Rect card = Rect.zero, menu = Rect.zero;
   bool horizontal = true, positive = true;
@@ -949,13 +956,24 @@ class _CardMenuLayout extends SingleChildLayoutDelegate {
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
     final width = math.max(0.0, constraints.maxWidth - safe.horizontal);
     final height = math.max(0.0, constraints.maxHeight - safe.vertical);
+    final menuMinWidth = singleItem
+        ? _singleButtonMenuMinWidth
+        : noteCommandMenuMinWidth;
+    // A short viewport (e.g. keyboard open) may not fit even one command.
+    var verticalLimit = height - liftedSize.height - cardMenuGap;
+    if (preferBelow) {
+      final room = math.max(
+        constraints.maxHeight - safe.bottom - source.center.dy,
+        source.center.dy - safe.top,
+      );
+      verticalLimit = math.min(
+        verticalLimit,
+        room - liftedSize.height / 2 - cardMenuGap,
+      );
+    }
     horizontal =
-        liftedSize.width +
-            cardMenuGap +
-            (singleItem
-                ? _singleButtonMenuMinWidth
-                : noteCommandMenuMinWidth) <=
-        width;
+        !(preferBelow && verticalLimit >= rowExtent) &&
+        liftedSize.width + cardMenuGap + menuMinWidth <= width;
     return BoxConstraints(
       minWidth: !horizontal && matchSourceEdge
           ? math.min(liftedSize.width, width)
@@ -966,9 +984,7 @@ class _CardMenuLayout extends SingleChildLayoutDelegate {
       maxWidth: horizontal
           ? math.min(320.0, width - liftedSize.width - cardMenuGap)
           : width,
-      maxHeight: horizontal
-          ? height
-          : math.max(0.0, height - liftedSize.height - cardMenuGap),
+      maxHeight: horizontal ? height : math.max(0.0, verticalLimit),
     );
   }
 
@@ -1018,6 +1034,18 @@ class _CardMenuLayout extends SingleChildLayoutDelegate {
             childSize.width,
             childSize.height,
           );
+    if (preferBelow && !horizontal && targetMenu.width <= available.width) {
+      targetMenu = targetMenu.shift(
+        Offset(
+          targetMenu.left.clamp(
+                available.left,
+                available.right - targetMenu.width,
+              ) -
+              targetMenu.left,
+          0,
+        ),
+      );
+    }
     final group = targetCard.expandToInclude(targetMenu);
     final shift = Offset(
       group.width > available.width

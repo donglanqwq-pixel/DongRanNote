@@ -134,8 +134,9 @@ void main() {
           final data = (await image.toByteData(
             format: ui.ImageByteFormat.png,
           ))!;
-          await File('$_out/normal-ten-$dock.png')
-              .writeAsBytes(data.buffer.asUint8List());
+          final outputFile = File('$_out/normal-ten-$dock.png');
+          await outputFile.parent.create(recursive: true);
+          await outputFile.writeAsBytes(data.buffer.asUint8List());
         } finally {
           image.dispose();
         }

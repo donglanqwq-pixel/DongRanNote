@@ -4,7 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
-    show kIsWeb, defaultTargetPlatform, listEquals;
+    show compute, kIsWeb, defaultTargetPlatform, listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
@@ -13,7 +13,9 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../core/editor_controller.dart';
+import '../core/feature_defaults.dart';
 import '../core/geometry.dart';
+import '../core/ink.dart' show selectionBoundsOf;
 import '../core/interaction.dart';
 import '../core/models.dart';
 import '../core/reusable_content.dart';
@@ -21,9 +23,10 @@ import '../core/paper_appearance.dart';
 import '../core/scribble.dart';
 import '../core/viewport.dart';
 import '../data/export_service.dart';
-import '../data/export_preferences.dart';
+import 'notebook_export.dart';
 import '../data/library_repository.dart';
 import '../data/notebook_autosave.dart';
+import '../platform/note_sync_controller.dart' show NoteSyncScope;
 import '../data/note_sync_editor_guard.dart';
 import '../data/media_service.dart';
 import '../data/note_search.dart';
@@ -32,7 +35,6 @@ import 'chapter_outline.dart';
 import 'library_background.dart';
 import 'reusable_content_dialog.dart';
 import '../data/image_import.dart';
-import '../data/encoded_image_size.dart';
 import '../platform/native_files.dart';
 import '../platform/clipboard_write.dart';
 import '../platform/external_drop.dart';
@@ -230,6 +232,29 @@ class EditorScreen extends StatefulWidget {
 
 class _EditorScreenState extends State<EditorScreen>
     with WidgetsBindingObserver {
+  // This template never classifies input. Each editor gets its own mutable
+  // inference session, sharing only the parsed, read-only forest parameters.
+  static ScribbleEraseRecognizer? _recognizerModel;
+  static Future<ScribbleEraseRecognizer>? _recognizerModelLoading;
+
+  static Future<ScribbleEraseRecognizer> _readRecognizerModel() async {
+    try {
+      final json = await rootBundle.loadString(
+        'assets/models/scribble_intent_v2.json',
+      );
+      final loaded = await compute(
+        ScribbleEraseRecognizer.fromJson,
+        json,
+        debugLabel: 'scribble-model',
+      );
+      if (loaded.available) _recognizerModel = loaded;
+      return loaded;
+    } finally {
+      // Failed asset reads or invalid models remain retryable on the next open.
+      _recognizerModelLoading = null;
+    }
+  }
+
   late final EditorController editor;
   late final MediaService media =
       widget.openingMedia ??
@@ -249,6 +274,10 @@ class _EditorScreenState extends State<EditorScreen>
   final canvasKey = GlobalKey<NoteCanvasState>();
   final _overlayKey = GlobalKey();
   final _safeOverlayKey = GlobalKey();
+  final _entryBackSurfaceKey = GlobalKey();
+  final _entryBackStatusKey = GlobalKey();
+  final _entryBackUtilityKey = GlobalKey();
+  final _entryBackLayout = ValueNotifier(0);
   late final _EditorWorkspaceState? _workspace;
   bool get _activeWindow =>
       _workspace?.host == null ||
@@ -258,6 +287,11 @@ class _EditorScreenState extends State<EditorScreen>
   late final _toolbarGeometry =
       _workspace?.geometry ?? FloatingToolbarGeometry();
   Timer? _toolSwitchTimer;
+  Timer? _entryBackTimer;
+  bool _entryBackInitialized = false;
+  bool _entryBackVisible = false, _entryBackDismissed = true;
+  Offset _entryBackPosition = const Offset(12, 12);
+  Object? _entryBackObstacles;
   InputTool? _toolSwitchTool;
   int _toolSwitchGeneration = 0;
   late final pencil = _workspace?.pencil ?? PencilBridge();
@@ -286,10 +320,12 @@ class _EditorScreenState extends State<EditorScreen>
   int _dropGeneration = 0;
 
   ScribbleEraseRecognizer? recognizer;
+  bool _loadingRecognizer = false;
   BrushPreset brush = const BrushPreset();
   final _settingsVisibility = ValueNotifier(false);
   bool _settingsBusy = false;
-  bool _busyValue = false, pagesVisible = false, canLeave = false;
+  bool _busyValue = false, pagesVisible = false;
+  final _canLeave = ValueNotifier(false);
   bool _leaving = false;
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
   bool get _lifecycleActive => _lifecycleState == AppLifecycleState.resumed;
@@ -304,7 +340,7 @@ class _EditorScreenState extends State<EditorScreen>
     _settingsVisibility.value = value;
   }
 
-  bool get busy => _busyValue;
+  bool get busy => _busyValue || _publishingSync;
   set busy(bool value) {
     if (value != _busyValue) _invalidateDrop();
     _busyValue = value;
@@ -371,12 +407,13 @@ class _EditorScreenState extends State<EditorScreen>
       _jumpRequest++;
       _clearPageSelection();
     }
-    if (value) _workspacePrebuilt = true;
+    if (value) _workspaceWarm.value = true;
     _utilityVisibleValue = value;
   }
 
-  bool _settingsPrebuilt = false, _workspacePrebuilt = false;
   Timer? _panelWarmup;
+  final _settingsWarm = ValueNotifier(false);
+  final _workspaceWarm = ValueNotifier(false);
   final _paperWarm = ValueNotifier(false);
   Widget? _workspaceBody;
   SettingsScreen? _settingsBody;
@@ -419,6 +456,8 @@ class _EditorScreenState extends State<EditorScreen>
   late final NotebookAutosave _autosave;
   VoidCallback? _removeSyncEditor;
   Future<void>? _syncApplying;
+  bool _publishingSync = false;
+  final _documentInput = GlobalKey();
   int _activeEditorCommands = 0;
   Timer? _hydrationTimer, _positionTimer;
   Future<void>? _hydration;
@@ -433,6 +472,7 @@ class _EditorScreenState extends State<EditorScreen>
   bool _openingDirty = false, _openingRequested = false;
   final _partialOpeningSnapshots = Expando<bool>('partial-opening-snapshot');
   String? _rememberedPageId;
+  bool _positionPending = false;
   late final void Function() _removeCloseGuard;
   LibraryRepository get repo => widget.repository;
   late final Map<String, dynamic> _liveToolSettings =
@@ -491,7 +531,13 @@ class _EditorScreenState extends State<EditorScreen>
           _partialOpeningSnapshots[note] = true;
           _openingDirty = true;
         }
-        _autosave.schedule(note);
+        final sync = mounted
+            ? context.getInheritedWidgetOfExactType<NoteSyncScope>()?.notifier
+            : null;
+        _autosave.schedule(
+          note,
+          syncing: sync != null && sync.registered && sync.targets.isNotEmpty,
+        );
       },
     );
     final opening = widget.opening;
@@ -532,20 +578,13 @@ class _EditorScreenState extends State<EditorScreen>
     coordinator.addListener(_syncDisplayedTools);
     coordinator.temporaryEraser.onDoubleTapSwitch = (tool) =>
         unawaited(_showPencilToolSwitch(tool));
+    // A warm model is part of the initial canvas, without scheduling a second
+    // shell build. Later preference changes publish through setState below.
+    if (featureEnabled(settings, 'smartErase')) {
+      recognizer = _recognizerModel?.newSession();
+    }
     _applySettings();
     repo.preferences.addListener(_applySettings);
-    rootBundle
-        .loadString('assets/models/scribble_intent_v2.json')
-        .then((json) {
-          if (mounted) {
-            setState(() => recognizer = ScribbleEraseRecognizer.fromJson(json));
-          }
-        })
-        .catchError((Object _) {
-          if (mounted) {
-            setState(() => recognizer = ScribbleEraseRecognizer.disabled());
-          }
-        });
     if (_workspace == null) {
       pencil.initialize().then((_) {
         if (mounted) setState(() {});
@@ -567,7 +606,8 @@ class _EditorScreenState extends State<EditorScreen>
       pdf: true,
       accept: (point) => (_workspace?.current ?? this)._acceptDrop(point),
       onBegin: (point) => (_workspace?.current ?? this)._beginDrop(point),
-      onDrop: (values) => (_workspace?.current ?? this)._receiveDrop(values),
+      onDrop: (values, rejectedItems) =>
+          (_workspace?.current ?? this)._receiveDrop(values, rejectedItems),
       onError: (message) {
         if (mounted) showNotice(context, message);
       },
@@ -609,10 +649,31 @@ class _EditorScreenState extends State<EditorScreen>
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_entryBackInitialized) return;
+    _entryBackInitialized = true;
+    final touchPlatform =
+        defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android;
+    if (!touchPlatform || useCompactNotePanels(context)) return;
+    _entryBackVisible = true;
+    _entryBackDismissed = false;
+    _entryBackTimer = Timer(const Duration(seconds: 15), () {
+      if (!mounted) return;
+      setState(() => _entryBackVisible = false);
+      // Keep only the normal fade; layout listeners stop at the deadline.
+      _entryBackTimer = Timer(const Duration(milliseconds: 220), () {
+        if (mounted) setState(() => _entryBackDismissed = true);
+      });
+    });
+  }
+
   void _schedulePanelWarmup() {
     if (_panelWarmup != null ||
         !_lifecycleActive ||
-        (_settingsPrebuilt && _workspacePrebuilt && _paperWarm.value)) {
+        (_settingsWarm.value && _workspaceWarm.value && _paperWarm.value)) {
       return;
     }
     _panelWarmup = Timer(const Duration(milliseconds: 500), () {
@@ -627,10 +688,10 @@ class _EditorScreenState extends State<EditorScreen>
               (route.isCurrent &&
                   route.animation?.status == AnimationStatus.completed))) {
         // Mount at most one layout per idle turn; an early tap opens normally.
-        if (!_settingsPrebuilt) {
-          setState(() => _settingsPrebuilt = true);
-        } else if (!_workspacePrebuilt) {
-          setState(() => _workspacePrebuilt = true);
+        if (!_settingsWarm.value) {
+          _settingsWarm.value = true;
+        } else if (!_workspaceWarm.value) {
+          _workspaceWarm.value = true;
         } else {
           // Mount the fields in a separate quiet turn, not on the tap frame.
           _paperWarm.value = true;
@@ -648,8 +709,13 @@ class _EditorScreenState extends State<EditorScreen>
     switch (event) {
       case PointerDownEvent():
         _heldOpeningPointers.add(event.pointer);
+        _autosave.setTouching(true);
       case PointerUpEvent() || PointerCancelEvent() || PointerRemovedEvent():
         if (!_heldOpeningPointers.remove(event.pointer)) return;
+        _autosave.setTouching(_heldOpeningPointers.isNotEmpty);
+        if (_positionPending && _heldOpeningPointers.isEmpty) {
+          _schedulePositionSave();
+        }
       case PointerMoveEvent():
         if (!_heldOpeningPointers.contains(event.pointer)) return;
       default:
@@ -777,11 +843,7 @@ class _EditorScreenState extends State<EditorScreen>
   void _dropPageChanged() {
     if (_rememberedPageId != editor.page.id) {
       _rememberedPageId = editor.page.id;
-      _positionTimer?.cancel();
-      _positionTimer = Timer(
-        const Duration(milliseconds: 500),
-        _rememberPosition,
-      );
+      _schedulePositionSave();
     }
     if (_dropPageId != null && editor.page.id != _dropPageId) {
       _dropGeneration++;
@@ -789,7 +851,19 @@ class _EditorScreenState extends State<EditorScreen>
     }
   }
 
+  void _schedulePositionSave() {
+    _positionTimer?.cancel();
+    _positionPending = true;
+    if (_heldOpeningPointers.isNotEmpty) return;
+    _positionTimer = Timer(const Duration(milliseconds: 500), () {
+      if (_heldOpeningPointers.isEmpty) _rememberPosition();
+    });
+  }
+
   void _rememberPosition() {
+    _positionPending = false;
+    _positionTimer?.cancel();
+    _positionTimer = null;
     final id = editor.page.id;
     unawaited(
       repo.rememberNotebookPage(editor.notebook.id, id).catchError((Object _) {
@@ -959,7 +1033,10 @@ class _EditorScreenState extends State<EditorScreen>
     return true;
   }
 
-  Future<void> _receiveDrop(List<ExternalDropPayload> values) async {
+  Future<void> _receiveDrop(
+    List<ExternalDropPayload> values,
+    List<String> rejectedItems,
+  ) async {
     final token = _dropGeneration, pageId = _dropPageId, point = _dropPoint;
     bool valid() =>
         mounted &&
@@ -969,81 +1046,113 @@ class _EditorScreenState extends State<EditorScreen>
         repo.restoreEpoch == _restoreEpoch &&
         ModalRoute.of(context)?.isCurrent == true;
     if (point == null || !valid()) return;
-    final documents = values.where((value) => value.document).toList();
-    if (documents.isNotEmpty && (!await _completeForCommand() || !valid())) {
+    final hasDocuments = values.any((value) => value.document);
+    if (hasDocuments && (!await _completeForCommand() || !valid())) {
       return;
     }
     final pdfPages = <NotePage>[];
     final chapters = <NoteChapter>[];
     final outlineWarnings = <String>[];
     final objects = <NoteObject>[];
-    // Validate/decode every image before writing any asset or document object.
+    final failures = List<String>.of(rejectedItems);
     for (final value in values) {
-      final bytes = value.bytes;
-      if (bytes == null || value.document) continue;
-      final source = await encodedImageSize(bytes);
-      if (source.width * source.height > ExternalDropPayload.maxImagePixels) {
-        throw const FormatException('拖入图片上限为 2400 万像素');
-      }
-      ui.Codec? codec;
-      ui.Image? image;
+      if (!valid()) return;
       try {
-        codec = await ui.instantiateImageCodec(
-          bytes,
-          targetWidth: 32,
-          allowUpscaling: false,
-        );
-        image = (await codec.getNextFrame()).image;
-      } finally {
-        image?.dispose();
-        codec?.dispose();
-      }
-      if (!valid()) return;
-    }
-    for (final value in values) {
-      if (!valid()) return;
-      if (value.document) {
-        final imported = await media.importDroppedPaper(
-          value.bytes!,
-          value.name!,
-        );
-        pdfPages.addAll(imported.pages);
-        chapters.addAll(imported.chapters);
-        if (imported.outlineWarning case final warning?) {
-          outlineWarnings.add('${value.name}：$warning');
+        if (value.document) {
+          final imported = await media.importDroppedPaper(
+            value.bytes!,
+            value.name!,
+          );
+          pdfPages.addAll(imported.pages);
+          chapters.addAll(imported.chapters);
+          if (imported.outlineWarning case final warning?) {
+            outlineWarnings.add('${value.name}：$warning');
+          }
+          continue;
         }
-        continue;
-      }
-      final offset =
-          point + Offset(objects.length * 16.0, objects.length * 16.0);
-      if (value.bytes != null) {
-        final object = await media.importImage(value.bytes!, value.name!);
-        objects.add(
-          canvasKey.currentState?.placeInsertedImage(object, anchor: offset) ??
-              object.copyWith(position: offset),
-        );
-      } else {
-        objects.add(
-          NoteObject(
-            id: newId('text'),
-            type: ObjectType.text,
-            text: ExternalDropPayload.validateText(value.text!),
-            position: offset,
-            width: 330,
-            height: 240,
-          ),
-        );
+        final offset =
+            point + Offset(objects.length * 16.0, objects.length * 16.0);
+        if (value.bytes != null) {
+          final object = await media.importImage(
+            value.bytes!,
+            value.name!,
+            dropPixelLimit: ExternalDropPayload.maxImagePixels,
+          );
+          objects.add(
+            canvasKey.currentState?.placeInsertedImage(
+                  object,
+                  anchor: offset,
+                ) ??
+                object.copyWith(position: offset),
+          );
+        } else {
+          objects.add(
+            NoteObject(
+              id: newId('text'),
+              type: ObjectType.text,
+              text: ExternalDropPayload.validateText(value.text!),
+              position: offset,
+              width: 330,
+              height: 240,
+            ),
+          );
+        }
+      } on MediaContentFormatException catch (error) {
+        failures.add('${value.name ?? '拖入内容'}：${error.message}');
       }
     }
     if (!valid()) return;
+    if (objects.isEmpty && pdfPages.isEmpty) {
+      if (failures.isNotEmpty) throw FormatException(failures.join('\n'));
+      return;
+    }
     _cancel();
     editor.insertDroppedContent(objects, pdfPages, chapters: chapters);
-    if (mounted && outlineWarnings.isNotEmpty) {
-      showNotice(context, outlineWarnings.join('\n'));
+    final notices = [
+      if (failures.isNotEmpty) '部分内容未导入：${failures.join('\n')}',
+      ...outlineWarnings,
+    ];
+    if (mounted && notices.isNotEmpty) showNotice(context, notices.join('\n'));
+  }
+
+  Future<void> _loadRecognizer() async {
+    if (_loadingRecognizer ||
+        recognizer != null ||
+        !featureEnabled(settings, 'smartErase')) {
+      return;
+    }
+    if (_recognizerModel case final model?) {
+      // Enabling intent after mount must also update the existing canvas.
+      setState(() => recognizer = model.newSession());
+      return;
+    }
+    _loadingRecognizer = true;
+    try {
+      // Mount the usable paper and tools first. Do not wait for the entrance
+      // animation or an idle timeout: the first completed stroke needs intent.
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted ||
+          repo.restoreEpoch != _restoreEpoch ||
+          !featureEnabled(settings, 'smartErase')) {
+        return;
+      }
+      final loaded = await (_recognizerModelLoading ??= _readRecognizerModel());
+      if (mounted &&
+          repo.restoreEpoch == _restoreEpoch &&
+          featureEnabled(settings, 'smartErase')) {
+        setState(() => recognizer = loaded.newSession());
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => recognizer = ScribbleEraseRecognizer.disabled());
+      }
+    } finally {
+      _loadingRecognizer = false;
     }
   }
 
   void _applySettings() {
+    unawaited(_loadRecognizer());
     // The settings drawer edits the same persisted preset as the pen panel.
     // Do not replace an in-flight local brush edit with its previous snapshot.
     if (settings['currentBrush'] case final Map saved
@@ -1084,6 +1193,7 @@ class _EditorScreenState extends State<EditorScreen>
       _schedulePanelWarmup();
     } else {
       _heldOpeningPointers.clear();
+      _autosave.setTouching(false);
       _panelWarmup?.cancel();
       _panelWarmup = null;
     }
@@ -1136,8 +1246,12 @@ class _EditorScreenState extends State<EditorScreen>
 
   @override
   void dispose() {
+    _entryBackTimer?.cancel();
+    _entryBackLayout.dispose();
     _removeSyncEditor?.call();
     _panelWarmup?.cancel();
+    _settingsWarm.dispose();
+    _workspaceWarm.dispose();
     _paperWarm.dispose();
     _hydrationTimer?.cancel();
     _finishPropertyExit(false);
@@ -1153,6 +1267,7 @@ class _EditorScreenState extends State<EditorScreen>
     _toolSwitchGeneration++;
     _toolSwitchTimer?.cancel();
     _settingsVisibility.dispose();
+    _canLeave.dispose();
     if (_workspace == null) _workspaceScroll.dispose();
     _navigationDeletionTimer?.cancel();
     _navigationScroll.dispose();
@@ -1262,7 +1377,7 @@ class _EditorScreenState extends State<EditorScreen>
     }
     if (_openingDirty && !await _completeForCommand()) return;
     await _autosave.settle();
-    await repo.flush();
+    // Editor writes above are awaited; unrelated reads do not block return.
     if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
     if (saveError != null || _brushSaveFailed) {
       showNotice(context, '仍有未保存修改，请重试保存后再退出。');
@@ -1275,7 +1390,7 @@ class _EditorScreenState extends State<EditorScreen>
       return;
     }
     if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-    setState(() => canLeave = true);
+    _canLeave.value = true;
     _rememberPosition();
     await _closeEditorView();
   }
@@ -1287,7 +1402,7 @@ class _EditorScreenState extends State<EditorScreen>
       return;
     }
     if (!await workspace.host!.close(workspace.viewId) && mounted) {
-      setState(() => canLeave = false);
+      _canLeave.value = false;
       showNotice(context, '拖放结束后再关闭笔记');
     }
   }
@@ -1304,15 +1419,17 @@ class _EditorScreenState extends State<EditorScreen>
       _utilityVisible = false;
       _dismissCommandPopover();
       _propertyTool = null;
-      _settingsPrebuilt = true;
+      _settingsWarm.value = true;
       _settingsVisible = true;
     });
   });
 
-  Future<void> _withRemoteSync(Future<void> Function() apply) async {
+  void _checkSyncIdle() {
     if (!mounted ||
         busy ||
         _settingsVisible ||
+        _settingsBusy ||
+        _dismissImageProperties != null ||
         _leaving ||
         ModalRoute.isCurrentOf(context) == false ||
         _toolsActionPending ||
@@ -1320,40 +1437,59 @@ class _EditorScreenState extends State<EditorScreen>
         _propertyTool != null ||
         _commandSession != null ||
         _heldOpeningPointers.isNotEmpty ||
+        NoteCanvasState.hasPendingEditorInput(editor) ||
         editor.hasTransaction ||
         coordinator.hasActiveTransaction) {
       throw const NoteSyncEditorBusyException();
     }
+  }
+
+  // Only the last storage write can replace this canvas. Set the existing
+  // hit-test gate synchronously: a frame callback would leave a down-event race.
+  void _setPublishingSync(bool value) {
+    _publishingSync = value;
+    if (_documentInput.currentContext?.findRenderObject()
+        case final RenderAbsorbPointer input) {
+      input.absorbing = busy;
+    }
+  }
+
+  Future<void> _withRemoteSync(Future<void> Function() apply) async {
+    _checkSyncIdle();
     final completion = Completer<void>();
     _syncApplying = completion.future;
-    setState(() {
-      busy = true;
-      progress = 0;
-    });
-    _dismissCommandPopover();
+    final repository = repo;
+    VoidCallback? stopWatching;
     try {
-      await NoteCanvasState.settleEditorInput(editor);
-      await _endImageProperties();
-      _cancel();
-      _commitRecentBrushColor();
-      await _flushBrushSettings();
-      if (_brushSaveFailed) throw StateError('工具属性未保存，请重试');
       await _ensureNotebookComplete();
+      _checkSyncIdle();
       await _autosave.flush();
-      await repo.flushOrThrow();
-      if (!mounted || repo.restoreEpoch != _restoreEpoch) {
-        throw StateError('编辑器已关闭或资料库已恢复，暂缓同步应用');
+      await repository.flushOrThrow(notebookId: editor.notebook.id);
+      if (!mounted || repository.restoreEpoch != _restoreEpoch) {
+        throw const NoteSyncEditorBusyException();
       }
       final before = editor.notebook;
-      final savedBefore = await repo.loadNotebook(before.id);
-      final pageId = editor.page.id;
-      final canvas = canvasKey.currentState;
-      final center = canvas?.viewportSize.center(Offset.zero);
-      final anchor = center == null ? null : canvas!.screenToPage(center);
+      final revision = editor.committedRevision;
+      final savedBefore =
+          repository.notebook(before.id) ??
+          await repository.loadNotebook(before.id);
+      // The user owns input throughout preparation. If they started editing,
+      // retry the original incoming batch against the newly saved revision.
+      stopWatching = NoteSyncEditorGuard.forRepository(repository)
+          .watchPublication(before.id, () {
+            _checkSyncIdle();
+            if (repository.restoreEpoch != _restoreEpoch ||
+                editor.committedRevision != revision ||
+                _autosave.hasPendingChanges ||
+                _openingDirty) {
+              throw const NoteSyncEditorBusyException();
+            }
+            _setPublishingSync(true);
+          });
       await apply();
-      if (!mounted) return;
+      if (!mounted || !_publishingSync) return;
       if (repo.restoreEpoch != _restoreEpoch) {
-        setState(() => canLeave = true);
+        _canLeave.value = true;
         await _closeEditorView();
         return;
       }
@@ -1363,11 +1499,12 @@ class _EditorScreenState extends State<EditorScreen>
           await _workspace!.removePane(before.id);
           return;
         }
-        setState(() => canLeave = true);
+        _canLeave.value = true;
         await _closeEditorView();
         return;
       }
-      final after = await repo.loadNotebook(before.id);
+      final after =
+          repo.notebook(before.id) ?? await repo.loadNotebook(before.id);
       if (!mounted || identical(savedBefore, after)) return;
       // Catalog-only mutations keep every persisted page instance. Changes
       // from a received snapshot or a restore replace those instances.
@@ -1380,6 +1517,11 @@ class _EditorScreenState extends State<EditorScreen>
         return;
       }
       if (!identical(before, after)) {
+        // A page turn or pan during preparation must not be undone.
+        final pageId = editor.page.id;
+        final canvas = canvasKey.currentState;
+        final center = canvas?.viewportSize.center(Offset.zero);
+        final anchor = center == null ? null : canvas!.screenToPage(center);
         _searchGeneration++;
         _searchNotebook = null;
         _searchHits = const [];
@@ -1399,7 +1541,8 @@ class _EditorScreenState extends State<EditorScreen>
         }
       }
     } finally {
-      if (mounted) setState(() => busy = false);
+      stopWatching?.call();
+      if (_publishingSync && mounted) _setPublishingSync(false);
       _syncApplying = null;
       completion.complete();
     }
@@ -1428,7 +1571,7 @@ class _EditorScreenState extends State<EditorScreen>
     });
     if (!mounted || repo.restoreEpoch == _restoreEpoch) return;
     _cancel();
-    setState(() => canLeave = true);
+    _canLeave.value = true;
     await WidgetsBinding.instance.endOfFrame;
     if (mounted) await _closeEditorView();
   }
@@ -1566,6 +1709,11 @@ class _EditorScreenState extends State<EditorScreen>
       return false;
     }
     final bar = _popoverToolbar;
+    final entryBack = _bounds(_entryBackSurfaceKey);
+    if (entryBack != null &&
+        entryBack.inflate(3 * NoteGlassSurface.blurSigma).overlaps(ink)) {
+      return false;
+    }
     // A Gaussian backdrop samples to approximately three standard deviations.
     return bar != null &&
         !bar.inflate(3 * NoteGlassSurface.blurSigma).overlaps(ink);
@@ -2592,63 +2740,19 @@ class _EditorScreenState extends State<EditorScreen>
       );
       return;
     }
-    await showExportDialog(
+    await showNotebookExport(
       _popoverContext,
-      editor.notebook,
-      editor.pageIndex,
+      repo: repo,
+      media: media,
+      notebook: editor.notebook,
+      currentPage: editor.pageIndex,
       anchor: anchor,
       axis: _popoverAxis,
       toolbar: _popoverToolbar,
-      preferences: ExportPreferences.fromJson(
-        repo.settings[ExportPreferences.settingsKey],
-      ),
-      preview: (page, options) async {
-        final cache = MediaService(repo, pixelBudget: 12 * 1024 * 1024);
-        cache.pinPages([page], pixels: 800);
-        try {
-          return await ExportService(cache).renderImage(
-            page,
-            ExportOptions(
-              format: options.format == ExportFormat.jpg
-                  ? ExportFormat.jpg
-                  : ExportFormat.png,
-              scale: math.min(
-                options.scale,
-                800 / math.max(page.width, page.height),
-              ),
-              quality: options.quality,
-              includeBackground: options.includeBackground,
-              watermark: options.watermark,
-              watermarkText: options.watermarkText,
-              watermarkSize: options.watermarkSize,
-              watermarkMargin: options.watermarkMargin,
-              watermarkOpacity: options.watermarkOpacity,
-              paperTheme: options.paperTheme,
-              adaptInkLightness: options.adaptInkLightness,
-              adjustPdfBackground: options.adjustPdfBackground,
-            ),
-          );
-        } finally {
-          cache.dispose();
-        }
-      },
-      prepare: (request) async {
+      settleInput: () async {
         await NoteCanvasState.settleEditorInput(editor);
         if (!mounted || repo.restoreEpoch != _restoreEpoch) return null;
-        final note = editor.notebook;
-        await repo.saveSettings({
-          ExportPreferences.settingsKey: request.preferences.toJson(),
-        });
-        final result = await ExportService(media).export(note, request.options);
-        if (!mounted || repo.restoreEpoch != _restoreEpoch) return null;
-        if (result.warnings.isNotEmpty) {
-          showNotice(context, result.warnings.join('；'));
-        }
-        return PreparedNoteFile(
-          bytes: result.bytes,
-          filename: '${request.filename}.${result.extension}',
-          mimeType: result.mimeType,
-        );
+        return editor.notebook;
       },
     );
   });
@@ -3054,7 +3158,8 @@ class _EditorScreenState extends State<EditorScreen>
   });
 
   Future<void> _withPencilInput(Future<void> Function() command) async {
-    if (_syncApplying != null) return;
+    if (_publishingSync) await _syncApplying;
+    if (!mounted) return;
     _activeEditorCommands++;
     try {
       if (NoteCanvasState.hasPendingEditorInput(editor)) {
@@ -3067,8 +3172,7 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   void _afterPencilInput(VoidCallback command) {
-    if (_syncApplying != null) return;
-    if (!NoteCanvasState.hasPendingEditorInput(editor)) {
+    if (!_publishingSync && !NoteCanvasState.hasPendingEditorInput(editor)) {
       command();
       return;
     }
@@ -3176,10 +3280,7 @@ class _EditorScreenState extends State<EditorScreen>
       return KeyEventResult.ignored;
     }
     final key = event.logicalKey;
-    if (_workspace?.swap.isCompleted == false ||
-        _settingsBusy ||
-        busy ||
-        _syncApplying != null) {
+    if (_workspace?.swap.isCompleted == false || _settingsBusy || busy) {
       return KeyEventResult.handled;
     }
     final focusContext = FocusManager.instance.primaryFocus?.context;
@@ -3434,11 +3535,12 @@ class _EditorScreenState extends State<EditorScreen>
 
   Widget _selectionMenu() => LayoutBuilder(
     builder: (context, constraints) {
-      final bounds = editor.selectionBounds;
+      final objects = editor.selectedObjects;
+      final bounds = selectionBoundsOf(objects);
       final state = canvasKey.currentState;
       if (state == null) return const SizedBox.shrink();
       if (bounds != null) {
-        _selectionExitObjects = editor.selectedObjects;
+        _selectionExitObjects = objects;
         _selectionExitRevision = editor.selectionRevision;
         final corners = [
           bounds.topLeft,
@@ -3592,6 +3694,119 @@ class _EditorScreenState extends State<EditorScreen>
     ),
   );
 
+  Widget _tabletEntryBack() {
+    if (_entryBackDismissed || _toolsOpening) {
+      return const SizedBox.shrink();
+    }
+    // Sibling controls finish their layout after this build. Recheck once,
+    // without rebuilding the editor or restarting the entry deadline.
+    final obstacles = (
+      editor.hasSelection ? editor.notebook : null,
+      editor.hasSelection,
+      saveError,
+      _openingError,
+      _searchHit,
+      _utilityVisible,
+      _propertyTool,
+      _commandSession,
+    );
+    if (_entryBackVisible && _entryBackObstacles != obstacles) {
+      _entryBackObstacles = obstacles;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _entryBackVisible) _entryBackLayout.value++;
+      });
+    }
+    return Positioned.fill(
+      child: AnimatedBuilder(
+        animation: _entryBackVisible
+            ? Listenable.merge([
+                _toolbarGeometry.widgetChanges,
+                _entryBackLayout,
+                if (editor.hasSelection) viewport,
+              ])
+            : kAlwaysDismissedAnimation,
+        builder: (context, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            const side = 48.0;
+            var left = _entryBackPosition.dx, top = _entryBackPosition.dy;
+            if (_entryBackVisible) {
+              left = 12;
+              top = 12;
+              final overlay = _safeOverlayKey.currentContext
+                  ?.findRenderObject();
+              final toolbar = overlay is RenderBox
+                  ? _toolbarGeometry.boundsIn(overlay)
+                  : null;
+              Rect? localBounds(GlobalKey key) {
+                final rect = _bounds(key);
+                return rect != null && overlay is RenderBox
+                    ? Rect.fromPoints(
+                        overlay.globalToLocal(rect.topLeft),
+                        overlay.globalToLocal(rect.bottomRight),
+                      )
+                    : null;
+              }
+
+              final obstacles = <Rect>[
+                ?toolbar,
+                if (editor.hasSelection) ?localBounds(_selectionSurfaceKey),
+                if (saveError != null ||
+                    _openingError != null ||
+                    _searchHit != null)
+                  ?localBounds(_entryBackStatusKey),
+                if (_utilityVisible) ?localBounds(_entryBackUtilityKey),
+              ];
+              final xs = [12.0, ...obstacles.map((rect) => rect.right + 8)]
+                ..sort();
+              final ys = [12.0, ...obstacles.map((rect) => rect.bottom + 8)]
+                ..sort();
+              placement:
+              for (final y in ys) {
+                for (final x in xs) {
+                  final candidate = Rect.fromLTWH(x, y, side, side);
+                  if (candidate.right <= constraints.maxWidth &&
+                      candidate.bottom <= constraints.maxHeight &&
+                      obstacles.every(
+                        (rect) => !rect.inflate(4).overlaps(candidate),
+                      )) {
+                    left = x;
+                    top = y;
+                    break placement;
+                  }
+                }
+              }
+              _entryBackPosition = Offset(left, top);
+            }
+            return Stack(
+              children: [
+                Positioned(
+                  left: left,
+                  top: top,
+                  child: NotePresence(
+                    visible: _entryBackVisible,
+                    child: NoteGlassSurface(
+                      key: _entryBackSurfaceKey,
+                      radius: 14,
+                      child: SizedBox.square(
+                        dimension: side,
+                        child: ToolButton(
+                          key: const ValueKey('tablet-entry-back'),
+                          icon: LucideIcons.arrowLeft,
+                          label: '返回笔记库',
+                          onPressed: () => unawaited(leave()),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   SettingsScreen _settingsContent() {
     final current = _settingsBody;
     if (current != null && current.capabilities == pencil.capabilities) {
@@ -3641,7 +3856,11 @@ class _EditorScreenState extends State<EditorScreen>
       child: FadeTransition(
         opacity: workspace?.swapOpacity ?? kAlwaysCompleteAnimation,
         child: ClipRect(
-          child: AbsorbPointer(absorbing: busy, child: child),
+          child: AbsorbPointer(
+            key: _documentInput,
+            absorbing: busy,
+            child: child,
+          ),
         ),
       ),
       builder: (_, canvas) => LayoutBuilder(
@@ -3684,18 +3903,25 @@ class _EditorScreenState extends State<EditorScreen>
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-    animation: Listenable.merge([editor, viewport, repo.preferences]),
-    builder: (context, _) => PopScope(
-      canPop: !_activePane || canLeave,
-      onPopInvokedWithResult: (didPop, result) {
-        if (_activePane &&
-            !didPop &&
-            !_settingsBusy &&
-            !busy &&
-            !_dismissEditorPanel()) {
-          unawaited(leave());
-        }
-      },
+    // NoteCanvas owns viewport updates. Only document/preferences changes
+    // rebuild the editor chrome; selection placement listens locally below.
+    animation: Listenable.merge([editor, repo.preferences]),
+    builder: (context, _) => ValueListenableBuilder<bool>(
+      valueListenable: _canLeave,
+      builder: (context, canLeave, child) => PopScope(
+        canPop: !_activePane || canLeave,
+        onPopInvokedWithResult: (didPop, result) {
+          if (_activePane &&
+              !didPop &&
+              !_settingsBusy &&
+              !busy &&
+              !_dismissEditorPanel()) {
+            unawaited(leave());
+          }
+        },
+        child: child!,
+      ),
+      // Updating the exit guard must not rebuild the retained canvas.
       child: NoteGlassBackdrop(
         color: Color(paperDisplayColor(editor.page.background)),
         child: _editorBody(
@@ -3721,6 +3947,7 @@ class _EditorScreenState extends State<EditorScreen>
                               magnifierObstacles: () => [
                                 ?_popoverToolbar,
                                 ?_bounds(_selectionSurfaceKey),
+                                ?_bounds(_entryBackSurfaceKey),
                               ],
                               transparentBackdrop:
                                   _workspace != null &&
@@ -3752,7 +3979,10 @@ class _EditorScreenState extends State<EditorScreen>
                                   _selectionExitAnchor = null;
                                   _selectionExitObjects = const [];
                                 },
-                                child: _selectionMenu(),
+                                child: AnimatedBuilder(
+                                  animation: viewport,
+                                  builder: (_, _) => _selectionMenu(),
+                                ),
                               ),
                             ),
                           ),
@@ -3774,8 +4004,10 @@ class _EditorScreenState extends State<EditorScreen>
                             child: Stack(
                               key: _safeOverlayKey,
                               children: [
+                                _tabletEntryBack(),
                                 _avoidToolbarForEditorError(
                                   child: NoteContentTransition(
+                                    key: _entryBackStatusKey,
                                     duration: const Duration(milliseconds: 180),
                                     reverseDuration: const Duration(
                                       milliseconds: 120,
@@ -3800,7 +4032,12 @@ class _EditorScreenState extends State<EditorScreen>
                                           ),
                                   ),
                                 ),
-                                Positioned.fill(child: _utilityPanels()),
+                                Positioned.fill(
+                                  child: ValueListenableBuilder<bool>(
+                                    valueListenable: _workspaceWarm,
+                                    builder: (_, _, _) => _utilityPanels(),
+                                  ),
+                                ),
                               ],
                             ),
                           ),
@@ -3821,9 +4058,14 @@ class _EditorScreenState extends State<EditorScreen>
                             key: const ValueKey('settings-panel-container'),
                             child: Align(
                               alignment: Alignment.centerLeft,
-                              child: _EditorSettingsDrawer(
-                                visible: _settingsVisible,
-                                prebuilt: _settingsPrebuilt,
+                              child: ValueListenableBuilder<bool>(
+                                valueListenable: _settingsWarm,
+                                builder: (_, warm, child) =>
+                                    _EditorSettingsDrawer(
+                                      visible: _settingsVisible,
+                                      prebuilt: warm,
+                                      child: child!,
+                                    ),
                                 child: SizedBox(
                                   key: const ValueKey('editor-settings-panel'),
                                   width: math.min(
@@ -3859,9 +4101,9 @@ class _EditorScreenState extends State<EditorScreen>
                           ),
                           Positioned.fill(
                             child: AbsorbPointer(
-                              absorbing: busy,
+                              absorbing: _busyValue,
                               child: NotePresence(
-                                visible: busy,
+                                visible: _busyValue,
                                 child: ColoredBox(
                                   color: const Color(0x66000000),
                                   child: Center(
@@ -3878,11 +4120,7 @@ class _EditorScreenState extends State<EditorScreen>
                                                   : null,
                                             ),
                                             const SizedBox(height: 12),
-                                            Text(
-                                              _syncApplying != null
-                                                  ? '同步中…'
-                                                  : '整理中…',
-                                            ),
+                                            const Text('整理中…'),
                                           ],
                                         ),
                                       ),
@@ -4185,6 +4423,15 @@ class _EditorScreenState extends State<EditorScreen>
     _cancel();
     editor.setPage(index);
   }
+
+  void _renameNotebook() => _runUtility(() async {
+    final name = await requestText(
+      context,
+      '重命名笔记',
+      value: editor.notebook.title,
+    );
+    if (name != null && mounted) editor.rename(name);
+  });
 
   void _runUtility(VoidCallback action) {
     if (!_utilityVisible || _toolsActionPending) return;
@@ -4530,7 +4777,10 @@ class _EditorScreenState extends State<EditorScreen>
       );
       if (inputs != _workspaceBodyInputs) {
         _workspaceBodyInputs = inputs;
-        _workspaceBody = _utilityPanel();
+        _workspaceBody = KeyedSubtree(
+          key: _entryBackUtilityKey,
+          child: _utilityPanel(),
+        );
       }
     }
     final content = _workspaceBody!;
@@ -4543,7 +4793,7 @@ class _EditorScreenState extends State<EditorScreen>
         return overlay is RenderBox ? _toolbarGeometry.boundsIn(overlay) : null;
       },
       utilityVisible: _utilityVisible,
-      prebuilt: _workspacePrebuilt,
+      prebuilt: _workspaceWarm.value,
       utilityBuilder: (contentInsets, reveal) => KeyedSubtree(
         key: const ValueKey('editor-utility-panel'),
         child: _panel(
@@ -4584,20 +4834,39 @@ class _EditorScreenState extends State<EditorScreen>
                   key: const ValueKey('page-workspace-heading'),
                   children: [
                     Expanded(
-                      child: Text(
-                        editor.notebook.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(
-                              fontWeight: FontWeight.w600,
-                              color: foreground,
+                      child: Tooltip(
+                        message: '重命名笔记',
+                        child: TextButton(
+                          key: const ValueKey('page-workspace-rename'),
+                          onPressed: _renameNotebook,
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.standard,
+                            alignment: Alignment.centerLeft,
+                            minimumSize: const Size(44, 44),
+                            padding: EdgeInsets.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            foregroundColor: foreground,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
                             ),
+                          ),
+                          child: Text(
+                            editor.notebook.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                  color: foreground,
+                                ),
+                          ),
+                        ),
                       ),
                     ),
                     IconButton(
                       tooltip: '关闭笔记与页面',
                       style: IconButton.styleFrom(
+                        visualDensity: VisualDensity.standard,
                         minimumSize: const Size.square(44),
                         maximumSize: const Size.square(44),
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -4786,14 +5055,7 @@ class _EditorScreenState extends State<EditorScreen>
                     _UtilityAction(
                       icon: LucideIcons.penLine,
                       label: '重命名笔记',
-                      onPressed: () => _runUtility(() async {
-                        final name = await requestText(
-                          context,
-                          '重命名笔记',
-                          value: editor.notebook.title,
-                        );
-                        if (name != null && mounted) editor.rename(name);
-                      }),
+                      onPressed: _renameNotebook,
                     ),
                     _UtilityAction(
                       icon: LucideIcons.search,
@@ -4913,7 +5175,13 @@ class _EditorScreenState extends State<EditorScreen>
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 28),
+                      Text(
+                        '已选 ${objects.length}',
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(color: foreground),
+                      ),
+                      const SizedBox(width: 8),
                       ...<Widget>[
                         ToolButton(
                           compact: true,
@@ -5066,10 +5334,13 @@ class _EditorScreenState extends State<EditorScreen>
     Rect bounds, {
     NoteCardMenuAnchorState? card,
   }) async {
-    final page = editor.notebook.pages
-        .where((page) => page.id == pageId)
-        .firstOrNull;
-    if (page == null) return;
+    final pages = editor.notebook.pages;
+    final sourceIndex = pages.indexWhere((page) => page.id == pageId);
+    if (sourceIndex < 0) return;
+    final page = pages[sourceIndex];
+    final pageNumber = editor.notebookComplete
+        ? sourceIndex + 1
+        : widget.opening!.entry.pageIds.indexOf(pageId) + 1;
     PopupMenuItem<String> action(
       String value,
       IconData icon,
@@ -5091,7 +5362,7 @@ class _EditorScreenState extends State<EditorScreen>
           entries: [
             action('new', LucideIcons.filePlus2, '新增页面'),
             action('template', LucideIcons.layoutGrid, '从模板新增'),
-            action('duplicate', LucideIcons.copyPlus, '复制当前页'),
+            action('duplicate', LucideIcons.copyPlus, '复制第 $pageNumber 页'),
             const PopupMenuDivider(),
             action('pdf', LucideIcons.fileText, '插入 PDF'),
             action('image', LucideIcons.fileImage, '插入图片页'),
@@ -5102,7 +5373,12 @@ class _EditorScreenState extends State<EditorScreen>
             action('label', LucideIcons.penLine, '重命名'),
             action('select', LucideIcons.listChecks, '多选'),
             const PopupMenuDivider(),
-            action('delete', LucideIcons.trash2, '删除当前页', destructive: true),
+            action(
+              'delete',
+              LucideIcons.trash2,
+              '删除第 $pageNumber 页',
+              destructive: true,
+            ),
           ],
         ).whenComplete(() {
           if (mounted && _liftedPage.value == pageId) _liftedPage.value = null;

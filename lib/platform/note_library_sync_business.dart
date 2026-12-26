@@ -1,7 +1,7 @@
 part of 'note_sync_business.dart';
 
 class _LibraryNotePlan {
-  const _LibraryNotePlan(
+  _LibraryNotePlan(
     this.remote,
     this.selected,
     this.head,
@@ -16,7 +16,45 @@ class _LibraryNotePlan {
   final NativeCausalOrder order;
   final bool sameContent;
   String get objectId => 'notebook/${remote.noteId}';
+
+  // The projection is already validated. Topology retries need only the
+  // notebook and page headers, never the strokes or the attachment contents.
+  late final NotebookCatalogEntry catalogEntry = _catalogEntry();
+  NotebookCatalogEntry _catalogEntry() {
+    final projection = remote.projection!;
+    final header = _notebookHeader(projection);
+    var visible = 0;
+    for (final id in (header['pageIds'] as List).cast<String>()) {
+      final page =
+          projection.records[(
+            kind: NoteSyncRecordKind.page,
+            parentId: projection.noteId,
+            id: id,
+          )]!;
+      if (decodeJsonMap(page)['automaticBlank'] != true) visible++;
+    }
+    return NotebookCatalogEntry(header, visible);
+  }
+
+  Iterable<AssetRecord> get assets sync* {
+    final projection = remote.projection;
+    if (projection == null || projection.attachments.isEmpty) return;
+    for (final id in projection.attachments.keys) {
+      final bytes = projection
+          .records[(kind: NoteSyncRecordKind.asset, parentId: '', id: id)]!;
+      yield AssetRecord.fromJson(decodeJsonMap(bytes));
+    }
+  }
 }
+
+Map<String, dynamic> _notebookHeader(NoteSyncProjection projection) =>
+    decodeJsonMap(
+      projection.records[(
+        kind: NoteSyncRecordKind.notebook,
+        parentId: '',
+        id: projection.noteId,
+      )]!,
+    );
 
 class _LibraryFolderPlan {
   const _LibraryFolderPlan(
@@ -71,7 +109,10 @@ class _LibraryTransactionPlan {
 }
 
 extension NoteLibrarySyncBusiness on NoteSyncBusiness {
-  bool _sameNotebookContent(NoteSyncProjection? a, NoteSyncProjection? b) {
+  Future<bool> _sameNotebookContent(
+    NoteSyncProjection? a,
+    NoteSyncProjection? b,
+  ) {
     return _sameProjection(
       a,
       b,
@@ -86,7 +127,7 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
 
   Future<_LibraryNotePlan> _planLibraryNote(
     NoteSyncMessage message,
-    NoteSyncIncomingBatch batch,
+    NoteSyncRevision remote,
     LibrarySyncCatalog catalog,
   ) async {
     final repo = repository;
@@ -99,7 +140,6 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
     if (read == null && catalog.notebooks.containsKey(message.noteId)) {
       throw const StoreConflictException(message: '同步准备期间资料库已改变');
     }
-    final local = await _projection(read);
     var head = await repo.syncHead(message.noteId);
     var selected = head == null
         ? null
@@ -107,9 +147,25 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
     if (head != null && selected == null) {
       throw const FormatException('同步当前修订正文缺失');
     }
+    // The retained proof covers the exact catalog entry, assets and head.
+    // Keep the committed read for the final repository checkpoint check; a
+    // different read checkpoint must still take the full projection path.
+    final reuse =
+        selected != null &&
+        (_retainedLibraryNotes[message.noteId]?.matches(
+              catalog,
+              message.noteId,
+              head,
+            ) ??
+            false) &&
+        (read == null ||
+            (read.catalogRevision == catalog.catalogRevision &&
+                read.restoreEpoch == catalog.restoreEpoch));
+    final local = reuse ? selected.projection : await _projection(read);
     if ((selected != null &&
+            !reuse &&
             (head!.businessEpoch != catalog.businessEpoch ||
-                !_sameNotebookContent(selected.projection, local))) ||
+                !await _sameNotebookContent(selected.projection, local))) ||
         (selected == null && local != null)) {
       selected = await _retainLocal(
         noteId: message.noteId,
@@ -121,27 +177,6 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
       );
       head = await repo.syncHead(message.noteId);
     }
-    NoteSyncProjection? base;
-    if (message.kind == NoteSyncMessageKind.delta) {
-      final body = await repo.readSyncRevision(
-        NoteSyncRevision.contentIdFor(message.noteId, message.baseRevisionId!),
-      );
-      if (body == null ||
-          body.deleted ||
-          sdk.compare(body.message.version, message.parents.single) !=
-              NativeCausalOrder.equal) {
-        throw const NoteSyncBaseMissingException();
-      }
-      base = body.projection;
-    }
-    final incoming = message.kind == NoteSyncMessageKind.delete
-        ? null
-        : message.materialize(
-            base: base,
-            actualBaseRevisionId: message.baseRevisionId,
-            receivedAttachments: batch.attachments,
-          );
-    final remote = NoteSyncRevision.fromMessage(message, projection: incoming);
     final order = selected == null
         ? NativeCausalOrder.after
         : sdk.compare(message.version, selected.message.version);
@@ -155,7 +190,8 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
       head,
       read,
       order,
-      _sameNotebookContent(local, incoming),
+      order == NativeCausalOrder.after &&
+          await _sameNotebookContent(local, remote.projection),
     );
   }
 
@@ -228,15 +264,20 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
 
   /// Only the business planner lives here. Scheduling, routing, persistent
   /// delivery and causal comparison continue to use the shared SDK.
-  Future<void> _applyLibrary(NoteSyncIncomingBatch batch) async {
-    final message = NoteLibrarySyncMessage.decode(batch.payload);
-    final ids = [
-      for (final t in message.transactions)
-        for (final n in t.notebooks) n.noteId,
-    ];
+  Future<void> _applyLibrary(
+    NoteSyncIncomingBatch batch,
+    NoteLibrarySyncMessage message,
+  ) async {
+    final incoming = <String, NoteSyncRevision>{};
+    for (final transaction in message.transactions) {
+      for (final note in transaction.notebooks) {
+        incoming[note.noteId] = await _prepareIncoming(note, batch);
+      }
+    }
+    // Recheck receipt, epoch, local projections and heads after editors save.
     await NoteSyncEditorGuard.forRepository(
       repository,
-    ).withSavedEditors(ids, () async {
+    ).withSavedEditors(incoming.keys, () async {
       if (await lookup(batch.key) != null) return;
       final catalog = await repository.captureSyncCatalog();
       if (batch.key.businessEpoch != catalog.businessEpoch ||
@@ -249,7 +290,7 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
       for (final t in message.transactions) {
         final notes = <_LibraryNotePlan>[], folders = <_LibraryFolderPlan>[];
         for (final n in t.notebooks) {
-          notes.add(await _planLibraryNote(n, batch, catalog));
+          notes.add(await _planLibraryNote(n, incoming[n.noteId]!, catalog));
         }
         for (final f in t.folders) {
           folders.add(await _planLibraryFolder(f, catalog));
@@ -271,11 +312,7 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
               notes.remove(p.remote.noteId);
               continue;
             }
-            final note = p.remote.projection!.toSnapshot().notebooks.single;
-            notes[note.id] = NotebookCatalogEntry({
-              ...note.toJson(),
-              'pageIds': note.pages.map((p) => p.id).toList(),
-            }, note.pages.where((p) => !p.automaticBlank).length);
+            notes[p.remote.noteId] = p.catalogEntry;
           }
           for (final p in t.folders.where(
             (p) => p.order == NativeCausalOrder.after,
@@ -348,7 +385,7 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
           'revisionContentIds': sortedRefs,
         }),
       );
-      await repository.commitLibrarySyncApplication(
+      final committed = await repository.commitLibrarySyncApplication(
         checkpoint: catalog,
         result: result,
         notebooks: [
@@ -383,6 +420,27 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
               ),
         ],
       );
+      if (identical(committed, result)) {
+        _justCommitted = (
+          result,
+          Map.unmodifiable({
+            ...nativeNoteRevisionMetadata([
+              for (final t in plans)
+                for (final p in t.notebooks) ...[
+                  p.remote,
+                  if (p.selected != null) p.selected!,
+                ],
+            ]),
+            ...nativeFolderRevisionMetadata([
+              for (final t in plans)
+                for (final p in t.folders) ...[
+                  p.remote,
+                  if (p.selected != null) p.selected!,
+                ],
+            ]),
+          }),
+        );
+      }
     });
   }
 
@@ -396,9 +454,7 @@ extension NoteLibrarySyncBusiness on NoteSyncBusiness {
       for (final p in t.notebooks.where(
         (p) => p.order == NativeCausalOrder.after,
       )) {
-        for (final a
-            in p.remote.projection?.toSnapshot().assets.values ??
-                <AssetRecord>[]) {
+        for (final a in p.assets) {
           final old = catalog.assets[a.id];
           if (old != null && (old.sha256 != a.sha256 || old.size != a.size)) {
             t.retain('asset-identity');

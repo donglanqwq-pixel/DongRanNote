@@ -9,6 +9,7 @@ import 'package:lightweight_notes/core/editor_controller.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/data/pdf_import.dart';
+import 'support/host_pdfium.dart';
 
 Future<Uint8List> fixture({bool outline = true}) async {
   final doc = pdf.PdfDocument();
@@ -27,16 +28,7 @@ void main() {
   setUpAll(() async {
     await Directory('build/test_pdf_cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    for (final path in [
-      'build/native_assets/linux/libpdfium.so',
-      'build/native_assets/macos/libpdfium.dylib',
-      'build/native_assets/windows/pdfium.dll',
-    ]) {
-      if (File(path).existsSync()) {
-        Pdfrx.pdfiumModulePath = File(path).absolute.path;
-        break;
-      }
-    }
+    useHostPdfium();
   });
   test(
     'real nested PDF outline maps one-based pages; legacy no-outline import',

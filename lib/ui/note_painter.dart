@@ -455,6 +455,32 @@ class NotePainter extends CustomPainter {
       outer.right >= inner.right &&
       outer.bottom >= inner.bottom;
 
+  /// Full-page thumbnail drawing with the same appearance and object transform.
+  /// The caller retains exclusive canvas ownership while ink work yields.
+  Future<void> paintObjectCooperatively(
+    Canvas canvas,
+    NoteObject object, {
+    required void Function() checkShouldContinue,
+  }) async {
+    checkShouldContinue();
+    if (object.type != ObjectType.ink) {
+      paintObject(canvas, object);
+      return;
+    }
+    object = paperAppearanceObject(object, page.background, appearance);
+    canvas.save();
+    try {
+      applyObjectTransform(canvas, object);
+      await paintInkCooperatively(
+        canvas,
+        object,
+        checkShouldContinue: checkShouldContinue,
+      );
+    } finally {
+      canvas.restore();
+    }
+  }
+
   /// Only the native viewport refinement path uses cooperative material work.
   /// Export, live-pen previews and the complete-vector cache retain their APIs.
   Future<void> prepareInkObject(

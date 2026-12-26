@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/derived_cache.dart';
+import 'package:lightweight_notes/data/idle_page_scope.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
 
@@ -14,6 +15,7 @@ class _Cache implements DerivedCache {
   final checked = <String>[];
   final removed = <String>[];
   int puts = 0;
+  bool full = false;
 
   @override
   Future<Uint8List?> get(String key, String version) async {
@@ -30,6 +32,7 @@ class _Cache implements DerivedCache {
 
   @override
   Future<void> put(String key, String version, Uint8List data) async {
+    if (full && stopPrefetchBeforeEviction()) return;
     puts++;
     entries[key] = (version, Uint8List.fromList(data));
   }
@@ -132,6 +135,62 @@ Map<String, dynamic> _backupNotes(Uint8List bytes) => {
 };
 
 void main() {
+  test('cache pressure stops cold scanning but keeps newer edits', () async {
+    final raw = _Store();
+    await _seed(raw);
+    final repo = await _open(raw);
+    addTearDown(repo.close);
+    final cache = raw.derivedCache;
+    await repo.prepareIdleStep(() => true);
+    expect(cache.checked, ['p/page/a/a-page']);
+    cache.full = true;
+    await repo.renameNotebook('b', 'edited');
+    await _drain(repo);
+    expect(cache.checked, ['p/page/a/a-page', 'n/a', 'n/b']);
+    expect(cache.entries.keys, unorderedEquals(['p/page/a/a-page', 'n/b']));
+    final restored = _backupNotes(await repo.exportBackup());
+    expect(restored.keys, unorderedEquals(['a', 'b']));
+    expect(restored['b']['title'], 'edited');
+  });
+
+  test('oversized backup misses stay quiet until notebook content changes', () async {
+    final raw = _Store();
+    final repo = await _open(raw);
+    addTearDown(repo.close);
+    var seed = 7;
+    final text = String.fromCharCodes(List.generate(64 * 1024, (_) {
+      seed = (seed * 1664525 + 1013904223) & 0xffffffff;
+      return 33 + ((seed >> 16) % 90);
+    }));
+    final large = Notebook(
+      id: 'large',
+      title: 'large',
+      pages: [
+        NotePage(id: 'large-page', objects: [
+          for (var i = 0; i < 520; i++)
+            NoteObject(id: 'text-$i', type: ObjectType.text, text: text),
+        ]),
+      ],
+    );
+    await repo.saveNotebook(large);
+    await _drain(repo);
+    expect(raw.derivedCache.entries.containsKey('n/large'), isFalse);
+    raw.derivedCache.checked.clear();
+    for (var i = 0; i < 2; i++) {
+      final backup = await repo.exportBackup();
+      expect(backup, isNotEmpty);
+      expect(repo.hasIdleWork, isFalse);
+      await _drain(repo);
+    }
+    expect(raw.derivedCache.checked, isEmpty);
+
+    final small = large.copyWith(pages: [NotePage(id: 'large-page')]);
+    await repo.saveNotebook(small);
+    await _drain(repo);
+    expect(raw.derivedCache.entries.containsKey('n/large'), isTrue);
+    expect(_backupNotes(await repo.exportBackup())['large'], small.toJson());
+  });
+
   test(
     'idle pruning retains OCR for live pages and removes orphan results',
     () async {
@@ -619,6 +678,22 @@ void main() {
       },
     );
   }
+
+  test('idle receiver leases do not restart cache preparation', () async {
+    final raw = _Store();
+    await _seed(raw);
+    final cold = await _open(raw);
+    (await cold.acquireSyncEpochLease()).close();
+    var polls = 0;
+    raw.onBatch = () async {
+      polls++;
+      (await cold.acquireSyncEpochLease()).close();
+    };
+    await _drain(cold);
+    expect(polls, greaterThan(0));
+    expect(raw.derivedCache.entries, hasLength(4));
+    await cold.close();
+  });
 
   test(
     'loss of idle status cancels the page and retries without publication',

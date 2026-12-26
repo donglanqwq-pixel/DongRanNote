@@ -9,6 +9,7 @@ import 'package:lightweight_notes/data/export_service.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:pdfrx/pdfrx.dart';
+import 'support/host_pdfium.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -61,7 +62,7 @@ void main() {
     final upright=inkPointWidth(const InkPoint(0,0,tilt:0),null,b);
     expect(inkPointWidth(const InkPoint(0,0,tilt:1.4),null,b),greaterThan(9*upright));
     Pdfrx.cacheDirectoryPath=Directory('build/test_pdf_cache').absolute.path;
-    Pdfrx.pdfiumModulePath=File('build/native_assets/windows/pdfium.dll').absolute.path;
+    useHostPdfium();
     await media.initializePdf();
     final pdf=(await service.export(note,const ExportOptions(format:ExportFormat.pdf))).bytes;
     final doc=await PdfDocument.openData(pdf);

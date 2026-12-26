@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:image/image.dart' as img;
@@ -12,72 +13,76 @@ import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/ui/library_note_drag.dart';
 
 void main() {
-  testWidgets('touch moves folders and the complete mixed selection together', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(1180, 820);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-    final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
-    final a = await repo.createFolder('A');
-    final b = await repo.createFolder('B');
-    final c = await repo.createFolder('C');
-    final n = await repo.createNotebook('One');
-    final m = await repo.createNotebook('Two');
-    final root = GlobalKey();
-    await tester.pumpWidget(
-      RepaintBoundary(
-        key: root,
-        child: MaterialApp(
-          theme: ThemeData(platform: TargetPlatform.iOS),
-          home: LibraryScreen(repository: repo),
+  testFlutterDragWidgets(
+    'touch moves folders and the complete mixed selection together',
+    (tester) async {
+      tester.view.physicalSize = const Size(1180, 820);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+      final a = await repo.createFolder('A');
+      final b = await repo.createFolder('B');
+      final c = await repo.createFolder('C');
+      final n = await repo.createNotebook('One');
+      final m = await repo.createNotebook('Two');
+      final root = GlobalKey();
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: root,
+          child: MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: LibraryScreen(repository: repo),
+          ),
         ),
-      ),
-    );
-    Future<void> ready() async {
-      await tester.pumpAndSettle();
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 100)),
       );
-      await tester.pumpAndSettle();
-    }
+      Future<void> ready() async {
+        await tester.pumpAndSettle();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await tester.pumpAndSettle();
+      }
 
-    await ready();
-    Finder folder(String id) => find.byKey(ValueKey('folder-card-$id'));
-    Future<void> move(Finder from, Finder to) async {
-      final drag = await tester.startGesture(tester.getCenter(from));
-      await tester.pump(const Duration(milliseconds: 540));
-      expect(find.byKey(const ValueKey('library-drag-preview')), findsNothing);
-      await drag.moveBy(const Offset(24, 0));
-      await tester.pump();
-      expect(
-        find.byKey(const ValueKey('library-drag-preview')),
-        findsOneWidget,
-      );
-      await drag.moveTo(tester.getCenter(to));
-      await tester.pumpAndSettle();
-      await drag.up();
       await ready();
-    }
+      Finder folder(String id) => find.byKey(ValueKey('folder-card-$id'));
+      Future<void> move(Finder from, Finder to) async {
+        final drag = await tester.startGesture(tester.getCenter(from));
+        await tester.pump(const Duration(milliseconds: 540));
+        expect(
+          find.byKey(const ValueKey('library-drag-preview')),
+          findsNothing,
+        );
+        await drag.moveBy(const Offset(24, 0));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('library-drag-preview')),
+          findsOneWidget,
+        );
+        await drag.moveTo(tester.getCenter(to));
+        await tester.pumpAndSettle();
+        await drag.up();
+        await ready();
+      }
 
-    await move(folder(a.id), folder(b.id));
-    expect(repo.folder(a.id)!.parentId, b.id);
-    await tester.tap(find.byKey(const ValueKey('library-select')));
-    await tester.pumpAndSettle();
-    for (final key in [
-      'folder-select-${b.id}',
-      'note-select-${n.id}',
-      'note-select-${m.id}',
-    ]) {
-      await tester.tap(find.byKey(ValueKey(key)));
+      await move(folder(a.id), folder(b.id));
+      expect(repo.folder(a.id)!.parentId, b.id);
+      await tester.tap(find.byKey(const ValueKey('library-select')));
       await tester.pumpAndSettle();
-    }
-    await move(find.byKey(ValueKey('note-card-${m.id}')), folder(c.id));
-    expect(repo.folder(a.id)!.parentId, b.id);
-    expect(repo.folder(b.id)!.parentId, c.id);
-    expect(repo.catalogEntry(n.id)!.folderId, c.id);
-    expect(repo.catalogEntry(m.id)!.folderId, c.id);
-  });
+      for (final key in [
+        'folder-select-${b.id}',
+        'note-select-${n.id}',
+        'note-select-${m.id}',
+      ]) {
+        await tester.tap(find.byKey(ValueKey(key)));
+        await tester.pumpAndSettle();
+      }
+      await move(find.byKey(ValueKey('note-card-${m.id}')), folder(c.id));
+      expect(repo.folder(a.id)!.parentId, b.id);
+      expect(repo.folder(b.id)!.parentId, c.id);
+      expect(repo.catalogEntry(n.id)!.folderId, c.id);
+      expect(repo.catalogEntry(m.id)!.folderId, c.id);
+    },
+  );
   test(
     'paper-relative hotspot preserves .2 and .8 across scroll and resize',
     () {
@@ -116,7 +121,7 @@ void main() {
     },
   );
 
-  testWidgets(
+  testFlutterDragWidgets(
     'drag reuses painted paper pixels at .2 and .8 without building another thumbnail',
     (tester) async {
       tester.view.physicalSize = const Size(1400, 1000);
@@ -264,7 +269,7 @@ void main() {
     },
   );
 
-  testWidgets(
+  testFlutterDragWidgets(
     'removing a dragged source cancels its avatar without a late folder move',
     (tester) async {
       tester.view.physicalSize = const Size(1400, 1000);
@@ -302,4 +307,20 @@ void main() {
       await repo.close();
     },
   );
+}
+
+// These assertions inspect Flutter avatars, not an operating-system drag session.
+void testFlutterDragWidgets(
+  String description,
+  Future<void> Function(WidgetTester) body,
+) {
+  testWidgets(description, (tester) async {
+    final previous = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    try {
+      await body(tester);
+    } finally {
+      debugDefaultTargetPlatformOverride = previous;
+    }
+  });
 }

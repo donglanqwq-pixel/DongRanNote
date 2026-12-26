@@ -141,6 +141,8 @@ class NoteSyncDiscovery {
   bool _closed = false;
   bool _disposed = false;
   bool _announcing = false;
+  final _seenPeers = <String, int>{};
+  final _clock = Stopwatch()..start();
 
   bool get active => (_udp != null || _androidId != null) && !_closed;
   bool get coversAllInterfaces =>
@@ -172,6 +174,21 @@ class NoteSyncDiscovery {
     });
     unawaited(_announce());
     unawaited(_receive());
+  }
+
+  /// A newly arrived peer may have missed our previous multicast. Only
+  /// answer authenticated announcements, once per presence, not every nonce.
+  void peerSeen(String sourceIp) {
+    if (!active) return;
+    final now = _clock.elapsedMilliseconds;
+    _seenPeers.removeWhere((_, last) => now - last >= 30000);
+    final joining = !_seenPeers.containsKey(sourceIp);
+    _seenPeers[sourceIp] = now;
+    if (joining) announceNow();
+  }
+
+  void announceNow() {
+    if (active) unawaited(_announce());
   }
 
   Future<void> _announce() async {

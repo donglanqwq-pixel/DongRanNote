@@ -269,7 +269,16 @@ void main() {
     expect(safe.inflate(.5).contains(outlineBounds.topLeft), isTrue);
     expect(safe.inflate(.5).contains(outlineBounds.bottomRight), isTrue);
     final commandBounds = <String, String>{};
-    for (final label in ['重命名', '复制', '移动', '收藏', '置顶', '导出', '删除']) {
+    for (final label in [
+      '重命名',
+      '复制',
+      '移动',
+      '收藏',
+      '置顶',
+      '导出 PDF / 图片',
+      '导出可编辑笔记',
+      '删除',
+    ]) {
       final command = find.widgetWithText(TextButton, label);
       expect(command.hitTestable(), findsOneWidget);
       final rect = tester.getRect(command);
@@ -553,15 +562,14 @@ void main() {
               progress: progress,
               brightness: dark ? Brightness.dark : Brightness.light,
             );
-            final predicted = Color.alphaBlend(
+            expect(
               NoteGlassSurface.backgroundOf(
                 tester.element(find.byType(NoteGlassSurface)),
-              ).withValues(alpha: (0x0f / 255) * progress),
-              mapped,
+              ),
+              Colors.transparent,
             );
             for (var channel = 0; channel < 3; channel++) {
-              final expected =
-                  [predicted.r, predicted.g, predicted.b][channel] * 255;
+              final expected = [mapped.r, mapped.g, mapped.b][channel] * 255;
               expect(
                 samples[i][channel],
                 closeTo(expected, 3),
@@ -576,11 +584,18 @@ void main() {
             expect(white, lessThan(255));
             expect(black, lessThan(samples[2][0]));
             expect(white, greaterThan(samples[2][0]));
-            expect(
-              difference(samples[3], samples[4]),
-              greaterThan(15),
-              reason: 'backdrop hue must remain visible',
-            );
+            // The neutral offset cancels between the two swatches. At full
+            // compression the mean separation is 59 * .24 = 14.16 levels.
+            final gain = 1 - .76 * progress;
+            final cool = colors[3], warm = colors[4];
+            final delta = [cool.r - warm.r, cool.g - warm.g, cool.b - warm.b];
+            for (var channel = 0; channel < 3; channel++) {
+              expect(
+                samples[3][channel] - samples[4][channel],
+                closeTo(delta[channel] * 255 * gain, 1),
+                reason: 'backdrop hue at progress=$progress channel=$channel',
+              );
+            }
           }
           // The pixels outside the glass contour remain unmodified.
           expect(rgb(raster, const Offset(100, 100)), [0.0, 0.0, 0.0]);
@@ -670,13 +685,32 @@ void main() {
       final menu = cardGeometry(tester).menu as Rect;
       final after = await frame(tester, root, 'library-${scene.$1}-sampled');
       await expectDestructiveContrast(tester, after, 'library-${scene.$1}');
-      // Left interior avoids centered row text, dividers and the rounded edge.
+      // Sample actual command-row interiors: adding export commands changes the
+      // menu height, so fixed fractions no longer identify the same backdrop.
       final points = [
-        for (final fraction in [.2, .4, .6, .8])
-          Offset(menu.left + 18, menu.top + menu.height * fraction + 5),
+        for (final label in [
+          '重命名',
+          '复制',
+          '移动',
+          '收藏',
+          '置顶',
+          '导出 PDF / 图片',
+          '导出可编辑笔记',
+          '删除',
+        ])
+          Offset(
+            menu.left + 18,
+            tester.getRect(find.widgetWithText(TextButton, label)).center.dy,
+          ),
       ];
+      final colors = [for (final point in points) rgb(after, point)];
+      final spatialSpread = [
+        for (var i = 0; i < colors.length; i++)
+          for (var j = i + 1; j < colors.length; j++)
+            difference(colors[i], colors[j]),
+      ].reduce((a, b) => a > b ? a : b);
       expect(
-        difference(rgb(after, points.first), rgb(after, points[2])),
+        spatialSpread,
         greaterThan(1),
         reason: 'the actual winter backdrop must retain spatial color variation through the menu',
       );
@@ -842,10 +876,7 @@ void main() {
         expectedForeground,
       );
       final fieldContext = tester.element(field);
-      expect(
-        NoteGlassSurface.backgroundOf(fieldContext).a,
-        0,
-      );
+      expect(NoteGlassSurface.backgroundOf(fieldContext).a, 0);
       final stable = await frame(tester, root, '$name-properties-stable');
       final title = tester.getRect(find.text('插入文字'));
       final samplePoint = Offset(title.left + 8, title.bottom + 5);

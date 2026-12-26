@@ -60,7 +60,9 @@ void main() {
       }
     }
     final pic = recorder.endRecording(), img = await pic.toImage(1155, 590);
-    await File('artifacts/reports/legacy-build-root/side-nibs-v9.png').writeAsBytes(
+    final output = File('artifacts/reports/legacy-build-root/side-nibs-v9.png');
+    await output.parent.create(recursive: true);
+    await output.writeAsBytes(
       (await img.toByteData(format: ImageByteFormat.png))!.buffer.asUint8List(),
     );
     img.dispose();

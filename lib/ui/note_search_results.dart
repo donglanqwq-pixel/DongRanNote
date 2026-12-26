@@ -15,6 +15,7 @@ class NoteSearchResults extends StatefulWidget {
     required this.identity,
     required this.search,
     required this.onSelected,
+    this.onSearchStarted,
     this.showNotebook = true,
     this.notebookPath,
     this.leading = const [],
@@ -23,6 +24,10 @@ class NoteSearchResults extends StatefulWidget {
   final Object identity;
   final Stream<NoteSearchUpdate> Function(bool Function() active) search;
   final void Function(List<NoteSearchHit> hits, int index) onSelected;
+
+  /// The library can select these results without running PDF/OCR a second
+  /// time. A superseded query completes with null, never with partial results.
+  final ValueChanged<Future<Set<String>?>>? onSearchStarted;
   final bool showNotebook;
   final String Function(String id)? notebookPath;
   final List<Widget> leading;
@@ -37,6 +42,7 @@ class _NoteSearchResultsState extends State<NoteSearchResults> {
   final _issues = <String>[];
   bool _running = false;
   Timer? _debounce;
+  Completer<Set<String>?>? _matchingNotes;
 
   @override
   void initState() {
@@ -56,10 +62,16 @@ class _NoteSearchResultsState extends State<NoteSearchResults> {
   void _start() {
     final generation = ++_generation;
     _debounce?.cancel();
+    _matchingNotes?.complete(null);
+    _matchingNotes = null;
     _hits.clear();
     _issues.clear();
     _running = widget.query.trim().isNotEmpty;
     if (!_running) return;
+    if (widget.onSearchStarted != null) {
+      final matches = _matchingNotes = Completer<Set<String>?>();
+      widget.onSearchStarted!(matches.future);
+    }
     _debounce = Timer(const Duration(milliseconds: 180), () async {
       bool active() => mounted && generation == _generation;
       try {
@@ -73,7 +85,11 @@ class _NoteSearchResultsState extends State<NoteSearchResults> {
       } catch (error) {
         if (active()) setState(() => _issues.add('$error'));
       } finally {
-        if (active()) setState(() => _running = false);
+        if (active()) {
+          _matchingNotes?.complete({for (final hit in _hits) hit.noteId});
+          _matchingNotes = null;
+          setState(() => _running = false);
+        }
       }
     });
   }
@@ -81,6 +97,7 @@ class _NoteSearchResultsState extends State<NoteSearchResults> {
   @override
   void dispose() {
     _generation++;
+    _matchingNotes?.complete(null);
     _debounce?.cancel();
     super.dispose();
   }

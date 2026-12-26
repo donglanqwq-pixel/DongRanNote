@@ -11,6 +11,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
+import 'package:lightweight_notes/ui/note_color_controls.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/toolbar_popover.dart';
 
@@ -33,9 +34,11 @@ Future<void> shot(WidgetTester tester, GlobalKey key, String name) async {
         numChannels: 4,
         order: img.ChannelOrder.rgba,
       );
-      await File(
+      final outputFile = File(
         'artifacts/reports/verification/toolbar-command-dispatch-20261125/$name.jpg',
-      ).writeAsBytes(img.encodeJpg(raster, quality: 88));
+      );
+      await outputFile.parent.create(recursive: true);
+      await outputFile.writeAsBytes(img.encodeJpg(raster, quality: 88));
     } finally {
       image.dispose();
     }
@@ -195,7 +198,7 @@ void main() {
   }
 
   testWidgets(
-    'real editor shape click keyboard and ink grid dispatch before exit',
+    'real editor shapes dispatch before exit and ink palette applies live',
     (tester) async {
       tester.view.physicalSize = const Size(1180, 900);
       tester.view.devicePixelRatio = 1;
@@ -296,16 +299,20 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('笔画改色'));
       await tester.pumpAndSettle();
-      final color = find.byTooltip('颜色 ff356ba0');
+      const swatch = 13;
+      final color = find.byKey(const ValueKey('stroke-color-$swatch'));
       await tester.tap(color);
       await tester.idle();
       expect(
         editor.page.objects
             .firstWhere((object) => object.id == 'dispatch-ink')
             .color,
-        0xff356ba0,
-        reason: 'real editor icon grid applies ink color before its first exit frame',
+        noteColorPalette[swatch],
+        reason: 'the palette applies the chosen color before closing',
       );
+      await tester.pumpAndSettle();
+      expect(color, findsOneWidget);
+      await tester.tap(find.byTooltip('关闭笔画改色'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(color, findsOneWidget);

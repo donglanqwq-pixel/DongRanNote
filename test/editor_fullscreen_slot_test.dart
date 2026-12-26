@@ -43,7 +43,7 @@ void main() {
 
   for (final failSave in [false, true]) {
     testWidgets(
-      'return command is only in secondary row and preserves save guard failure=$failSave',
+      'tablet entry return expires and secondary return preserves save guard failure=$failSave',
       (tester) async {
         tester.view.physicalSize = const Size(1100, 850);
         tester.view.devicePixelRatio = 1;
@@ -55,7 +55,12 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('退出入口'));
         await tester.pumpAndSettle();
+        expect(find.byTooltip('返回笔记库'), findsOneWidget);
+        expect(find.byKey(const ValueKey('tablet-entry-back')), findsOneWidget);
+        await tester.pump(const Duration(seconds: 15));
+        await tester.pumpAndSettle();
         expect(find.byTooltip('返回笔记库'), findsNothing);
+        expect(find.byKey(const ValueKey('tablet-entry-back')), findsNothing);
         final editor = tester.state(find.byType(EditorScreen)) as dynamic;
         store.failNextCommit = failSave;
         editor.editor.addObject(
@@ -93,13 +98,18 @@ void main() {
             editor.editor.notebook.pages.first.objects.single.text,
             '保存后退出',
           );
-        } else {
-          expect(find.byType(EditorScreen), findsNothing);
-          expect(
-            repo.notebook(note.id)!.pages.first.objects.single.text,
-            '保存后退出',
-          );
+          await tester.tap(find.text('重试保存'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip('更多工具'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip('返回笔记库'));
+          await tester.pumpAndSettle();
         }
+        expect(find.byType(EditorScreen), findsNothing);
+        expect(
+          repo.notebook(note.id)!.pages.first.objects.single.text,
+          '保存后退出',
+        );
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
         await tester.pumpAndSettle();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -92,6 +93,29 @@ Future<NoteSyncReceiveFailure> partial(ReceiveTurn turn) async {
 }
 
 void main() {
+  test('interfaces join only an in-flight application in the same store', () async {
+    final turns = NoteSyncInboundTurns();
+    final gate = Completer<NativeBatchBusinessReceipt?>();
+    var count = 0;
+    Future<NativeBatchBusinessReceipt?> apply() {
+      count++;
+      return gate.future;
+    }
+
+    final first = turns.run('source', 'batch', apply);
+    expect(turns.run('source', 'batch', apply), same(first));
+    final other = turns.run('other', 'batch', apply);
+    expect(count, 2);
+    gate.complete(null);
+    await Future.wait([first, other]);
+    await expectLater(
+      turns.run('source', 'batch', () async => throw StateError('busy')),
+      throwsStateError,
+    );
+    await turns.run('source', 'batch', apply);
+    expect(count, 3);
+  });
+
   for (final status in [
     NativeCallStatus.busy,
     NativeCallStatus.networkError,

@@ -526,6 +526,162 @@ extension GlobalSendFolderOperations on GlobalSendNative {
       supportsWatchedWindowsFolderHistory &&
       _library.providesSymbol('gs_folder_watch_compare_history_windows');
 
+  /// ABI 1.127, available only with the native text/folder implementation.
+  bool get supportsWatchedWindowsFolderReview =>
+      abiVersion >= 0x0001007f &&
+      supportsWatchedWindowsFolderComparison &&
+      _library.providesSymbol('gs_folder_watch_review_windows') &&
+      _library.providesSymbol('gs_folder_watch_resolve_text_windows');
+
+  /// Complete read-only review packet, or null for a missing/stale selection.
+  /// Kind 1 lists conflicts with empty object/token and a nonnegative cursor;
+  /// kinds 2/3/4 select one conflict/archive with cursor zero.
+  /// Drain this background call before releasing [watch].
+  Uint8List? reviewWatchedWindowsFolder(
+    NativeFolderWatchWork watch,
+    int kind,
+    String objectId,
+    String token,
+    int after,
+  ) {
+    if (!supportsWatchedWindowsFolderReview) {
+      throw GlobalSendNativeException(NativeCallStatus.notSupported.index);
+    }
+    if (kind < 1 ||
+        kind > 4 ||
+        after < 0 ||
+        (kind != 1 && after != 0) ||
+        (kind == 1 && (objectId.isNotEmpty || token.isNotEmpty)) ||
+        (kind != 1 && (objectId.isEmpty || token.isEmpty))) {
+      throw ArgumentError('Invalid folder review selection');
+    }
+    final review = _library
+        .lookupFunction<
+          Int32 Function(
+            Uint64,
+            Uint32,
+            _IdentityView,
+            _IdentityView,
+            Int64,
+            Pointer<Void>,
+            Pointer<NativeFunction<_FolderHistoryChunk>>,
+          ),
+          int Function(
+            int,
+            int,
+            _IdentityView,
+            _IdentityView,
+            int,
+            Pointer<Void>,
+            Pointer<NativeFunction<_FolderHistoryChunk>>,
+          )
+        >('gs_folder_watch_review_windows');
+    return using((arena) {
+      Uint8List? packet;
+      final errors = _FolderCallbackErrors();
+      final emit = NativeCallable<_FolderHistoryChunk>.isolateLocal((
+        Pointer<Void> context,
+        _IdentityView chunk,
+      ) {
+        var accepted = false;
+        errors.capture(() {
+          if (packet != null)
+            throw StateError('Multiple folder review packets');
+          packet = _folderBytes(chunk);
+          accepted = true;
+        });
+        return accepted ? 1 : 0;
+      }, exceptionalReturn: 0);
+      try {
+        final status = review(
+          watch._handle,
+          kind,
+          _folderText(objectId, arena),
+          _folderText(token, arena),
+          after,
+          nullptr,
+          emit.nativeFunction,
+        );
+        errors.rethrowIfFailed();
+        if (status == NativeCallStatus.noContent.index) return null;
+        _textCheck(status);
+        return packet ?? (throw StateError('Missing folder review packet'));
+      } finally {
+        emit.close();
+      }
+    });
+  }
+
+  /// Commit only the reviewed conflict/head/path and raw draft. A rejected
+  /// precondition returns false; never retry it against a newer draft.
+  /// Reconcile uncertain outcomes using the same request and original inputs.
+  bool resolveWatchedWindowsFolderText(
+    NativeFolderWatchWork watch,
+    String objectId,
+    String conflictId,
+    String requestId,
+    Uint8List expectedHead,
+    String path,
+    Uint8List draft,
+    Uint8List result,
+  ) {
+    if (!supportsWatchedWindowsFolderReview) {
+      throw GlobalSendNativeException(NativeCallStatus.notSupported.index);
+    }
+    if (expectedHead.isEmpty ||
+        expectedHead.length > 256 * 1024 ||
+        draft.length > 4 * 1024 * 1024 ||
+        result.length > 4 * 1024 * 1024) {
+      throw ArgumentError('Invalid folder text bytes');
+    }
+    final resolve = _library
+        .lookupFunction<
+          Int32 Function(
+            Uint64,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            Pointer<Int32>,
+          ),
+          int Function(
+            int,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            _IdentityView,
+            Pointer<Int32>,
+          )
+        >('gs_folder_watch_resolve_text_windows');
+    return using((arena) {
+      final resolved = arena<Int32>();
+      _textCheck(
+        resolve(
+          watch._handle,
+          _folderText(objectId, arena),
+          _folderText(conflictId, arena),
+          _folderText(requestId, arena),
+          _identityBytes(expectedHead, arena),
+          _folderText(path, arena),
+          _identityBytes(draft, arena),
+          _identityBytes(result, arena),
+          resolved,
+        ),
+      );
+      return switch (resolved.value) {
+        0 => false,
+        1 => true,
+        _ => throw StateError('Invalid native folder text resolution result'),
+      };
+    });
+  }
+
   /// Recover only the native, already approved local restore whose stage and
   /// exact request were persisted. Remote work uses the normal receive queue.
   bool finishWatchedWindowsFolderLocalRestore(NativeFolderWatchWork watch) {

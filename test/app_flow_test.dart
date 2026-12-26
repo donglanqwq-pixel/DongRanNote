@@ -168,9 +168,26 @@ void main() {
       await tester.tap(find.byTooltip('搜索'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '力学');
+      // Search reads pages asynchronously after its debounce; a settling pump
+      // alone cannot complete the underlying I/O in the widget test clock.
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        if (find.byType(LinearProgressIndicator).evaluate().isEmpty) break;
+      }
       await tester.pumpAndSettle();
-      expect(find.text('力学课堂'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      final result = find.byKey(const ValueKey('search-hit-0'));
+      expect(result, findsOneWidget);
+      expect(tester.widget<ListTile>(result).title, isA<Text>());
+      expect((tester.widget<ListTile>(result).title! as Text).data, '力学课堂');
       expect(find.text('旅行草稿'), findsNothing);
+      // Results open the matching page; card actions belong to the library grid.
+      await tester.tap(find.byTooltip('清除搜索'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('note-card-${mechanics.id}')), findsOneWidget);
       await openLibraryCardMenu(
         tester,
         find.byKey(ValueKey('note-card-${mechanics.id}')),
@@ -207,6 +224,11 @@ void main() {
       await tester.tap(find.text('恢复'));
       await tester.pumpAndSettle();
       expect(repo.notebooks.where((n) => n.deletedAt != null), isEmpty);
+      await tester.tap(find.text('主文件夹'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('note-card-${mechanics.id}')), findsOneWidget);
+      expect(find.text('力学复习'), findsOneWidget);
+      expect(find.text('旅行草稿'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     },
@@ -238,8 +260,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('应用到'), findsOneWidget);
     expect(tester.takeException(), isNull);
-    await tester.tap(find.byTooltip('关闭笔记与页面'));
+    final closePanel = find.byTooltip('关闭笔记与页面');
+    await tester.ensureVisible(closePanel);
     await tester.pumpAndSettle();
+    await tester.tap(closePanel);
+    await tester.pumpAndSettle();
+    expect(closePanel, findsNothing);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });

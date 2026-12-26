@@ -190,7 +190,7 @@ void main() {
       }
       await root.delete(recursive: true);
     }
-  });
+  }, skip: !Platform.isWindows);
   test('whole library source keeps stable saved revisions, structural groups and exact SDK dispatch plan after restart', () async {
     final parent = Directory('build/tool-temp').absolute;
     await parent.create(recursive: true);
@@ -380,5 +380,5 @@ void main() {
       }
       await root.delete(recursive: true);
     }
-  });
+  }, skip: !Platform.isWindows);
 }

@@ -9,6 +9,35 @@ bool _isSdkBusy(Object? error) =>
     error is GlobalSendNativeException &&
     error.callStatus == NativeCallStatus.busy;
 
+/// A successful live receive turn must identify exactly one authenticated
+/// installation, also matched by its applied batch. Recovery is not a turn.
+NativeLinkEndpoint? noteSyncConfirmedDirectPeer({
+  required Iterable<NativeLinkEndpoint> peers,
+  required Iterable<NoteSyncInboundResult> results,
+  required NativeInboundBatchSource? Function(String, String) sourceFor,
+}) {
+  final identities = {
+    for (final peer in peers)
+      (peer.deviceId, peer.applicationId, peer.installationId): peer,
+  };
+  if (identities.length != 1) return null;
+  final peer = identities.values.single;
+  for (final result in results) {
+    if (result.error != null || result.receipt == null) continue;
+    final source = sourceFor(result.sourceReplicaId, result.batchId);
+    if (source != null &&
+        source.transport == NativeInboundTransport.direct &&
+        source.replicaId == result.sourceReplicaId &&
+        source.batchId == result.batchId &&
+        source.deviceId == peer.deviceId &&
+        source.applicationId == peer.applicationId &&
+        source.installationId == peer.installationId) {
+      return peer;
+    }
+  }
+  return null;
+}
+
 /// One provider's receive execution opportunity. All durable receive state,
 /// attachment jobs and transport retry decisions remain in the SDK. The small
 /// transient set only gives busy business editors another application chance.
@@ -20,6 +49,7 @@ class NoteSyncReceiverExecution {
     required this.onResult,
     required this.onError,
     this.onTransferError,
+    this.onDirectPeer,
     this.acceptTimeoutMs = 100,
     this.ioTimeoutMs = 5000,
   });
@@ -29,17 +59,19 @@ class NoteSyncReceiverExecution {
   final void Function(NoteSyncInboundResult) onResult;
   final void Function(Object, StackTrace) onError;
   final void Function(NativeCallStatus)? onTransferError;
+  final void Function(NativeLinkEndpoint)? onDirectPeer;
   final int acceptTimeoutMs, ioTimeoutMs;
-  final _deferred = <(String, String)>{};
+  final _deferred = <(String, String), ({int next, int delay})>{};
+  final _clock = Stopwatch()..start();
   Future<void>? _running;
   bool _closing = false, _paused = false;
-  int _nextBusinessOpportunity = 0;
+  int _businessOpportunity = 0;
 
   void start() {
     if (_closing) throw StateError('同步收件执行者已关闭');
     if (_paused) return;
     if (_running != null) return;
-    _nextBusinessOpportunity = 0;
+    requestBusinessOpportunity();
     _running = _run()
         .catchError((Object error, StackTrace stack) {
           onError(error, stack);
@@ -49,14 +81,19 @@ class NoteSyncReceiverExecution {
 
   /// Called on a genuine foreground/editor-ready opportunity. This does not
   /// create or retarget network work.
-  void requestBusinessOpportunity() => _nextBusinessOpportunity = 0;
+  void requestBusinessOpportunity() {
+    _businessOpportunity++;
+    for (final id in _deferred.keys.toList()) {
+      _deferred[id] = (next: 0, delay: 1000);
+    }
+  }
 
   void _observe(NoteSyncInboundResult result) {
     final id = (result.sourceReplicaId, result.batchId), error = result.error;
     if (_isSdkBusy(error) ||
         error is NoteSyncEditorBusyException ||
         error is StoreConflictException) {
-      _deferred.add(id);
+      _deferred.putIfAbsent(id, () => (next: 0, delay: 1000));
     } else {
       // A permanent failure after a transient one must not loop forever.
       _deferred.remove(id);
@@ -69,38 +106,67 @@ class NoteSyncReceiverExecution {
       _observe(result);
       if (_closing || _paused) return;
     }
-    final clock = Stopwatch()..start();
     while (!_closing && !_paused) {
-      if (clock.elapsedMilliseconds >= _nextBusinessOpportunity) {
-        _nextBusinessOpportunity = clock.elapsedMilliseconds + 1000;
-        for (final (source, batch) in _deferred.toList()) {
-          if (_closing || _paused) return;
-          try {
-            _observe(
-              NoteSyncInboundResult(
-                source,
-                batch,
-                await receiver.apply(source, batch),
-                null,
-              ),
-            );
-          } catch (error) {
-            _observe(NoteSyncInboundResult(source, batch, null, error));
-          }
+      for (final id in _deferred.keys.toList()) {
+        if (_closing || _paused) return;
+        final retry = _deferred[id];
+        if (retry == null || _clock.elapsedMilliseconds < retry.next) continue;
+        final (source, batch) = id;
+        final opportunity = _businessOpportunity;
+        try {
+          _observe(
+            NoteSyncInboundResult(
+              source,
+              batch,
+              await receiver.apply(source, batch),
+              null,
+            ),
+          );
+        } catch (error) {
+          _observe(NoteSyncInboundResult(source, batch, null, error));
+        }
+        if (_deferred.containsKey(id) && opportunity == _businessOpportunity) {
+          // Start the interval after this batch finishes, including a slow
+          // failed apply. A genuine opportunity during apply stays pending.
+          _deferred[id] = (
+            next: _clock.elapsedMilliseconds + retry.delay,
+            delay: (retry.delay * 2).clamp(1000, 30000),
+          );
         }
       }
       if (_closing || _paused) return;
       var busy = false;
       try {
+        final peers = <NativeLinkEndpoint>[];
         final results = await receiver.serveOnce(
           acceptTimeoutMs: acceptTimeoutMs,
           ioTimeoutMs: ioTimeoutMs,
           downloadConnectTimeoutMs: ioTimeoutMs,
           downloadHeaderTimeoutMs: ioTimeoutMs,
           downloadIdleTimeoutMs: ioTimeoutMs,
-          knownRevoked: knownRevoked,
+          knownRevoked: (peer) {
+            final denied = knownRevoked(peer);
+            if (!denied && onDirectPeer != null) peers.add(peer);
+            return denied;
+          },
           runDownload: runDownload,
         );
+        if (onDirectPeer != null && peers.isNotEmpty && results.isNotEmpty) {
+          // This observation is optional. Missing historical source metadata
+          // cannot invalidate an already completed receive/application.
+          NativeLinkEndpoint? direct;
+          try {
+            direct = noteSyncConfirmedDirectPeer(
+              peers: peers,
+              results: results,
+              sourceFor: (source, batch) => receiver.store.inboundSource(
+                sourceReplicaId: source,
+                batchId: batch,
+              ),
+            );
+          } catch (_) {}
+          if (direct != null) onDirectPeer!(direct);
+        }
         for (final result in results) {
           _observe(result);
         }

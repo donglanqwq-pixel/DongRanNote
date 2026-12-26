@@ -10,6 +10,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/data/pdf_fonts_native.dart';
 import 'package:lightweight_notes/data/pdf_math_font.dart';
+import 'support/host_pdfium.dart';
 
 Future<Uint8List> _sourcePdf({int pages = 1}) async {
   final document = pdf.PdfDocument();
@@ -48,16 +49,7 @@ void main() {
   setUpAll(() async {
     await Directory('build/test_pdf_cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    for (final path in [
-      'build/native_assets/linux/libpdfium.so',
-      'build/native_assets/macos/libpdfium.dylib',
-      'build/native_assets/windows/pdfium.dll',
-    ]) {
-      if (File(path).existsSync()) {
-        Pdfrx.pdfiumModulePath = File(path).absolute.path;
-        break;
-      }
-    }
+    useHostPdfium();
   });
 
   // ReportLab UnicodeCIDFont('STSong-Light'), UniGB-UCS2-H without a font

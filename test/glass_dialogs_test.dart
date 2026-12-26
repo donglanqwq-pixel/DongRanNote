@@ -7,16 +7,13 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
-import 'package:lightweight_notes/core/interaction.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/brush_presets_dialog.dart';
 import 'package:lightweight_notes/ui/common.dart';
-import 'package:lightweight_notes/ui/eraser_dialog.dart';
 import 'package:lightweight_notes/ui/new_note_dialog.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
-import 'package:lightweight_notes/ui/tool_input_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _DialogEntry {
@@ -91,40 +88,6 @@ List<_DialogEntry> _entries() => [
       await tester.testTextInput.receiveAction(TextInputAction.done);
     },
     verifySubmit: (result) => expect(result, '会议记录'),
-    defaultResult: null,
-  ),
-  _DialogEntry(
-    id: 'eraser',
-    title: '橡皮擦设置',
-    confirm: '应用',
-    open: (context) =>
-        showEraserDialog(context, {'eraserRadius': 9, 'eraserMode': 'whole'}),
-    submit: (tester) => tester.tap(find.text('应用')),
-    verifySubmit: (result) =>
-        expect(result, {'eraserMode': 'whole', 'eraserRadius': 9.0}),
-    defaultResult: null,
-  ),
-  _DialogEntry(
-    id: 'tool-input',
-    title: '工具设置',
-    confirm: '应用',
-    open: (context) => showToolInputDialog(
-      context,
-      pencil: InputTool.lasso,
-      finger: InputTool.move,
-    ),
-    submit: (tester) async {
-      await tester.tap(find.byKey(const ValueKey('Pencil / 鼠标')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('橡皮擦').last);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('应用'));
-    },
-    verifySubmit: (result) {
-      final choice = result! as ToolInputChoice;
-      expect(choice.pencil, InputTool.eraser);
-      expect(choice.finger, InputTool.move);
-    },
     defaultResult: null,
   ),
   _DialogEntry(
@@ -359,62 +322,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(tester.takeException(), isNull);
   });
-
-  for (final entry in entries.where(
-    (entry) => entry.id == 'eraser' || entry.id == 'tool-input',
-  )) {
-    for (final brightness in Brightness.values) {
-      testWidgets(
-        '${entry.id} dropdown popup renders above glass ${brightness.name}',
-        (tester) async {
-          tester.view.physicalSize = const Size(390, 844);
-          tester.view.devicePixelRatio = 1;
-          tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-          tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-          tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-          addTearDown(tester.view.reset);
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await _loadFonts(tester);
-          final boundary = GlobalKey();
-          await _pumpHost(
-            tester,
-            entry.open,
-            (_) {},
-            brightness: brightness,
-            boundary: boundary,
-          );
-          await tester.tap(find.text('open'));
-          await tester.pumpAndSettle();
-          expect(find.byType(NoteGlassSurface), findsOneWidget);
-          final dropdown = entry.id == 'eraser'
-              ? find.byTooltip('擦除方式')
-              : find.byKey(const ValueKey('Pencil / 鼠标'));
-          await tester.tap(dropdown);
-          await tester.pumpAndSettle();
-          expect(
-            find.text(entry.id == 'eraser' ? '整笔擦除' : '橡皮擦'),
-            findsWidgets,
-          );
-          expect(find.byType(BackdropFilter), findsNWidgets(2));
-          expect(tester.takeException(), isNull);
-          await _captureJpg(
-            tester,
-            boundary,
-            '${entry.id}-dropdown-${brightness.name}-390x1.6',
-          );
-          await tester.tapAt(const Offset(2, 2));
-          await tester.pumpAndSettle();
-          expect(find.byType(BackdropFilter), findsOneWidget);
-          expect(find.byType(NoteGlassSurface), findsOneWidget);
-          expect(find.byType(NoteDialog), findsOneWidget);
-          await tester.tap(find.text('取消'));
-          await tester.pumpAndSettle();
-          await tester.pump(const Duration(milliseconds: 400));
-          expect(tester.takeException(), isNull);
-        },
-      );
-    }
-  }
 
   for (final entry in entries) {
     testWidgets('${entry.id} submits explicit values', (tester) async {

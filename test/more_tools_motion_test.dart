@@ -67,7 +67,7 @@ void main() {
     final repo = await open(tester);
     await utility(tester);
     final toolbar = find.byKey(const ValueKey('floating-toolbar'));
-    final expandedWidth = tester.getSize(toolbar).width;
+    double? mainExpandedWidth;
     double opacity(String key) {
       final target = find.byKey(ValueKey(key));
       return target.evaluate().isEmpty
@@ -90,6 +90,8 @@ void main() {
     var sawIntactFade = false;
     var sawHiddenMorph = false;
     var sawBallFade = false;
+    // Retiring the secondary row can change the expanded shell length.
+    // Measure its main-row width when the glyph fade actually starts.
     // Auxiliary layers retire first, then the main shell runs its
     // 112 ms glyph fade / 168 ms morph / final 56 ms ball fade.
     for (var frame = 0; frame < 40; frame++) {
@@ -98,11 +100,12 @@ void main() {
       final glyphs = opacity('toolbar-collapse-expanded-opacity');
       final ball = opacity('toolbar-collapse-bubble-opacity');
       if (glyphs > 0 && glyphs < 1) {
+        mainExpandedWidth ??= width;
         sawIntactFade = true;
-        expect(width, closeTo(expandedWidth, .01));
+        expect(width, closeTo(mainExpandedWidth, .01));
         expect(ball, 0);
       }
-      if (width > 44.01 && width < expandedWidth - .01) {
+      if (sawIntactFade && width > 44.01 && width < mainExpandedWidth! - .01) {
         sawHiddenMorph = true;
         expect(glyphs, 0);
       }
@@ -118,6 +121,7 @@ void main() {
     expect(sawIntactFade, isTrue);
     expect(sawHiddenMorph, isTrue);
     expect(sawBallFade, isTrue);
+    final expandedWidth = mainExpandedWidth!;
 
     expect(find.byType(EditorScreen), findsOneWidget);
     await tester.pumpAndSettle();
@@ -155,7 +159,7 @@ void main() {
   });
 
   testWidgets(
-    'compact utility keeps canvas live then opens half-width settings',
+    'compact utility keeps canvas live then opens content-width settings',
     (tester) async {
       final repo = await open(tester);
       final canvas = find.byKey(const ValueKey('note-canvas'));
@@ -183,20 +187,25 @@ void main() {
             .length,
         greaterThan(before),
       );
-      expect(panel, findsNothing);
-      if (find.byTooltip('设置').evaluate().isEmpty) {
+      expect(panel, findsOneWidget);
+      final settings = find.descendant(
+        of: find.byKey(const ValueKey('toolbar-secondary-actions')),
+        matching: find.byTooltip('设置'),
+      );
+      if (settings.evaluate().isEmpty) {
         await tester.tap(find.byTooltip('更多工具'));
         await tester.pumpAndSettle();
       }
-      await tester.ensureVisible(find.byTooltip('设置'));
-      await tester.tap(find.byTooltip('设置'));
+      expect(settings, findsOneWidget);
+      await tester.ensureVisible(settings);
+      await tester.tap(settings);
       await tester.pumpAndSettle();
       expect(panel, findsNothing);
       expect(
         tester
             .getSize(find.byKey(const ValueKey('editor-settings-panel')))
             .width,
-        550,
+        520,
       );
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();

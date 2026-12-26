@@ -97,16 +97,21 @@ void main() {
   );
 
   test(
-    'PDF and image backgrounds count as content while paper rules do not',
+    'PDF, Markdown and image backgrounds count as content while paper rules do not',
     () {
       for (final kind in BackgroundKind.values) {
         final page = NotePage(
           id: kind.name,
-          background: PageBackground(kind: kind),
+          background: PageBackground(
+            kind: kind,
+            markdownRange: kind == BackgroundKind.markdown
+                ? (firstBlock: 0, firstLine: 0, lastBlock: 0, endLine: 1)
+                : null,
+          ),
         );
         expect(
           page.isBlank,
-          kind != BackgroundKind.pdf && kind != BackgroundKind.image,
+          !const {BackgroundKind.pdf, BackgroundKind.image, BackgroundKind.markdown}.contains(kind),
         );
       }
     },

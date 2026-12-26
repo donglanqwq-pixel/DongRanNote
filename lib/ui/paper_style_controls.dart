@@ -158,7 +158,7 @@ class _PaperStyleControlsState extends State<PaperStyleControls> {
     if (color != null) _applyColor(color);
   }
 
-  void _resize() {
+  void _resize({bool swap = false}) {
     final w = double.tryParse(_width.text), h = double.tryParse(_height.text);
     if (w == null ||
         h == null ||
@@ -172,7 +172,7 @@ class _PaperStyleControlsState extends State<PaperStyleControls> {
       return;
     }
     FocusScope.of(context).unfocus();
-    _change(width: w, height: h);
+    _change(width: swap ? h : w, height: swap ? w : h);
   }
 
   @override
@@ -268,10 +268,7 @@ class _PaperStyleControlsState extends State<PaperStyleControls> {
             IconButton(
               tooltip: '交换纸张方向',
               icon: const Icon(LucideIcons.arrowLeftRight, size: 20),
-              onPressed: () => _change(
-                width: widget.value.height,
-                height: widget.value.width,
-              ),
+              onPressed: () => _resize(swap: true),
             ),
             TextButton(onPressed: _resize, child: const Text('应用尺寸')),
           ],

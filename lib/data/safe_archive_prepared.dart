@@ -15,6 +15,7 @@ class PreparedNotebookExportEntry {
     required Set<String> ids,
     required Set<String> assetIds,
     required this.pointCount,
+    required this._peakPagePoints,
     required Uint8List json,
     required this.digest,
   }) : ids = Set.unmodifiable(ids),
@@ -24,13 +25,17 @@ class PreparedNotebookExportEntry {
   final String? folderId;
   final Set<String> ids, assetIds;
   final int pointCount;
+  final int _peakPagePoints;
   final String digest;
   final Uint8List _json;
 }
 
+/// Optional [maxBytes] bounds the complete derived envelope, not live exports.
+/// Exceeding that budget returns null just like an interrupted preparation.
 Future<Uint8List?> prepareNotebookExportEntry(
   Notebook note, {
   required bool Function() shouldContinue,
+  int? maxBytes,
 }) async {
   if (!shouldContinue()) return null;
   final Uint8List? result;
@@ -38,25 +43,44 @@ Future<Uint8List?> prepareNotebookExportEntry(
   // object graph before the worker can start (hundreds of thousands of points).
   // Idle work must stay interruptible even on a native UI isolate.
   if (kIsWeb || inIdlePageWork) {
-    result = await _prepareNotebookEntry(note, shouldContinue);
-  } else {
-    result = await compute(
-      _prepareNotebookWorker,
+    result = await _prepareNotebookEntry(
       note,
-      debugLabel: 'notes.archive.prepare',
+      shouldContinue,
+      maxBytes: maxBytes,
     );
+  } else {
+    result = await compute(_prepareNotebookWorker, (
+      note: note,
+      maxBytes: maxBytes,
+    ), debugLabel: 'notes.archive.prepare');
   }
   return shouldContinue() ? result : null;
 }
 
-Future<Uint8List?> _prepareNotebookWorker(Notebook note) =>
-    _prepareNotebookEntry(note, () => true);
+Future<Uint8List?> _prepareNotebookWorker(
+  ({Notebook note, int? maxBytes}) task,
+) => _prepareNotebookEntry(task.note, () => true, maxBytes: task.maxBytes);
+
+class _PreparedNotebookBudgetExceeded implements Exception {
+  const _PreparedNotebookBudgetExceeded();
+}
 
 Future<Uint8List?> _prepareNotebookEntry(
   Notebook note,
-  bool Function() shouldContinue,
-) async {
-  final entry = await _prepareNotebookForAssembly(note, shouldContinue);
+  bool Function() shouldContinue, {
+  int? maxBytes,
+}) async {
+  final PreparedNotebookExportEntry? entry;
+  try {
+    entry = await _prepareNotebookForAssembly(
+      note,
+      shouldContinue,
+      // The envelope always needs its magic, header length and digest too.
+      maxBodyBytes: maxBytes == null ? null : maxBytes - 40,
+    );
+  } on _PreparedNotebookBudgetExceeded {
+    return null;
+  }
   if (entry == null) return null;
   const codec = SafeArchiveCodec();
   final json = entry._json;
@@ -67,10 +91,13 @@ Future<Uint8List?> _prepareNotebookEntry(
     'ids': entry.ids.toList(),
     'assetIds': entry.assetIds.toList(),
     'pointCount': entry.pointCount,
+    'peakPagePoints': entry._peakPagePoints,
     'size': json.length,
     'sha256': entry.digest,
   });
-  final bytes = Uint8List(8 + header.length + json.length + 32);
+  final length = 8 + header.length + json.length + 32;
+  if (maxBytes != null && length > maxBytes) return null;
+  final bytes = Uint8List(length);
   bytes.setAll(0, const [68, 78, 69, 49]); // DNE1
   ByteData.sublistView(bytes).setUint32(4, header.length, Endian.little);
   bytes.setAll(8, header);
@@ -103,14 +130,16 @@ Future<PreparedNotebookExportEntry> _prepareLiveNotebookWorker(
 
 Future<PreparedNotebookExportEntry?> _prepareNotebookForAssembly(
   Notebook note,
-  bool Function() shouldContinue,
-) async {
+  bool Function() shouldContinue, {
+  int? maxBodyBytes,
+}) async {
   const codec = SafeArchiveCodec();
   final body = await _encodeNotebookArchiveBody(
     codec,
     note,
     shouldContinue,
     collectIndex: true,
+    maxBodyBytes: maxBodyBytes,
   );
   if (body == null) return null;
   final digest = await codec._digestWeb(body.bytes);
@@ -121,6 +150,7 @@ Future<PreparedNotebookExportEntry?> _prepareNotebookForAssembly(
     ids: body.ids,
     assetIds: body.assetIds,
     pointCount: body.pointCount,
+    peakPagePoints: body.peakPagePoints,
     json: body.bytes,
     digest: digest,
   );
@@ -131,6 +161,7 @@ typedef _NotebookArchiveBody = ({
   Set<String> ids,
   Set<String> assetIds,
   int pointCount,
+  int peakPagePoints,
 });
 
 /// The foreground path has already validated the whole snapshot. The cached
@@ -140,6 +171,7 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
   Notebook note,
   bool Function() shouldContinue, {
   required bool collectIndex,
+  int? maxBodyBytes,
 }) async {
   // Fixed slabs avoid retaining thousands of tiny encoded field names,
   // punctuation strings and byte arrays until the last point of the notebook.
@@ -152,6 +184,9 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
     length += end - start;
     if (length > codec.limits.maxEntryBytes) {
       throw const FormatException('笔记导出超过安全大小限制');
+    }
+    if (maxBodyBytes != null && length > maxBodyBytes) {
+      throw const _PreparedNotebookBudgetExceeded();
     }
     while (start < end) {
       if (used == slabSize) {
@@ -179,6 +214,7 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
   final ids = <String>{};
   final assets = <String>{};
   var points = 0;
+  var peakPagePoints = 0;
   void claim(String id, {bool object = false}) {
     codec._validateId(id, object: object);
     if (!ids.add(id)) throw const FormatException('包含重复文档、页面或对象 ID');
@@ -212,6 +248,7 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
   for (var pi = 0; pi < note.pages.length; pi++) {
     if (!shouldContinue() || (sliceExpired() && !await pause())) return null;
     final page = note.pages[pi];
+    var pagePoints = 0;
     final pageJson = page.copyWith(objects: []).toJson()..remove('objects');
     if (collectIndex) {
       claim(page.id);
@@ -269,10 +306,9 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
           throw const FormatException('图片对象缺少资源');
         }
         asset(object.assetId);
+        pagePoints += samples;
         points += samples;
-        if (points > codec.limits.maxInkPoints) {
-          throw const FormatException('笔迹采样点过多');
-        }
+        codec.limits._checkInk(pagePoints, points);
         NoteObject.fromJson({...objectJson, 'points': <dynamic>[]});
       }
       prefixObject();
@@ -296,6 +332,7 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
       literal(']}');
     }
     flushObjects();
+    if (pagePoints > peakPagePoints) peakPagePoints = pagePoints;
     literal(']}');
   }
   literal(']}');
@@ -305,7 +342,13 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
     final start = i * slabSize;
     json.setRange(start, (start + slabSize).clamp(0, length), slabs[i]);
   }
-  return (bytes: json, ids: ids, assetIds: assets, pointCount: points);
+  return (
+    bytes: json,
+    ids: ids,
+    assetIds: assets,
+    pointCount: points,
+    peakPagePoints: peakPagePoints,
+  );
 }
 
 Future<PreparedNotebookExportEntry> parsePreparedNotebookExportEntry(
@@ -373,6 +416,8 @@ Future<PreparedNotebookExportEntry> _parsePreparedNotebookEntry(
     final ids = readIds('ids');
     final assets = readIds('assetIds');
     final points = header['pointCount'] as int;
+    // Older derived entries capped the entire notebook at one page's limit.
+    final peak = header['peakPagePoints'] as int? ?? points;
     final jsonDigest = header['sha256'] as String;
     if (header['version'] != 1 ||
         header['size'] != json.length ||
@@ -380,7 +425,10 @@ Future<PreparedNotebookExportEntry> _parsePreparedNotebookEntry(
         !ids.contains(id) ||
         ids.length < 2 ||
         points < 0 ||
-        points > codec.limits.maxInkPoints ||
+        points > codec.limits._maxDecodedPoints ||
+        peak < 0 ||
+        peak > points ||
+        peak > codec.limits.maxInkPoints ||
         !RegExp(r'^[a-f0-9]{64}$').hasMatch(jsonDigest)) {
       throw const InvalidPreparedNotebookExportEntry();
     }
@@ -390,6 +438,7 @@ Future<PreparedNotebookExportEntry> _parsePreparedNotebookEntry(
       ids: ids,
       assetIds: assets,
       pointCount: points,
+      peakPagePoints: peak,
       json: json,
       digest: jsonDigest,
     );
@@ -476,9 +525,7 @@ Future<Uint8List> _assemblePreparedBackup(_PreparedBackupTask task) async {
       }
     }
     points += note.pointCount;
-    if (points > task.limits.maxInkPoints) {
-      throw const FormatException('笔迹采样点过多');
-    }
+    task.limits._checkInk(note._peakPagePoints, points);
     if (kIsWeb) await yieldPageWork();
   }
   final shells = LibrarySnapshot(

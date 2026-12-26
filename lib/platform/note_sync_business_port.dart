@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import '../data/library_repository.dart';
 import '../data/note_sync_commit.dart';
 import '../data/note_sync_editor_guard.dart';
@@ -33,6 +35,7 @@ class NoteSyncBusinessPort {
     if (message is! Map || message['replyTo'] is! SendPort) return;
     final reply = message['replyTo'] as SendPort;
     final id = message['id'];
+    final elapsed = Stopwatch()..start();
     _active++;
     try {
       if (_closed) throw StateError('笔记同步存储接口已关闭');
@@ -136,6 +139,10 @@ class NoteSyncBusinessPort {
     } catch (error) {
       reply.send({'id': id, 'ok': false, 'error': _encodeFailure(error)});
     } finally {
+      // Only operation names, never identifiers, receipt contents or paths.
+      if (elapsed.elapsedMilliseconds >= 1000) {
+        debugPrint('NoteRX business ${message['method']} ${elapsed.elapsedMilliseconds}ms');
+      }
       if (--_active == 0) {
         _drained?.complete();
         _drained = null;

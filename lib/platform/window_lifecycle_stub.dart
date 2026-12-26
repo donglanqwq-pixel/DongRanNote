@@ -1,5 +1,6 @@
 void installWindowCloseHandler({
   required Future<bool> Function() prepareToClose,
+  required Future<void> Function() closeSync,
   required bool Function() hasPendingChanges,
 }) {}
 

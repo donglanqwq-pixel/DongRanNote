@@ -1,4 +1,5 @@
 import 'support/font_fixtures.dart';
+
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -73,21 +74,25 @@ void main() {
     return repo;
   }
 
-  Future<void> capture(WidgetTester tester, GlobalKey key, String name) =>
-      tester.runAsync(() async {
-        final image =
-            await (key.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        try {
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File('artifacts/reports/verification/editor-overlays/$name.png');
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(data!.buffer.asUint8List());
-        } finally {
-          image.dispose();
-        }
-      });
+  Future<void> capture(
+    WidgetTester tester,
+    GlobalKey key,
+    String name, {
+    String directory = 'editor-overlays',
+    double pixelRatio = 1,
+  }) => tester.runAsync(() async {
+    final image =
+        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
+            .toImage(pixelRatio: pixelRatio);
+    try {
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      final file = File('artifacts/reports/verification/$directory/$name.png');
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(data!.buffer.asUint8List());
+    } finally {
+      image.dispose();
+    }
+  });
 
   for (final width in [390.0, 1100.0]) {
     for (final dock in ['top', 'bottom', 'left', 'right']) {
@@ -160,6 +165,121 @@ void main() {
       );
     }
   }
+
+  testWidgets(
+    'selection toolbar follows viewport-only pan and zoom without reselecting',
+    (tester) async {
+      final key = GlobalKey();
+      final repo = await mount(
+        tester,
+        width: 1100,
+        dock: 'top',
+        brightness: Brightness.light,
+        capture: key,
+      );
+      final canvasFinder = find.byType(NoteCanvas);
+      final canvas = tester.widget<NoteCanvas>(canvasFinder);
+      final state = tester.state<NoteCanvasState>(canvasFinder);
+      final editor = canvas.editor;
+      canvas.viewport.setTransform(
+        translation: const Offset(300, 330),
+        scale: 1,
+      );
+      editor.selectIds({'shape'});
+      await tester.pumpAndSettle();
+
+      final surface = find.byKey(const ValueKey('selection-toolbar-surface'));
+      final selectionRevision = editor.selectionRevision;
+      final originalObjects = editor.page.objects.toList();
+      final originalBounds = editor.selectionBounds!;
+      var editorNotifications = 0;
+      void onEditorChanged() => editorNotifications++;
+      editor.addListener(onEditorChanged);
+      final labels = find
+          .descendant(of: surface, matching: find.byType(Tooltip))
+          .evaluate()
+          .map((element) => (element.widget as Tooltip).message)
+          .toList();
+      expect(labels, containsAll(['创建副本', '复制到笔记内剪贴板', '保存为素材']));
+
+      void verifyContents() {
+        expect(surface, findsOneWidget);
+        expect(
+          find.descendant(of: surface, matching: find.text('已选 1')),
+          findsOneWidget,
+        );
+        expect(
+          find
+              .descendant(of: surface, matching: find.byType(Tooltip))
+              .evaluate()
+              .map((element) => (element.widget as Tooltip).message),
+          orderedEquals(labels),
+        );
+        expect(editor.selectionRevision, selectionRevision);
+        expect(editor.selectedObjects.map((object) => object.id), ['shape']);
+        expect(editor.page.objects, orderedEquals(originalObjects));
+        expect(editor.selectionBounds, originalBounds);
+        expect(editorNotifications, 0);
+        expect(tester.takeException(), isNull);
+      }
+
+      void verifyAnchor() {
+        final rect = tester.getRect(surface);
+        final bounds = editor.selectionBounds!;
+        final canvasOrigin = tester.getTopLeft(canvasFinder);
+        final topLeft = canvasOrigin + state.pageToScreen(bounds.topLeft);
+        final bottomRight =
+            canvasOrigin + state.pageToScreen(bounds.bottomRight);
+        expect(rect.center.dx, closeTo((topLeft.dx + bottomRight.dx) / 2, .1));
+        expect(rect.bottom, closeTo(topLeft.dy - 10, .1));
+      }
+
+      Future<void> follow(VoidCallback change, String name) async {
+        final before = tester.getRect(surface);
+        change();
+        for (var frame = 0; frame < 24; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          verifyContents();
+        }
+        await tester.pumpAndSettle();
+        verifyContents();
+        verifyAnchor();
+        expect(
+          (tester.getRect(surface).center - before.center).distance,
+          greaterThan(10),
+        );
+        await capture(
+          tester,
+          key,
+          name,
+          directory: 'mobile-performance',
+          pixelRatio: .6,
+        );
+      }
+
+      verifyContents();
+      verifyAnchor();
+      await capture(
+        tester,
+        key,
+        'selection-viewport-before',
+        directory: 'mobile-performance',
+        pixelRatio: .6,
+      );
+      await follow(
+        () => canvas.viewport.pan(const Offset(80, 70)),
+        'selection-viewport-after-pan',
+      );
+      await follow(
+        () => canvas.viewport.zoomAt(Offset.zero, 1.15),
+        'selection-viewport-after-zoom',
+      );
+      editor.removeListener(onEditorChanged);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      await repo.close();
+    },
+  );
 
   for (final native in [false, true]) {
     testWidgets(

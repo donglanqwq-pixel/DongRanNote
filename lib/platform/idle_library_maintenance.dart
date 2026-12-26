@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 
 import '../data/library_repository.dart';
 import 'close_guard.dart';
+import 'note_sync_controller.dart';
 
 /// Runs a single disposable cache task between quiet periods. Never adds a
 /// timer to an active stroke or starts work in a hidden/background window.
@@ -93,7 +94,16 @@ class _IdleLibraryMaintenanceState extends State<IdleLibraryMaintenance>
       _wake();
       return;
     }
-    if (appCloseGuards.hasPendingChanges || widget.repository.isSaving) {
+    // The cold publication and backup prewarm would otherwise decode the
+    // same pages concurrently. A queued transfer or offline peer is not work
+    // on the local library and must not prevent maintenance.
+    final sync = context.getInheritedWidgetOfExactType<NoteSyncScope>()?.notifier;
+    bool preparing() =>
+        sync != null &&
+        (sync.loading || (sync.preparingChanges && sync.failure == null));
+    if (appCloseGuards.hasPendingChanges ||
+        widget.repository.isSaving ||
+        preparing()) {
       lastInput = elapsed.elapsed;
       _wake();
       return;
@@ -102,7 +112,7 @@ class _IdleLibraryMaintenanceState extends State<IdleLibraryMaintenance>
     running = true;
     try {
       await widget.repository.prepareIdleStep(
-        () => mounted && foreground && generation == ticket,
+        () => mounted && foreground && generation == ticket && !preparing(),
       );
     } finally {
       running = false;

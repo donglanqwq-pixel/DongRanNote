@@ -149,6 +149,9 @@ void main() {
             color: 0xff112233,
             assetId: 'original-background',
             sourcePage: 7,
+            markdownRange: kind == BackgroundKind.markdown
+                ? (firstBlock: 2, firstLine: 3, lastBlock: 4, endLine: 5)
+                : null,
             crop: const Rect.fromLTWH(.125, .25, .5, .5),
           ),
         );

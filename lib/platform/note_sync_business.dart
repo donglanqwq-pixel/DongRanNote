@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show listEquals, mapEquals;
+import 'package:flutter/foundation.dart' show compute, listEquals, mapEquals;
 
 import '../core/models.dart';
 import '../data/library_repository.dart';
@@ -9,6 +9,9 @@ import '../data/note_sync_editor_guard.dart';
 import '../data/note_sync_message.dart';
 import '../data/note_sync_projection.dart';
 import '../data/note_sync_revision.dart';
+import '../data/page_work_yield.dart'
+    if (dart.library.js_interop) '../data/page_work_yield_web.dart';
+import '../data/sync_bytes.dart';
 import '../data/folder_sync_revision.dart';
 import '../data/library_sync_message.dart';
 import 'native_sync_sdk.dart';
@@ -57,6 +60,13 @@ class NoteSyncIncomingBatch {
            entry.key: Uint8List.fromList(entry.value).asUnmodifiableView(),
        });
 
+  NoteSyncIncomingBatch._owned(
+    this.key,
+    this.sourceDeviceId,
+    this.payload,
+    this.attachments,
+  );
+
   final NoteSyncCommitKey key;
 
   /// Null is a legacy SDK batch without authenticated device provenance.
@@ -70,14 +80,17 @@ class NoteSyncIncomingBatch {
     NativeBatchApplication application, {
     required String? sourceDeviceId,
   }) {
-    final body = BytesBuilder(copy: false);
-    while (body.length < application.payloadBytes) {
-      final bytes = application.readPayload(offset: body.length);
-      if (bytes.isEmpty ||
-          body.length + bytes.length > application.payloadBytes) {
+    // The SDK already owns the received payload and reports its exact size.
+    // Fill one buffer instead of retaining all chunks and copying it twice.
+    final body = Uint8List(application.payloadBytes);
+    var offset = 0;
+    while (offset < body.length) {
+      final bytes = application.readPayload(offset: offset);
+      if (bytes.isEmpty || offset + bytes.length > body.length) {
         throw const FormatException('同步正文长度不符');
       }
-      body.add(bytes);
+      body.setRange(offset, offset + bytes.length, bytes);
+      offset += bytes.length;
     }
     final attachments = <String, Uint8List>{};
     for (var i = 0; i < application.attachmentCount; i++) {
@@ -100,13 +113,15 @@ class NoteSyncIncomingBatch {
       if (bytes.length != descriptor.byteLength) {
         throw const FormatException('同步附件长度不符');
       }
-      attachments[descriptor.attachmentId] = bytes.takeBytes();
+      attachments[descriptor.attachmentId] = bytes
+          .takeBytes()
+          .asUnmodifiableView();
     }
-    return NoteSyncIncomingBatch(
-      key: noteSyncCommitKey(application.key),
-      sourceDeviceId: sourceDeviceId,
-      payload: body.takeBytes(),
-      attachments: attachments,
+    return NoteSyncIncomingBatch._owned(
+      noteSyncCommitKey(application.key),
+      sourceDeviceId,
+      body.asUnmodifiableView(),
+      Map.unmodifiable(attachments),
     );
   }
 }
@@ -233,6 +248,69 @@ class NoteSyncPreparedOutgoing {
   }
 }
 
+Object _decodeSyncMessage(Uint8List payload) {
+  final json = decodeJsonMap(payload);
+  return json['format'] == 'dongrannote.library-sync'
+      ? NoteLibrarySyncMessage.fromJson(json)
+      : NoteSyncMessage.fromJson(json);
+}
+
+typedef _IncomingContent = ({
+  NoteSyncMessage message,
+  NoteSyncProjection? base,
+  Map<String, Uint8List> attachments,
+});
+
+NoteSyncRevision _materializeRevision(_IncomingContent input) {
+  final message = input.message;
+  final projection = message.materialize(
+    base: input.base,
+    actualBaseRevisionId: message.baseRevisionId,
+    receivedAttachments: input.attachments,
+  );
+  return NoteSyncRevision.fromMessage(message, projection: projection);
+}
+
+Future<NoteSyncRevision> _incomingRevision(
+  NoteSyncMessage message,
+  NoteSyncProjection? base,
+  Map<String, Uint8List> received,
+) async {
+  if (message.kind == NoteSyncMessageKind.delete) {
+    return NoteSyncRevision.fromMessage(message);
+  }
+  // A tiny delta can still require validating a whole notebook. Don't send
+  // the rest of the library batch or other notebooks' attachments to compute.
+  final attachments = <String, Uint8List>{};
+  var size = 0;
+  void include(Map<NoteSyncAddress, Uint8List> records) {
+    for (final entry in records.entries) {
+      size += entry.value.length;
+      final key = entry.key;
+      if (key.kind == NoteSyncRecordKind.asset &&
+          !message.removed.contains(key)) {
+        final bytes = received[key.id];
+        if (bytes != null) attachments[key.id] = bytes;
+      }
+    }
+  }
+
+  if (base != null) include(base.records);
+  include(message.upserts);
+  for (final bytes in attachments.values) {
+    size += bytes.length;
+  }
+  final input = (message: message, base: base, attachments: attachments);
+  if (size >= 512 * 1024) {
+    return compute(
+      _materializeRevision,
+      input,
+      debugLabel: 'notes.sync.validate',
+    );
+  }
+  return _materializeRevision(input);
+}
+
 /// Business policy on the existing repository executor. Causal comparison uses
 /// the shared native core; structured Note data is never text-merged.
 class NoteSyncBusiness implements NoteSyncBusinessOwner {
@@ -248,6 +326,12 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
   final String replicaId;
   final String applicationId, spaceId;
   final _mergeReads = <String, _MergeRead>{};
+  final _retainedLibraryNotes = <String, _RetainedLibraryNote>{};
+  _PublishedLibrary? _published;
+  List<Set<String>> pendingSnapshotHolds = const [];
+  // Hand off only the compact graph of the last successful write to its
+  // immediate SDK reconciliation. Never retain notebook or attachment bytes.
+  (NoteSyncCommitReceipt, Map<String, NativeArchivedRevision>)? _justCommitted;
 
   @override
   Future<String> currentEpoch() => repository.syncBusinessEpoch();
@@ -299,6 +383,15 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
           encodeJson(result.toJson()),
         )) {
       throw const StoreConflictException(message: '业务凭据与原提交不符');
+    }
+    final recent = _justCommitted;
+    if (recent != null &&
+        listEquals(
+          encodeJson(recent.$1.toJson()),
+          encodeJson(original.toJson()),
+        )) {
+      _justCommitted = null;
+      return recent.$2;
     }
     final proof = decodeJsonMap(original.receipt);
     final bodies = <NoteSyncRevision>[];
@@ -355,7 +448,7 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
           }
           if (previous != null &&
               head!.businessEpoch == epoch &&
-              _sameProjection(previous.projection, projection)) {
+              await _sameProjection(previous.projection, projection)) {
             return NoteSyncPreparedOutgoing._(previous, null, epoch);
           }
           final revision = await _retainLocal(
@@ -379,61 +472,104 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
     }
   }
 
-  Future<NoteSyncProjection?> _projection(CommittedNoteSyncRead? read) async {
+  Future<NoteSyncProjection?> _projection(
+    CommittedNoteSyncRead? read, {
+    bool Function()? shouldContinue,
+  }) async {
     if (read == null) return null;
     final attachments = <String, Uint8List>{};
     for (final id in read.assets.keys) {
       final bytes = await repository.readSyncAttachment(
         read,
         id,
-        shouldContinue: () => true,
+        shouldContinue: shouldContinue ?? () => true,
       );
       if (bytes == null) {
         throw const StoreConflictException(message: '同步准备期间本地笔记已改变');
       }
       attachments[id] = bytes;
     }
-    return NoteSyncProjection.fromSnapshot(
-      LibrarySnapshot(
-        notebooks: [read.notebook],
-        folders: read.folders,
-        settings: const {},
-        assets: read.assets,
-        assetBytes: attachments,
-      ),
+    final snapshot = LibrarySnapshot(
+      notebooks: [read.notebook],
+      folders: read.folders,
+      settings: const {},
+      assets: read.assets,
+      assetBytes: attachments,
     );
+    // Match the save path's ink budget. Pass only owned data to the worker,
+    // never the committed read (which retains the repository).
+    var points = 0;
+    for (final page in read.notebook.pages) {
+      for (final object in page.objects) {
+        points += object.points.length;
+        if (points > 5000) {
+          return compute(
+            NoteSyncProjection.fromSnapshot,
+            snapshot,
+            debugLabel: 'notes.sync.project',
+          );
+        }
+      }
+    }
+    return NoteSyncProjection.fromSnapshot(snapshot);
   }
 
-  bool _sameProjection(
+  Future<bool> _sameProjection(
     NoteSyncProjection? left,
     NoteSyncProjection? right, {
     bool ignoreFolders = false,
     bool ignoreAssetFilenames = false,
-  }) {
-    if (left == null || right == null) return left == null && right == null;
-    final delta = NoteSyncDelta.between(left, right);
-    if (delta.attachmentWrites.isNotEmpty ||
-        delta.removed.any(
-          (key) => !ignoreFolders || key.kind != NoteSyncRecordKind.folder,
-        )) {
+  }) async {
+    if (identical(left, right)) return true;
+    if (left == null || right == null) return false;
+    if (left.noteId != right.noteId) {
+      throw ArgumentError('对象增量必须属于同一本笔记');
+    }
+    // Equality needs no wire delta. Stop at the first changed record, before
+    // walking unchanged strokes or comparing the original PDF/image bytes.
+    if (!ignoreFolders && left.records.length != right.records.length) {
       return false;
     }
-    for (final entry in delta.upserts.entries) {
+    final slice = Stopwatch()..start();
+    for (final entry in right.records.entries) {
+      if (slice.elapsedMicroseconds >= 2000) {
+        await yieldPageWork();
+        slice.reset();
+      }
       if (ignoreFolders && entry.key.kind == NoteSyncRecordKind.folder) {
         continue;
       }
       final previous = left.records[entry.key];
-      if (!ignoreAssetFilenames ||
-          entry.key.kind != NoteSyncRecordKind.asset ||
-          previous == null) {
+      if (previous == null) return false;
+      final same = entry.value.length < 64 * 1024
+          ? listEquals(previous, entry.value)
+          : await sameSyncBytes(previous, entry.value);
+      if (same) continue;
+      if (!ignoreAssetFilenames || entry.key.kind != NoteSyncRecordKind.asset) {
         return false;
       }
-      // The CAS keeps the first local filename for shared bytes. Importing an
-      // identical image under another name must not invent a notebook edit.
-      // Immutable projections and wire deltas still retain their exact names.
+      // The CAS keeps the first local filename for shared bytes.
       final before = decodeJsonMap(previous)..remove('filename');
       final after = decodeJsonMap(entry.value)..remove('filename');
       if (!mapEquals(before, after)) return false;
+    }
+    if (ignoreFolders) {
+      for (final key in left.records.keys) {
+        if (slice.elapsedMicroseconds >= 2000) {
+          await yieldPageWork();
+          slice.reset();
+        }
+        if (key.kind != NoteSyncRecordKind.folder &&
+            !right.records.containsKey(key)) {
+          return false;
+        }
+      }
+    }
+    for (final entry in right.attachments.entries) {
+      final previous = left.attachments[entry.key];
+      if (previous == null || !await sameSyncBytes(previous, entry.value)) {
+        return false;
+      }
     }
     return true;
   }
@@ -484,12 +620,43 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
     return revision;
   }
 
+  // Only immutable remote records and their explicitly named parent are
+  // needed for validation. Keep this work out of the editor save barrier.
+  Future<NoteSyncRevision> _prepareIncoming(
+    NoteSyncMessage message,
+    NoteSyncIncomingBatch batch,
+  ) async {
+    NoteSyncProjection? base;
+    if (message.kind == NoteSyncMessageKind.delta) {
+      final body = await repository.readSyncRevision(
+        NoteSyncRevision.contentIdFor(message.noteId, message.baseRevisionId!),
+      );
+      if (body == null ||
+          body.deleted ||
+          sdk.compare(body.message.version, message.parents.single) !=
+              NativeCausalOrder.equal) {
+        throw const NoteSyncBaseMissingException();
+      }
+      base = body.projection;
+    }
+    return _incomingRevision(message, base, batch.attachments);
+  }
+
   @override
   Future<void> apply(NoteSyncIncomingBatch batch) async {
-    if (decodeJsonMap(batch.payload)['format'] == 'dongrannote.library-sync') {
-      return _applyLibrary(batch);
+    if (await lookup(batch.key) != null) return;
+    final decoded = batch.payload.length >= 512 * 1024
+        ? await compute(
+            _decodeSyncMessage,
+            batch.payload,
+            debugLabel: 'notes.sync.decode',
+          )
+        : _decodeSyncMessage(batch.payload);
+    if (decoded is NoteLibrarySyncMessage) {
+      return _applyLibrary(batch, decoded);
     }
-    final message = NoteSyncMessage.decode(batch.payload);
+    final message = decoded as NoteSyncMessage;
+    final revision = await _prepareIncoming(message, batch);
     final repo = repository;
     await NoteSyncEditorGuard.forRepository(
       repo,
@@ -520,38 +687,14 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
       if (head != null && selected == null) {
         throw const FormatException('同步当前修订正文缺失');
       }
-      NoteSyncProjection? base;
-      if (message.kind == NoteSyncMessageKind.delta) {
-        final revision = await repo.readSyncRevision(
-          NoteSyncRevision.contentIdFor(
-            message.noteId,
-            message.baseRevisionId!,
-          ),
-        );
-        if (revision == null ||
-            revision.deleted ||
-            sdk.compare(revision.message.version, message.parents.single) !=
-                NativeCausalOrder.equal) {
-          throw const NoteSyncBaseMissingException();
-        }
-        base = revision.projection;
-      }
-      final incoming = message.kind == NoteSyncMessageKind.delete
-          ? null
-          : message.materialize(
-              base: base,
-              actualBaseRevisionId: message.baseRevisionId,
-              receivedAttachments: batch.attachments,
-            );
-      final revision = NoteSyncRevision.fromMessage(
-        message,
-        projection: incoming,
-      );
+      final incoming = revision.projection;
       // A new notebook carries no causal baseline for an already existing
       // shared ancestor. Do not overwrite other notebooks' folder metadata.
       if (local == null && incoming != null) {
         final folders = {for (final folder in repo.folders) folder.id: folder};
-        for (final folder in incoming.toSnapshot().folders) {
+        for (final entry in incoming.records.entries) {
+          if (entry.key.kind != NoteSyncRecordKind.folder) continue;
+          final folder = NoteFolder.fromJson(decodeJsonMap(entry.value));
           final existing = folders[folder.id];
           if (existing != null &&
               !listEquals(
@@ -567,7 +710,7 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
       final retained = <String>[];
       if ((selected != null &&
               (head!.businessEpoch != epoch ||
-                  !_sameProjection(selected.projection, local))) ||
+                  !await _sameProjection(selected.projection, local))) ||
           (selected == null && local != null)) {
         selected = await _retainLocal(
           noteId: message.noteId,
@@ -611,7 +754,7 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
           'revisionContentIds': retained,
         }),
       );
-      await repo.commitSyncApplication(
+      final committed = await repo.commitSyncApplication(
         noteId: message.noteId,
         result: result,
         expectedRestoreEpoch: restoreEpoch,
@@ -622,11 +765,17 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
           expectedHead: head,
           selectHead: adopt,
         ),
-        snapshot: adopt && !_sameProjection(local, incoming)
+        snapshot: adopt && !await _sameProjection(local, incoming)
             ? incoming?.toSnapshot()
             : null,
         deleteNote: adopt && revision.deleted && local != null,
       );
+      if (identical(committed, result)) {
+        _justCommitted = (
+          result,
+          nativeNoteRevisionMetadata([revision, ?selected]),
+        );
+      }
     });
   }
 }

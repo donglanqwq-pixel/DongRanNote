@@ -21,6 +21,8 @@ import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_screenshot.dart';
 import 'package:lightweight_notes/ui/settings_screen.dart';
 
+import 'support/font_fixtures.dart';
+
 void main() {
   final configPath = Platform.environment['NOTE_SYNC_LIVE_CONFIG'];
   if (configPath != null) {
@@ -106,13 +108,8 @@ void main() {
         b = controller(bRepo);
         await a.initialize();
         await b.initialize();
-        await (FontLoader('sans-serif')..addFont(
-              Future.value(
-                ByteData.sublistView(
-                  await File('C:/Windows/Fonts/msyh.ttc').readAsBytes(),
-                ),
-              ),
-            ))
+        await (FontLoader('sans-serif')
+              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
             .load();
         await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
               rootBundle.load(
@@ -656,7 +653,7 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('note-sync-open')));
       await tester.pumpAndSettle();
-      expect(find.text('需要中继'), findsWidgets);
+      expect(find.text('等待直连'), findsWidgets);
       expect(a.waitingSyncRelay, offered);
       expect(a.relayDestination, destination);
       final command = find.byKey(const ValueKey('note-sync-command'));
@@ -816,7 +813,7 @@ void main() {
           jsonEncode({
             'passed': true,
             'desktopWindowOpened': false,
-            'systemFont': 'Microsoft YaHei',
+            'fontFixture': 'NotoSansSC-Regular.ttf',
             'fixtureEnrollment': true,
             'localAliasUiAndPersistence': true,
             'writeRevocationAndReapprovalUi': true,

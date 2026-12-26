@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../platform/note_sync_controller.dart';
+import 'common.dart' show showNotice;
 import 'note_file_send_dialog.dart';
 import 'note_dialog.dart';
 import 'menu_motion.dart';
@@ -116,9 +117,14 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
         );
         delivered = path?.isNotEmpty == true;
       }
-      if (mounted && delivered) widget.onDelivered?.call(share);
+      if (mounted && sourceIsActive() && delivered) {
+        // Callers with a delivery callback own completion feedback (for
+        // example, screenshots close their capture surface).
+        if (!share && widget.onDelivered == null) showNotice(context, '已保存');
+        widget.onDelivered?.call(share);
+      }
     } catch (error) {
-      if (mounted) {
+      if (sourceIsActive()) {
         final reason = error is FormatException
             ? error.message
             : error.toString();
@@ -153,6 +159,7 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
         route?.isActive != false &&
         session?.isOpen != false;
     setState(() => _deviceDialog = true);
+    final release = controller.beginFileSelection();
     try {
       final submitted = await showNoteDialog<bool>(
         context: context,
@@ -166,6 +173,7 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
       );
       if (mounted && submitted == true) widget.onSubmitted?.call();
     } finally {
+      release?.call();
       if (mounted) setState(() => _deviceDialog = false);
     }
   }

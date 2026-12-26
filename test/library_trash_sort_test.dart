@@ -189,9 +189,11 @@ void main() {
             numChannels: 4,
           );
           image.dispose();
-          await File(
+          final outputFile = File(
             'artifacts/reports/verification/note-snapshots-ui/trash-sort-$width.jpg',
-          ).writeAsBytes(img.encodeJpg(frame, quality: 83));
+          );
+          await outputFile.parent.create(recursive: true);
+          await outputFile.writeAsBytes(img.encodeJpg(frame, quality: 83));
         });
         await tester.tap(find.text('名称'));
         await tester.pumpAndSettle();

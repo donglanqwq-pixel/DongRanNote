@@ -17,7 +17,8 @@ import 'package:lightweight_notes/ui/note_snapshots_dialog.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
 
-const _output = 'artifacts/reports/verification/library-card-no-overflow-20261125';
+const _output =
+    'artifacts/reports/verification/library-card-no-overflow-20261125';
 
 Future<img.Image> _pixels(
   WidgetTester tester,
@@ -315,12 +316,10 @@ void main() {
           expect(
             resting,
             selected
-                ? (darkCard
-                      ? const Color(0x2effffff)
-                      : const Color(0xeaffffff))
+                ? (darkCard ? const Color(0x2effffff) : const Color(0x70ffffff))
                 : (darkCard
                       ? const Color(0x16ffffff)
-                      : const Color(0xb8ffffff)),
+                      : const Color(0x40ffffff)),
           );
           await openLibraryCardMenu(tester, card);
           final name =

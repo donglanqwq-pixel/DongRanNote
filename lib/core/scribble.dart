@@ -101,8 +101,8 @@ class ScribbleEraseRecognizer {
       final decoded = jsonDecode(source);
       if (decoded is Map<String, dynamic> &&
           decoded['recognizer'] == 'unified_intent_v1') {
-        final intent = ScribbleRepeatIntent.fromJson(
-          source,
+        final intent = ScribbleRepeatIntent.fromMap(
+          decoded,
           resolveIntrinsic: true,
         );
         final saved = decoded['sensitivity_thresholds'];
@@ -184,6 +184,24 @@ class ScribbleEraseRecognizer {
 
   static ScribbleEraseRecognizer load(String json) =>
       ScribbleEraseRecognizer.fromJson(json);
+
+  /// Parsed model parameters are read-only; inference failures and prepared
+  /// document geometry belong to an individual editor, never the model owner.
+  ScribbleEraseRecognizer newSession() {
+    final ScribbleEraseRecognizer session;
+    if (_unifiedIntent case final intent?) {
+      session = ScribbleEraseRecognizer._unified(
+        intent.newSession(),
+        _unifiedThresholds,
+      );
+    } else if (_model != null) {
+      session = ScribbleEraseRecognizer._(_model);
+    } else {
+      session = ScribbleEraseRecognizer.disabled(disabledReason!);
+    }
+    session._repeatIntent = _repeatIntent?.newSession();
+    return session;
+  }
 
   ScribbleResult classify(
     List<Offset> points, {

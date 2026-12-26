@@ -54,6 +54,8 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
   NotePainter? _background;
   NotePainter? _previous;
   List<(_RunPaint, _RunTransform)> _paintedRuns = const [];
+  RetainedPaperPaint? _groupingInputs;
+  List<_RunDraft> _packedFrames = const [];
 
   /// Retain the displayed source commands, including their current raster
   /// handles, before an edit replaces the live runs. No new pixel surface is
@@ -201,121 +203,145 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
       );
     }
 
-    var sourceChanged = paperChanged;
+    final grouped = _groupingInputs;
+    // NotePage freezes its object list and NoteObject freezes its samples.
+    // Identity of each ordered object therefore includes edits, transforms and
+    // temporary removal from the painting page. Viewport culling and grouping
+    // limits remain independent inputs; raster density is refreshed below.
+    final reuseGrouping =
+        !paperChanged &&
+        grouped != null &&
+        grouped.rasterCache == widget.rasterCache &&
+        grouped.maxRuns == widget.maxRuns &&
+        grouped.chunkSize == widget.chunkSize &&
+        grouped.painter.inkViewport == painter.inkViewport &&
+        listEquals(grouped.painter.page.objects, page.objects);
+    var sourceChanged = false, visibilityChanged = false;
     final replacedInk = <String>{};
-    final visibleInk = <String>{}, live = <String>{};
-    final frames = <_RunDraft>[];
-    for (final object in page.objects) {
-      final ink = object.type == ObjectType.ink;
-      live.add(object.id);
-      var source = _sources[object.id];
-      if (source == null || !_sameLocalContent(source, object)) {
-        if (ink && source != null) replacedInk.add(object.id);
-        source = object;
-        _sources[object.id] = source;
-        sourceChanged = true;
-      }
-      if (ink && painter.inkCache != null && painter.inkViewport != null) {
-        final viewport = painter.inkViewport!, bounds = inkPaintBounds(object);
-        if (object.points.isEmpty ||
-            viewport.isEmpty ||
-            (bounds.isFinite && !bounds.overlaps(viewport))) {
-          continue;
+    var packed = _packedFrames;
+    if (!reuseGrouping) {
+      sourceChanged = paperChanged;
+      final visibleInk = <String>{}, live = <String>{};
+      final frames = <_RunDraft>[];
+      for (final object in page.objects) {
+        final ink = object.type == ObjectType.ink;
+        live.add(object.id);
+        var source = _sources[object.id];
+        if (source == null || !_sameLocalContent(source, object)) {
+          if (ink && source != null) replacedInk.add(object.id);
+          source = object;
+          _sources[object.id] = source;
+          sourceChanged = true;
+        }
+        if (ink && painter.inkCache != null && painter.inkViewport != null) {
+          final viewport = painter.inkViewport!,
+              bounds = inkPaintBounds(object);
+          if (object.points.isEmpty ||
+              viewport.isEmpty ||
+              (bounds.isFinite && !bounds.overlaps(viewport))) {
+            continue;
+          }
+        }
+        if (ink) visibleInk.add(object.id);
+        final transform = _RunTransform.between(source, object);
+        final tail = frames.lastOrNull;
+        if (tail != null &&
+            tail.ink == ink &&
+            tail.transform.matches(source, object, transform) &&
+            tail.sources.length < widget.chunkSize) {
+          tail.sources.add(source);
+          tail.current.add(object);
+        } else {
+          frames.add(_RunDraft(ink, transform, [source], [object]));
         }
       }
-      if (ink) visibleInk.add(object.id);
-      final transform = _RunTransform.between(source, object);
-      final tail = frames.lastOrNull;
-      if (tail != null &&
-          tail.ink == ink &&
-          tail.transform.matches(source, object, transform) &&
-          tail.sources.length < widget.chunkSize) {
-        tail.sources.add(source);
-        tail.current.add(object);
-      } else {
-        frames.add(_RunDraft(ink, transform, [source], [object]));
+      _sources.removeWhere((id, _) => !live.contains(id));
+      if (sourceChanged) {
+        painter.inkCache?.retainPage(page.id, _sources.values);
       }
-    }
-    _sources.removeWhere((id, _) => !live.contains(id));
-    if (sourceChanged) {
-      painter.inkCache?.retainPage(page.id, _sources.values);
-    }
-    final visibilityChanged = !setEquals(visibleInk, _visibleInk);
-    if (sourceChanged ||
-        visibilityChanged ||
-        previous?.inkViewport != painter.inkViewport) {
-      _warmPage(painter, frames);
-    }
-    _visibleInk = visibleInk;
-    _previous = painter;
+      visibilityChanged = !setEquals(visibleInk, _visibleInk);
+      if (sourceChanged ||
+          visibilityChanged ||
+          previous?.inkViewport != painter.inkViewport) {
+        _warmPage(painter, frames);
+      }
+      _visibleInk = visibleInk;
 
-    // Bound render-object count without throwing away immutable source frames.
-    // Interleaved selection transforms stay ordered inside a composite group.
-    final packed = <_RunDraft>[];
-    final stride = math.max(1, (frames.length / widget.maxRuns).ceil());
-    for (var i = 0; i < frames.length; i += stride) {
-      if (stride == 1) {
-        packed.add(frames[i]);
-      } else {
-        final group = frames.skip(i).take(stride).toList();
-        final first = group.first;
-        final compatible = group.every(
-          (frame) =>
-              frame.ink == first.ink && frame.matchesTransform(first.transform),
-        );
-        final current = [for (final frame in group) ...frame.current];
-        packed.add(
-          compatible
-              ? _RunDraft(first.ink, first.transform, [
-                  for (final frame in group) ...frame.sources,
-                ], current)
-              : _RunDraft(
-                  false,
-                  _RunTransform.identity,
-                  [for (final frame in group) ...frame.sources],
-                  current,
-                  subframes: group,
-                ),
-        );
+      // Bound render-object count without throwing away immutable source frames.
+      // Interleaved selection transforms stay ordered inside a composite group.
+      packed = <_RunDraft>[];
+      final stride = math.max(1, (frames.length / widget.maxRuns).ceil());
+      for (var i = 0; i < frames.length; i += stride) {
+        if (stride == 1) {
+          packed.add(frames[i]);
+        } else {
+          final group = frames.skip(i).take(stride).toList();
+          final first = group.first;
+          final compatible = group.every(
+            (frame) =>
+                frame.ink == first.ink &&
+                frame.matchesTransform(first.transform),
+          );
+          final current = [for (final frame in group) ...frame.current];
+          packed.add(
+            compatible
+                ? _RunDraft(first.ink, first.transform, [
+                    for (final frame in group) ...frame.sources,
+                  ], current)
+                : _RunDraft(
+                    false,
+                    _RunTransform.identity,
+                    [for (final frame in group) ...frame.sources],
+                    current,
+                    subframes: group,
+                  ),
+          );
+        }
       }
+
+      _packedFrames = packed;
+      _groupingInputs = widget;
     }
+    _previous = painter;
 
     final nextRuns = <(String, String, int), _PaperRun>{};
     // A changed run keeps at least its sources' displayed resolution. In
     // particular, splitting a run after a zoom-out must not silently replace
     // its retained image with a lower-resolution vector or raster frame.
     final previousScales = <_PaperRun, ({double source, double paper})>{};
-    for (final run in [..._runs.values, ..._leaves.values]) {
-      final paperScale = widget.rasterCache?.paperPixelScaleFor(run);
-      final scale = widget.rasterCache?.pixelScaleFor(run) ?? paperScale;
-      if (scale != null && paperScale != null) {
-        previousScales[run] = (source: scale, paper: paperScale);
-      }
-    }
-    // Partial cuts replace the source objects and rebase their local points.
-    // Keep their displayed paper resolution even when no object identity
-    // survives. The cache records this separately from the source's affine
-    // resolution, so a previously enlarged or shrunk selection cannot inflate
-    // the replacement groups' paper resolution.
     final replacementRegions = <(Rect, double)>[];
-    if (widget.allowReplacementRaster && replacedInk.isNotEmpty) {
-      for (final (paint, transform) in _paintedRuns) {
-        for (final (part, affine) in paint.parts ?? [(paint, transform)]) {
-          final scale = previousScales[part.run];
-          if (scale != null &&
-              part.run.sources.any((s) => replacedInk.contains(s.id))) {
-            replacementRegions.add((
-              affine.boundsInPage(part.bounds),
-              scale.paper,
-            ));
+    if (!reuseGrouping) {
+      for (final run in [..._runs.values, ..._leaves.values]) {
+        final paperScale = widget.rasterCache?.paperPixelScaleFor(run);
+        final scale = widget.rasterCache?.pixelScaleFor(run) ?? paperScale;
+        if (scale != null && paperScale != null) {
+          previousScales[run] = (source: scale, paper: paperScale);
+        }
+      }
+      // Partial cuts replace the source objects and rebase their local points.
+      // Keep their displayed paper resolution even when no object identity
+      // survives. The cache records this separately from the source's affine
+      // resolution, so a previously enlarged or shrunk selection cannot inflate
+      // the replacement groups' paper resolution.
+      if (widget.allowReplacementRaster && replacedInk.isNotEmpty) {
+        for (final (paint, transform) in _paintedRuns) {
+          for (final (part, affine) in paint.parts ?? [(paint, transform)]) {
+            final scale = previousScales[part.run];
+            if (scale != null &&
+                part.run.sources.any((s) => replacedInk.contains(s.id))) {
+              replacementRegions.add((
+                affine.boundsInPage(part.bounds),
+                scale.paper,
+              ));
+            }
           }
         }
       }
-    }
-    final liveSources = _sources.values.toSet();
-    for (final source
-        in _leaves.keys.where((s) => !liveSources.contains(s)).toList()) {
-      widget.rasterCache?.release(_leaves.remove(source)!);
+      final liveSources = _sources.values.toSet();
+      for (final source
+          in _leaves.keys.where((s) => !liveSources.contains(s)).toList()) {
+        widget.rasterCache?.release(_leaves.remove(source)!);
+      }
     }
     Map<NoteObject, ({double source, double paper})>? sourceScales;
     ({double source, double paper}) retainedScale(List<NoteObject> sources) {
@@ -342,22 +368,24 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
 
     // Release changed runs before admitting replacement images. A changed tail
     // must not fail its budget solely because its own old image is still held.
-    final reusableRuns = <_PaperRun>{};
-    for (final frame in packed) {
-      final old =
-          _runs[(
-            frame.sources.first.id,
-            frame.sources.last.id,
-            frame.sources.length,
-          )];
-      if (old != null &&
-          old.composite == (frame.subframes != null) &&
-          listEquals(old.sources, frame.sources)) {
-        reusableRuns.add(old);
+    if (!reuseGrouping) {
+      final reusableRuns = <_PaperRun>{};
+      for (final frame in packed) {
+        final old =
+            _runs[(
+              frame.sources.first.id,
+              frame.sources.last.id,
+              frame.sources.length,
+            )];
+        if (old != null &&
+            old.composite == (frame.subframes != null) &&
+            listEquals(old.sources, frame.sources)) {
+          reusableRuns.add(old);
+        }
       }
-    }
-    for (final old in _runs.values) {
-      if (!reusableRuns.contains(old)) widget.rasterCache?.release(old);
+      for (final old in _runs.values) {
+        if (!reusableRuns.contains(old)) widget.rasterCache?.release(old);
+      }
     }
     final children = <Widget>[
       if (painter.backgroundEnabled)
@@ -383,8 +411,9 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
       var paperPixelScale = widget.pixelScale;
       var replacementPaperScale = 0.0;
       if (run == null ||
-          run.composite != (frame.subframes != null) ||
-          !listEquals(run.sources, frame.sources)) {
+          (!reuseGrouping &&
+              (run.composite != (frame.subframes != null) ||
+                  !listEquals(run.sources, frame.sources)))) {
         final retained = retainedScale(frame.sources);
         Rect? bounds;
         for (final source in frame.sources) {
@@ -422,8 +451,10 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
       }
       nextRuns[key] = run;
       final transform = frame.transform;
-      var paintBounds = run.bounds;
-      if (frame.subframes != null) {
+      var paintBounds = reuseGrouping
+          ? frame.paintBounds ?? run.bounds
+          : run.bounds;
+      if (frame.subframes != null && !reuseGrouping) {
         Rect? current;
         for (final object in frame.current) {
           var region =
@@ -434,27 +465,38 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
           if (!region.isFinite) region = Offset.zero & page.size;
           current = current?.expandToInclude(region) ?? region;
         }
-        paintBounds = current!;
+        paintBounds = frame.paintBounds = current!;
       }
       List<(_RunPaint, _RunTransform)>? parts;
       if (widget.rasterViewport != null && widget.rasterCache != null) {
         parts = [];
         for (final part in frame.subframes ?? [frame]) {
+          final partView = part.transform.inverseBounds(widget.rasterViewport!);
+          final partMaxScale = part.transform.maxScale;
+          final partMinScale = part.transform.minScale;
           for (final source in part.sources) {
-            var region =
-                (source.type == ObjectType.ink
-                        ? inkSelectionBounds(source)
-                        : objectBounds(source))
-                    .inflate(2);
-            if (!region.isFinite) region = Offset.zero & page.size;
+            var leaf = _leaves[source];
             var leafReplacementScale = 0.0;
-            if (!_leaves.containsKey(source) && widget.allowReplacementRaster) {
-              final placed = part.transform.boundsInPage(region);
-              for (final (oldRegion, scale) in replacementRegions) {
-                if (oldRegion.overlaps(placed)) {
-                  leafReplacementScale = math.max(leafReplacementScale, scale);
+            if (leaf == null) {
+              var region =
+                  (source.type == ObjectType.ink
+                          ? inkSelectionBounds(source)
+                          : objectBounds(source))
+                      .inflate(2);
+              if (!region.isFinite) region = Offset.zero & page.size;
+              if (widget.allowReplacementRaster) {
+                final placed = part.transform.boundsInPage(region);
+                for (final (oldRegion, scale) in replacementRegions) {
+                  if (oldRegion.overlaps(placed)) {
+                    leafReplacementScale = math.max(
+                      leafReplacementScale,
+                      scale,
+                    );
+                  }
                 }
               }
+              leaf = _PaperRun(List.unmodifiable([source]), region);
+              _leaves[source] = leaf;
             }
             // A high-DPI member must not inflate every other member's request
             // when a transient group splits or becomes interleaved.
@@ -462,27 +504,21 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
               widget.pixelScale,
               leafReplacementScale,
             );
-            final leaf = _leaves.putIfAbsent(
-              source,
-              () => _PaperRun(List.unmodifiable([source]), region),
-            );
-            final localView = MatrixUtils.transformRect(
-              Matrix4.inverted(part.transform.relativeTo(Offset.zero)),
-              widget.rasterViewport!,
-            ).shift(-leaf.bounds.topLeft);
+            final localView = partView.shift(-leaf.bounds.topLeft);
             parts.add((
               _RunPaint(
                 painter,
                 leaf,
                 rasterCache: widget.rasterCache,
-                pixelScale: leafPaperScale * part.transform.maxScale,
-                minimumPixelScale: widget.pixelScale * part.transform.minScale,
+                pixelScale: leafPaperScale * partMaxScale,
+                minimumPixelScale: widget.pixelScale * partMinScale,
                 paperPixelScale: leafPaperScale,
                 rotation: widget.rotation,
                 canRasterize: widget.canRasterize || leafReplacementScale > 0,
                 canCreateRaster: canCreateRaster || leafReplacementScale > 0,
                 viewport: localView,
                 refineDuringMotion: widget.refineDuringMotion,
+                listen: false,
               ),
               part.transform,
             ));
@@ -501,10 +537,9 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
         canCreateRaster: canCreateRaster || replacementPaperScale > 0,
         viewport: widget.rasterViewport == null
             ? null
-            : MatrixUtils.transformRect(
-                Matrix4.inverted(transform.relativeTo(Offset.zero)),
-                widget.rasterViewport!,
-              ).shift(-run.bounds.topLeft),
+            : transform
+                  .inverseBounds(widget.rasterViewport!)
+                  .shift(-run.bounds.topLeft),
         refineDuringMotion: widget.refineDuringMotion,
         paintBounds: paintBounds,
         subframes: frame.subframes,
@@ -535,21 +570,18 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
         ),
       );
     }
-    widget.rasterCache?.retainVisible(
-      this,
-      {
-        for (final (paint, _) in paintedRuns)
-          for (final (part, _)
-              in paint.parts ?? [(paint, _RunTransform.identity)])
-            if (part.run.inkOnly && part.isVisible) part.run,
-      },
-      requested: {
-        for (final (paint, _) in paintedRuns)
-          for (final (part, _)
-              in paint.parts ?? [(paint, _RunTransform.identity)])
-            if (part.run.inkOnly && part.isNearby) part.run,
-      },
-    );
+    if (widget.rasterCache case final cache?) {
+      final visible = <_PaperRun>{}, nearby = <_PaperRun>{};
+      for (final (paint, _) in paintedRuns) {
+        for (final (part, _)
+            in paint.parts ?? [(paint, _RunTransform.identity)]) {
+          if (!part.run.inkOnly) continue;
+          if (part.isVisible) visible.add(part.run);
+          if (part.isNearby) nearby.add(part.run);
+        }
+      }
+      cache.retainVisible(this, visible, requested: nearby);
+    }
     for (final (paint, _) in paintedRuns) {
       for (final (part, _)
           in paint.parts ?? [(paint, _RunTransform.identity)]) {
@@ -581,6 +613,8 @@ class _RunDraft {
   final _RunTransform transform;
   final List<NoteObject> sources, current;
   final List<_RunDraft>? subframes;
+  // Valid for this immutable grouping and its page size only.
+  Rect? paintBounds;
 
   bool matchesTransform(_RunTransform other) {
     for (var i = 0; i < sources.length; i++) {
@@ -599,6 +633,24 @@ class _RunTransform {
   final double a, b, c, d, tx, ty;
   bool get isTranslation => a == 1 && b == 0 && c == 0 && d == 1;
   bool get isIdentity => isTranslation && tx == 0 && ty == 0;
+
+  Rect inverseBounds(Rect bounds) {
+    if (isIdentity) return bounds;
+    if (isTranslation) return bounds.shift(Offset(-tx, -ty));
+    return MatrixUtils.transformRect(
+      Matrix4.inverted(relativeTo(Offset.zero)),
+      bounds,
+    );
+  }
+
+  void apply(Canvas canvas) {
+    if (isIdentity) return;
+    if (isTranslation) {
+      canvas.translate(tx, ty);
+    } else {
+      canvas.transform(relativeTo(Offset.zero).storage);
+    }
+  }
 
   Rect boundsInPage(Rect bounds) => isTranslation
       ? bounds.shift(Offset(tx, ty))
@@ -739,14 +791,18 @@ class _RunPaint extends CustomPainter {
     this.paintBounds,
     this.subframes,
     this.parts,
+    bool listen = true,
   }) : super(
-         repaint: Listenable.merge([
-           if (!run.inkOnly) painter.media,
-           if (parts != null)
-             for (final part in parts)
-               if (part.$1.run.inkOnly) rasterCache?.changesFor(part.$1.run),
-           if (parts == null && run.inkOnly) rasterCache?.changesFor(run),
-         ]),
+         repaint: listen
+             ? Listenable.merge([
+                 if (!run.inkOnly) painter.media,
+                 if (parts != null)
+                   for (final part in parts)
+                     if (part.$1.run.inkOnly)
+                       rasterCache?.changesFor(part.$1.run),
+                 if (parts == null && run.inkOnly) rasterCache?.changesFor(run),
+               ])
+             : null,
        );
   final NotePainter painter;
   final _PaperRun run;
@@ -835,7 +891,7 @@ class _RunPaint extends CustomPainter {
         // Composite groups have identity outside; ordinary groups keep their
         // common affine on the retained render layer rather than baking it in.
         if (run.composite) {
-          canvas.transform(transform.relativeTo(Offset.zero).storage);
+          transform.apply(canvas);
         }
         canvas.translate(paint.bounds.left, paint.bounds.top);
         paint.paint(canvas, paint.bounds.size);
@@ -880,7 +936,7 @@ class _RunPaint extends CustomPainter {
     if (subframes case final frames?) {
       for (final frame in frames) {
         canvas.save();
-        canvas.transform(frame.transform.relativeTo(Offset.zero).storage);
+        frame.transform.apply(canvas);
         _paintSources(canvas, frame.sources);
         canvas.restore();
       }

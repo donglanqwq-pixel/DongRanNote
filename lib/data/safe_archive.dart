@@ -36,8 +36,24 @@ class ArchiveLimits {
       maxExpandedBytes,
       maxEntryBytes,
       maxEntries,
-      maxExpansionRatio,
-      maxInkPoints;
+      maxExpansionRatio;
+
+  /// Same scope as page storage: all strokes on one page, not the library.
+  final int maxInkPoints;
+
+  // Short legacy samples also expand to six doubles in memory. Bound their
+  // decoded payload independently of the ZIP directory's JSON byte count.
+  int get _maxDecodedPoints =>
+      maxExpandedBytes ~/ (6 * Float64List.bytesPerElement);
+
+  void _checkInk(int pagePoints, int totalPoints) {
+    if (pagePoints > maxInkPoints) {
+      throw FormatException('单页笔迹超过 $maxInkPoints 个采样点');
+    }
+    if (totalPoints > _maxDecodedPoints) {
+      throw const FormatException('归档笔迹数据过大，请分本导出');
+    }
+  }
 }
 
 const _browserInflateMinBytes = 64 * 1024;
@@ -154,12 +170,16 @@ class SafeArchiveCodec {
     final overCompressed = <String>{};
     _preflight(result, overCompressed: overCompressed);
     if (overCompressed.isNotEmpty) {
-      for (final file in archive) {
+      // Parse our completed ZIP without inflating it. Unchanged entries retain
+      // their compressed streams and CRCs, so repairing one repetitive asset
+      // does not compress every other notebook and attachment a second time.
+      final repaired = ZipDecoder().decodeBytes(result);
+      for (final file in repaired) {
         if (overCompressed.contains(file.name)) {
           file.compression = CompressionType.none;
         }
       }
-      result = ZipEncoder().encodeBytes(archive);
+      result = ZipEncoder().encodeBytes(repaired);
       _preflight(result);
     }
     return result;
@@ -495,12 +515,12 @@ class SafeArchiveCodec {
         yield null;
         if (json['id'] != id) throw const FormatException('笔记 ID 与路径不一致');
         for (final page in json['pages'] as List) {
+          var pagePoints = 0;
           for (final object in (page as Map)['objects'] as List? ?? []) {
-            pointCount += ((object as Map)['points'] as List? ?? []).length;
-            if (pointCount > limits.maxInkPoints) {
-              throw const FormatException('归档采样点数量超出安全限制');
-            }
+            pagePoints += ((object as Map)['points'] as List? ?? []).length;
           }
+          pointCount += pagePoints;
+          limits._checkInk(pagePoints, pointCount);
         }
         final pages = <NotePage>[];
         for (final page in json['pages'] as List) {
@@ -639,17 +659,17 @@ class SafeArchiveCodec {
         if (page.background.sourcePage < 0) {
           throw const FormatException('PDF 页码无效');
         }
+        var pagePoints = 0;
         for (final object in page.objects) {
           claim(object.id, object: true);
           if (object.type == ObjectType.image && object.assetId == null) {
             throw const FormatException('图片对象缺少资源');
           }
           if (object.groupId != null) _validateId(object.groupId!);
-          pointCount += object.points.length;
-          if (pointCount > limits.maxInkPoints) {
-            throw const FormatException('笔迹采样点过多');
-          }
+          pagePoints += object.points.length;
         }
+        pointCount += pagePoints;
+        limits._checkInk(pagePoints, pointCount);
       }
       for (final id in notebookAssetIds(notebook)) {
         if (!snapshot.assets.containsKey(id) ||
@@ -688,7 +708,9 @@ class SafeArchiveCodec {
     if (_idPart.hasMatch(id)) return;
     // A cross-page view is stored inside notebook JSON, never as a ZIP path.
     // Detaching and moving it again can append another @pageId component.
-    if (object && id.length <= 1024 && id.contains('@') &&
+    if (object &&
+        id.length <= 1024 &&
+        id.contains('@') &&
         id.split('@').every(_idPart.hasMatch)) {
       return;
     }

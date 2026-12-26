@@ -9,6 +9,7 @@ import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/export_service.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
+import 'support/host_pdfium.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -24,16 +25,7 @@ void main() {
       Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache')
           .absolute
           .path;
-      for (final path in [
-        'build/native_assets/linux/libpdfium.so',
-        'build/native_assets/macos/libpdfium.dylib',
-        'build/native_assets/windows/pdfium.dll',
-      ]) {
-        if (File(path).existsSync()) {
-          Pdfrx.pdfiumModulePath = File(path).absolute.path;
-          break;
-        }
-      }
+      useHostPdfium();
       final editor = EditorController(
         Notebook(
           id: 'book',

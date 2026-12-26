@@ -222,6 +222,14 @@ class _ReusableContentLibraryState extends State<_ReusableContentLibrary> {
   @override
   Widget build(BuildContext context) {
     final entries = _entries;
+    // LayoutBuilder can run again while this category is exiting. Keep its
+    // grid identity and asynchronous previews tied to the original snapshot.
+    final kind = _kind;
+    final query = _search.text;
+    final epoch = _epoch;
+    final mediaService = _media;
+    final selectedId = _selection?.id;
+    final busy = _busy;
     return NoteDialog(
       title: '模板与素材',
       width: 860,
@@ -265,18 +273,28 @@ class _ReusableContentLibraryState extends State<_ReusableContentLibrary> {
               duration: const Duration(milliseconds: 220),
               curve: Curves.easeInOutCubic,
               child: NoteContentTransition(
-                fadeThrough: true,
                 // Only the incoming category determines the target height.
                 layoutBuilder: (current, outgoing) => Stack(
                   clipBehavior: Clip.none,
                   children: [
                     for (final previous in outgoing)
-                      Positioned(left: 0, right: 0, top: 0, child: previous),
-                    ?current,
+                      Align(
+                        key: previous.key,
+                        alignment: Alignment.topCenter,
+                        heightFactor: 0,
+                        child: previous,
+                      ),
+                    if (current != null)
+                      Align(
+                        key: current.key,
+                        alignment: Alignment.topCenter,
+                        heightFactor: 1,
+                        child: current,
+                      ),
                   ],
                 ),
                 child: Column(
-                  key: ValueKey(_kind),
+                  key: ValueKey(kind),
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -334,7 +352,7 @@ class _ReusableContentLibraryState extends State<_ReusableContentLibrary> {
                             padding: EdgeInsets.only(
                               bottom: scrolls ? fadeHeight : 0,
                             ),
-                            key: ValueKey((_kind, _search.text, _epoch)),
+                            key: ValueKey((kind, query, epoch)),
                             primary: false,
                             gridDelegate:
                                 SliverGridDelegateWithFixedCrossAxisCount(
@@ -347,17 +365,18 @@ class _ReusableContentLibraryState extends State<_ReusableContentLibrary> {
                             itemBuilder: (context, index) {
                               final entry = entries[index];
                               return Align(
+                                key: ValueKey((entry, epoch)),
                                 alignment: Alignment.topCenter,
                                 child: SizedBox(
                                   width: width,
                                   child: _ReusableCard(
-                                    key: ValueKey((entry, _epoch)),
+                                    key: ValueKey((entry, epoch)),
                                     entry: entry,
                                     builtinPage: _examples[entry]?.pages.single,
                                     repository: repo,
-                                    media: _media,
-                                    selected: _selection?.id == entry.id,
-                                    enabled: !_busy,
+                                    media: mediaService,
+                                    selected: selectedId == entry.id,
+                                    enabled: !busy,
                                     onTap: () => _select(entry),
                                     onCommand: (command) =>
                                         _command(entry, command),
@@ -536,6 +555,7 @@ class _ReusableCardState extends State<_ReusableCard> {
                       height: _ReusableCard.previewHeight,
                       child: FutureBuilder<NotePage?>(
                         future: _cover,
+                        initialData: widget.builtinPage,
                         builder: (context, snapshot) {
                           final page = snapshot.data;
                           if (snapshot.hasError) {

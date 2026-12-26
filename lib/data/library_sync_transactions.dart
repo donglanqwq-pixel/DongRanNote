@@ -1,10 +1,14 @@
 part of 'library_repository.dart';
 
+LibrarySnapshot _restoreIncomingSnapshot(NoteSyncProjection projection) =>
+    projection.toSnapshot();
+
 /// An ephemeral checkpoint of the entire space, not a causal version or queue.
 class LibrarySyncCatalog {
   LibrarySyncCatalog._(LibraryRepository owner, this.businessEpoch)
     : _owner = owner,
       catalogRevision = owner._catalogRevision,
+      syncSourceRevision = owner._syncSourceRevision,
       restoreEpoch = owner._restoreEpoch,
       notebooks = Map.unmodifiable(owner._entries),
       folders = Map.unmodifiable(owner._folders),
@@ -12,7 +16,9 @@ class LibrarySyncCatalog {
 
   final LibraryRepository _owner;
   final String businessEpoch;
-  final int catalogRevision, restoreEpoch;
+  // Outgoing source custody can survive local preferences. Incoming business
+  // commits still require the complete catalog revision captured alongside it.
+  final int catalogRevision, syncSourceRevision, restoreEpoch;
   final Map<String, NotebookCatalogEntry> notebooks;
   final Map<String, NoteFolder> folders;
   final Map<String, AssetRecord> assets;
@@ -236,6 +242,7 @@ extension LibrarySyncTransactions on LibraryRepository {
   /// does not admit a transport task; the SDK subsequently takes custody.
   Future<void> retainLibrarySyncRevisions({
     required LibrarySyncCatalog checkpoint,
+    required Set<String> workingRevisionIds,
     required List<LibrarySyncNoteChange> notebooks,
     required List<LibrarySyncFolderChange> folders,
     required LibrarySyncGrouping grouping,
@@ -265,7 +272,7 @@ extension LibrarySyncTransactions on LibraryRepository {
     return _enqueue(() async {
       await _validateRead();
       final epoch = await _readSyncEpoch();
-      if (!_syncCatalogCurrent(checkpoint) ||
+      if (!_syncCatalogCurrent(checkpoint, sourceOnly: true) ||
           checkpoint.businessEpoch != epoch ||
           !identical(grouping._owner, this) ||
           !listEquals(
@@ -285,7 +292,8 @@ extension LibrarySyncTransactions on LibraryRepository {
       for (final change in notes) {
         final id = change.update.revision.noteId, read = change.localRead;
         if (read != null
-            ? !_syncReadCurrent(read) || read.notebook.id != id
+            ? !_syncReadCurrent(read, sourceOnly: true) ||
+                  read.notebook.id != id
             : _entries.containsKey(id)) {
           throw const StoreConflictException(message: '笔记已变化，需要重新准备源投影');
         }
@@ -306,12 +314,18 @@ extension LibrarySyncTransactions on LibraryRepository {
         writes.addAll(await _folderSyncRevisionWrites(change.update, epoch));
       }
       if (writes.isNotEmpty) await _commit(writes);
+      _syncRevisionDecodeCache.retainWorkingSet(workingRevisionIds);
     });
   }
 
-  bool _syncCatalogCurrent(LibrarySyncCatalog checkpoint) =>
+  bool _syncCatalogCurrent(
+    LibrarySyncCatalog checkpoint, {
+    bool sourceOnly = false,
+  }) =>
       identical(checkpoint._owner, this) &&
-      checkpoint.catalogRevision == _catalogRevision &&
+      (sourceOnly
+          ? checkpoint.syncSourceRevision == _syncSourceRevision
+          : checkpoint.catalogRevision == _catalogRevision) &&
       checkpoint.restoreEpoch == _restoreEpoch;
 
   /// One Note business commit publishes all selected objects, retained branch
@@ -390,7 +404,13 @@ extension LibrarySyncTransactions on LibraryRepository {
           changedNotes[id] = null;
           continue;
         }
-        final snapshot = revision.projection!.toSnapshot();
+        final snapshot = _largeSyncRevisionMessage(revision.message)
+            ? await compute(
+                _restoreIncomingSnapshot,
+                revision.projection!,
+                debugLabel: 'notes.sync.restore',
+              )
+            : revision.projection!.toSnapshot();
         // Ancestor folders inside an immutable notebook body are historical
         // context. Only explicit folder changes above mutate the shared graph.
         final note = snapshot.notebooks.single;
@@ -439,6 +459,7 @@ extension LibrarySyncTransactions on LibraryRepository {
         );
       }
       writes[await _syncReceiptKey(result.key)] = encodeJson(result.toJson());
+      NoteSyncEditorGuard.forRepository(this).beforePublish(changedNotes.keys);
       await _commit(writes, pages: pages, deletes: deletes);
       if (catalogChanged) {
         _entries

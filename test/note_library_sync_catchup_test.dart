@@ -93,6 +93,21 @@ void main() {
           pages: [NotePage(id: 'removed-page')],
         ),
       );
+      // Closing while preparing a background publish must not enqueue
+      // a partial snapshot. The normal publish can pick it up on reopen.
+      var preparing = true;
+      await expectLater(
+        sending.withPreparedLibrary<void>(
+          (_) async => fail('Interrupted preparation admitted a new batch'),
+          saveEditors: false,
+          shouldContinue: () {
+            final active = preparing;
+            preparing = false;
+            return active;
+          },
+        ),
+        throwsA(isA<StoreConflictException>()),
+      );
       final first = await sending.withPreparedLibrary(
         (prepared) async => prepared,
       );

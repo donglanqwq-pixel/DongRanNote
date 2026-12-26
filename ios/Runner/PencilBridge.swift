@@ -115,7 +115,8 @@ final class NotesPencilBridge: NSObject, FlutterPlugin, UIPencilInteractionDeleg
     case .switchEraser: return "switchEraser"
     case .switchPrevious: return "switchPrevious"
     case .showColorPalette: return "showColorPalette"
-    @unknown default: return "other"
+    // Palette, ink and shortcut actions remain under system control.
+    default: return "other"
     }
   }
 

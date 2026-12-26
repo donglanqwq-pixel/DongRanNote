@@ -100,12 +100,15 @@ class _SearchPage {
     this.pdf,
     this.assetId,
     this.assetVersion, {
+    required this.hasOcrSource,
     this.isMarkdown = false,
     this.issue,
   });
   final List<NoteObject> objects;
   final PdfSearchText? pdf;
   final bool isMarkdown;
+  final bool hasOcrSource;
+  bool get hasPdfText => pdf?.text.trim().isNotEmpty ?? false;
   final String? assetId, assetVersion;
   final String? issue;
 
@@ -114,6 +117,7 @@ class _SearchPage {
     if (pdf != null) 'pdf': pdf!.toJson(),
     'assetId': assetId,
     'assetVersion': assetVersion,
+    'hasOcrSource': hasOcrSource,
     if (isMarkdown) 'markdown': true,
   };
 
@@ -129,6 +133,8 @@ class _SearchPage {
         : PdfSearchText.fromJson(Map<String, dynamic>.from(json['pdf'] as Map)),
     json['assetId'] as String?,
     json['assetVersion'] as String?,
+    // An older index has no eligibility hint. Keep checking the original page.
+    hasOcrSource: json['hasOcrSource'] as bool? ?? true,
     isMarkdown: json['markdown'] == true,
   );
 }
@@ -190,7 +196,6 @@ class NoteSearch {
         expression,
       );
       if (titleHits.isNotEmpty) yield NoteSearchUpdate(hits: titleHits);
-      NotebookOpening? opening;
       for (var i = 0; i < entry.pageIds.length; i++) {
         if (!current()) break;
         final pageId = entry.pageIds[i];
@@ -200,27 +205,21 @@ class NoteSearch {
         try {
           NotePage? page;
           _SearchPage? indexed;
+          var needsCache = false;
           if (cache != null && version != null) {
             indexed = await _readCache(cache, 's/$key', version);
           }
           if (!current()) break;
           if (indexed == null) {
-            opening ??= await repository.openNotebookPage(entry.id);
-            if (!current()) break;
-            page = await repository.readOpeningPage(
-              opening,
-              pageId,
+            page = await repository.readCatalogPage(
+              entry,
+              i,
               shouldContinue: current,
             );
             if (page == null || !current()) break;
             indexed = await _index(page);
             if (!current()) break;
-            if (indexed.issue == null &&
-                cache != null &&
-                version != null &&
-                blocks?.pageRootFor(key) == root) {
-              await _writeCache(cache, 's/$key', version, indexed);
-            }
+            needsCache = indexed.issue == null;
           }
           if (!current()) break;
           final hits = _matches(
@@ -232,18 +231,31 @@ class NoteSearch {
             expression,
           );
           if (hits.isNotEmpty) yield NoteSearchUpdate(hits: hits);
+          if (!current()) break;
           if (indexed.issue != null) {
             yield NoteSearchUpdate(
               issue: '${entry.title} · 第 ${i + 1} 页：${indexed.issue}',
             );
           }
-          pendingOcr.add((
-            entry: entry,
-            pageId: pageId,
-            index: i,
-            root: root,
-            hasPdfText: indexed.pdf?.text.trim().isNotEmpty ?? false,
-          ));
+          // Publish useful matches before optional disk work. Await admission
+          // here to keep at most one page's cache write in flight.
+          if (!current()) break;
+          if (needsCache &&
+              cache != null &&
+              version != null &&
+              blocks?.pageRootFor(key) == root) {
+            await _writeCache(cache, 's/$key', version, indexed);
+          }
+          if (!current()) break;
+          if (indexed.hasOcrSource) {
+            pendingOcr.add((
+              entry: entry,
+              pageId: pageId,
+              index: i,
+              root: root,
+              hasPdfText: indexed.hasPdfText,
+            ));
+          }
         } catch (error) {
           if (!current()) break;
           yield NoteSearchUpdate(issue: '${entry.title} · 第 ${i + 1} 页：$error');
@@ -260,8 +272,6 @@ class NoteSearch {
       if (active()) yield NoteSearchUpdate(issue: '系统识别：$error');
       return;
     }
-    NotebookOpening? ocrOpening;
-    String? openingNote;
     for (final job in pendingOcr) {
       if (!active()) return;
       bool current() =>
@@ -271,14 +281,9 @@ class NoteSearch {
       final key = 'page/${job.entry.id}/${job.pageId}';
       if (blocks != null && blocks.pageRootFor(key) != job.root) continue;
       try {
-        if (openingNote != job.entry.id) {
-          ocrOpening = await repository.openNotebookPage(job.entry.id);
-          openingNote = job.entry.id;
-        }
-        if (!current()) continue;
-        final page = await repository.readOpeningPage(
-          ocrOpening!,
-          job.pageId,
+        final page = await repository.readCatalogPage(
+          job.entry,
+          job.index,
           shouldContinue: current,
         );
         if (page == null || !current()) continue;
@@ -342,7 +347,7 @@ class NoteSearch {
         if (indexed.issue != null) {
           yield NoteSearchUpdate(issue: '第 ${i + 1} 页：${indexed.issue}');
         }
-        pendingOcr[i] = indexed.pdf?.text.trim().isNotEmpty ?? false;
+        if (indexed.hasOcrSource) pendingOcr[i] = indexed.hasPdfText;
       } catch (error) {
         if (!shouldContinue()) return;
         yield NoteSearchUpdate(issue: '第 ${i + 1} 页：$error');
@@ -398,8 +403,12 @@ class NoteSearch {
       pdf,
       page.background.kind.isDocument ? page.background.assetId : null,
       page.background.kind.isDocument
-          ? repository.assets[page.background.assetId]?.sha256
+          ? repository.asset(page.background.assetId)?.sha256
           : null,
+      hasOcrSource: NoteOcrIndex.hasSource(
+        page,
+        hasPdfText: pdf?.text.trim().isNotEmpty ?? false,
+      ),
       issue: issue,
       isMarkdown: page.background.kind == BackgroundKind.markdown,
     );
@@ -417,7 +426,7 @@ class NoteSearch {
         jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
       );
       if (page.assetId != null &&
-          repository.assets[page.assetId]?.sha256 != page.assetVersion) {
+          repository.asset(page.assetId)?.sha256 != page.assetVersion) {
         return null;
       }
       return page;

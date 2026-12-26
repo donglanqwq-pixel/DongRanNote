@@ -20,6 +20,7 @@ import 'package:lightweight_notes/ui/editor_dialogs.dart';
 import 'package:lightweight_notes/ui/note_color_controls.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
+import 'support/host_pdfium.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -102,9 +103,7 @@ void main() {
         Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache')
             .absolute
             .path;
-        Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-            .absolute
-            .path;
+        useHostPdfium();
         final pixels = img.Image(width: 80, height: 40);
         img.fill(pixels, color: img.ColorRgb8(20, 170, 60));
         final original = await media.importImage(

@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
+import 'package:lightweight_notes/ui/retained_paper_paint.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'canvas_pencil_history_test.dart' as f;
@@ -62,7 +63,11 @@ void main() {
         return null;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(f.channel, null));
-      final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+      // Storage encoding uses a real isolate. Create its queue in the same real
+      // zone used by flush/close, including when an early assertion fails.
+      final repo = (await tester.runAsync(
+        () => LibraryRepository.open(store: MemoryKeyValueStore()),
+      ))!;
       final original = Notebook.blank(width: 400, height: 400);
       final note = original.copyWith(
         pages: [
@@ -94,9 +99,28 @@ void main() {
       );
       try {
         await h.pump(tester);
+        // Harness.pump changes the viewport after its initial settle. Finish
+        // calibration and native raster publication before measuring writing.
+        await tester.pump(const Duration(milliseconds: 200));
+        final paper = tester.widget<RetainedPaperPaint>(
+          find.byType(RetainedPaperPaint),
+        );
+        final rasters = paper.rasterCache!;
+        for (var i = 0; i < 1000 && rasters.pendingCount > 0; i++) {
+          await tester.pump(const Duration(milliseconds: 80));
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+        expect(rasters.pendingCount, 0);
+        expect(rasters.unfinishedVisibleCount, 0);
+        expect(rasters.failures, 0);
+        final recordings = paper.painter.inkCache!.batches.recordings;
         final originalPictures = runPictures(tester);
         expect(originalPictures, isNotEmpty);
         void checkStaticPicture() {
+          expect(paper.painter.inkCache!.batches.recordings, recordings);
           final current = runPictures(tester);
           expect(current.keys, originalPictures.keys);
           for (final key in current.keys) {
@@ -110,6 +134,7 @@ void main() {
 
         await tester.sendEventToBinding(f.down(1));
         await tester.pump(const Duration(milliseconds: 16));
+        checkStaticPicture();
         for (var i = 1; i <= 20; i++) {
           await tester.sendEventToBinding(
             PointerMoveEvent(
@@ -149,7 +174,9 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.runAsync(() => state.settleInput());
+        // The mocked channel and stroke future belong to the widget-test zone.
+        // Keep their continuations there; runAsync cannot drain fake microtasks.
+        await state.settleInput();
         await tester.pump();
         expect(h.editor.page.objects.length, 5001);
         expect(h.editor.page.objects.last.points.length, 22);
@@ -160,7 +187,6 @@ void main() {
         h.viewport.dispose();
         h.editor.dispose();
         h.media.dispose();
-        // Dense cooperative storage yields through real event-loop timers.
         await tester.runAsync(() async {
           await h.autosave.flush();
           await repo.close();

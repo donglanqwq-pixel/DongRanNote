@@ -1,9 +1,159 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lightweight_notes/core/models.dart';
+import 'package:lightweight_notes/data/library_repository.dart';
+import 'package:lightweight_notes/data/note_sync_commit.dart';
 import 'package:lightweight_notes/data/note_sync_editor_guard.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'publication watches are scoped to one barrier on a mounted editor',
+    () async {
+      final guard = NoteSyncEditorGuard.forRepository(Object());
+      final events = <String>[];
+      final remove = guard.register('note', (apply) async {
+        final unwatch = guard.watchPublication(
+          'note',
+          () => events.add('protect'),
+        );
+        try {
+          await apply();
+        } finally {
+          unwatch();
+          unwatch();
+        }
+      });
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await guard.withSavedEditor('note', () async {
+          expect(events.length, attempt);
+          guard.beforePublish(['other']);
+          expect(events.length, attempt);
+          guard.beforePublish(['note', 'note']);
+          expect(events.length, attempt + 1);
+        });
+        guard.beforePublish(['note']);
+        expect(events.length, attempt + 1);
+      }
+      remove();
+    },
+  );
+
+  test('batch publication rejection unwinds every admitted owner and permits retry', () async {
+    final guard = NoteSyncEditorGuard.forRepository(Object());
+    final protected = <String>{};
+    final released = <String>[];
+    var reject = true;
+    void Function() register(String id) => guard.register(id, (apply) async {
+      final unwatch = guard.watchPublication(id, () {
+        if (id == 'b' && reject) throw const NoteSyncEditorBusyException();
+        protected.add(id);
+      });
+      try {
+        await apply();
+      } finally {
+        unwatch();
+        protected.remove(id);
+        released.add(id);
+      }
+    });
+    final a = register('a'), b = register('b');
+    Future<void> publish() => guard.withSavedEditors(['a', 'b'], () async {
+      guard.beforePublish(['a', 'b']);
+      expect(protected, {'a', 'b'});
+    });
+    await expectLater(publish(), throwsA(isA<NoteSyncEditorBusyException>()));
+    expect(protected, isEmpty);
+    expect(released, ['b', 'a']);
+    guard.beforePublish(['a', 'b']);
+    reject = false;
+    await publish();
+    expect(protected, isEmpty);
+    expect(released, ['b', 'a', 'b', 'a']);
+    a();
+    b();
+  });
+
+  for (final delete in [false, true]) {
+    test(
+      'publication pause keeps content and receipt intact for ${delete ? 'delete' : 'snapshot'}',
+      () async {
+        final store = MemoryKeyValueStore();
+        final repository = await LibraryRepository.open(store: store);
+        addTearDown(repository.close);
+        final note = Notebook(
+          id: 'note',
+          title: 'local',
+          pages: [NotePage(id: 'page')],
+        );
+        await repository.saveNotebook(note);
+        final epoch = await repository.syncBusinessEpoch();
+        final read = await repository.readCommittedSyncNote(
+          'note',
+          shouldContinue: () => true,
+        );
+        final receipt = NoteSyncCommitReceipt(
+          key: NoteSyncCommitKey(
+            applicationId: 'app',
+            spaceId: 'space',
+            replicaId: 'local',
+            businessEpoch: epoch,
+            sourceReplicaId: 'remote',
+            batchId: 'batch',
+            contentDigest: Uint8List(32),
+          ),
+          receipt: Uint8List.fromList([1]),
+        );
+        final guard = NoteSyncEditorGuard.forRepository(repository);
+        var publications = 0;
+        final unwatch = guard.watchPublication('note', () {
+          publications++;
+          throw const NoteSyncEditorBusyException();
+        });
+        addTearDown(unwatch);
+        Future<NoteSyncCommitReceipt> apply({required bool writeContent}) =>
+            repository.commitSyncApplication(
+              noteId: 'note',
+              result: receipt,
+              expectedRestoreEpoch: repository.restoreEpoch,
+              localRead: read,
+              syncRecords: const {},
+              deleteNote: writeContent && delete,
+              snapshot: writeContent && !delete
+                  ? LibrarySnapshot(
+                      notebooks: [note.copyWith(title: 'remote')],
+                      folders: const [],
+                      settings: const {},
+                      assets: const {},
+                      assetBytes: const {},
+                    )
+                  : null,
+            );
+        final commits = store.commitCount;
+        await expectLater(
+          apply(writeContent: true),
+          throwsA(isA<NoteSyncEditorBusyException>()),
+        );
+        expect(publications, 1);
+        expect(store.commitCount, commits);
+        expect(repository.notebook('note')!.title, 'local');
+        expect(await repository.lookupSyncApplication(receipt.key), isNull);
+        expect(repository.lastError, isNull);
+        await apply(writeContent: false);
+        expect(
+          publications,
+          1,
+          reason: 'Receipt-only retention does not protect the editor',
+        );
+        expect(await repository.lookupSyncApplication(receipt.key), isNotNull);
+        expect(repository.notebook('note')!.title, 'local');
+      },
+    );
+  }
+
   test(
     'multi-notebook transaction saves every owner and reloads after one apply',
     () async {

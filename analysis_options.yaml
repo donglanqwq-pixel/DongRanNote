@@ -2,6 +2,7 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - build/**
+    - artifacts/**
     - android/**
     - ios/**
     - web/**
@@ -10,6 +11,14 @@ analyzer:
     - ml_workspace/datasets/raw/**
     - ml_workspace/datasets/processed/**
     - ml_workspace/datasets/labels/**
+    # Replay-only comparisons import private, frozen implementations.
+    - ml_workspace/research/bounded_return_geometry_test.dart
+    - ml_workspace/research/local_envelope_geometry_test.dart
+    - ml_workspace/research/local_envelope_procedural_test.dart
+    - ml_workspace/research/partial_graze_geometry_test.dart
+    - ml_workspace/research/row_band_scope_test.dart
+    # Vendor package; application bindings and callers remain checked.
+    - third_party/globalsend_sdk/dart/**
     # Preserve the generated upstream icon table without applying app lints.
     - third_party/lucide_icons_flutter/lib/lucide_icons.dart
     - windows/**

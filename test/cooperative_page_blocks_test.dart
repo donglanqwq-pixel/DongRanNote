@@ -120,7 +120,13 @@ void main() {
       final page = NotePage(
         id: 'p',
         label: '完整六列与元数据',
-        background: PageBackground(kind: kind, color: 0xff112233),
+        background: PageBackground(
+          kind: kind,
+          color: 0xff112233,
+          markdownRange: kind == BackgroundKind.markdown
+              ? (firstBlock: 2, firstLine: 3, lastBlock: 4, endLine: 5)
+              : null,
+        ),
         objects: [
           for (final type in ObjectType.values)
             _stroke(type.name, 1025).copyWith(

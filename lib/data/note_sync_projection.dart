@@ -38,21 +38,7 @@ class NoteSyncProjection {
             e.key: Uint8List.fromList(e.value).asUnmodifiableView(),
         }),
       );
-      for (final e in owned.records.entries) {
-        final json = decodeJsonMap(e.value);
-        if (json['id'] != e.key.id ||
-            ((e.key.kind == NoteSyncRecordKind.notebook ||
-                    e.key.kind == NoteSyncRecordKind.folder ||
-                    e.key.kind == NoteSyncRecordKind.asset) &&
-                e.key.parentId != '')) {
-          throw const FormatException('同步对象身份与地址不一致');
-        }
-      }
-      final canonical = NoteSyncProjection.fromSnapshot(owned.toSnapshot());
-      if (canonical.records.length != owned.records.length ||
-          !canonical.records.keys.every(owned.records.containsKey)) {
-        throw const FormatException('同步准备包含未引用或父关系错误的对象');
-      }
+      owned.toSnapshot();
       return owned;
     } on FormatException {
       rethrow;
@@ -62,28 +48,8 @@ class NoteSyncProjection {
   }
 
   factory NoteSyncProjection.fromSnapshot(LibrarySnapshot snapshot) {
-    if (snapshot.notebooks.length != 1 ||
-        snapshot.settings.isNotEmpty ||
-        snapshot.recent.isNotEmpty) {
-      throw const FormatException('同步准备只接受一本笔记及其引用资源');
-    }
-    const SafeArchiveCodec().validateSnapshot(snapshot);
+    _validateProjectionSnapshot(snapshot);
     final note = snapshot.notebooks.single;
-    final folders = {for (final folder in snapshot.folders) folder.id: folder};
-    final ancestors = <String>{};
-    var folderId = note.folderId;
-    while (folderId != null) {
-      ancestors.add(folderId);
-      folderId = folders[folderId]!.parentId;
-    }
-    if (ancestors.length != folders.length) {
-      throw const FormatException('同步准备包含无关文件夹');
-    }
-    final referenced = notebookAssetIds(note);
-    if (referenced.length != snapshot.assets.length ||
-        !referenced.every(snapshot.assets.containsKey)) {
-      throw const FormatException('同步准备包含未引用资源');
-    }
     final records = <NoteSyncAddress, Uint8List>{};
     void add(NoteSyncRecordKind kind, String parent, String id, Object json) {
       records[(kind: kind, parentId: parent, id: id)] = encodeJson(json)
@@ -123,14 +89,27 @@ class NoteSyncProjection {
 
   /// Reconstructs without archive import, ID remapping or ink simplification.
   LibrarySnapshot toSnapshot() {
+    // Track only addresses, not decoded ink: each reachable record is decoded
+    // once, and no whole-notebook JSON or canonical encoded copy is retained.
+    final visited = <NoteSyncAddress>{};
     Map<String, dynamic> read(
       NoteSyncRecordKind kind,
       String parent,
       String id,
     ) {
-      final bytes = records[(kind: kind, parentId: parent, id: id)];
+      final address = (kind: kind, parentId: parent, id: id);
+      final bytes = records[address];
       if (bytes == null) throw FormatException('同步对象缺失：$id');
-      return decodeJsonMap(bytes);
+      final json = decodeJsonMap(bytes);
+      if (json['id'] != id ||
+          ((kind == NoteSyncRecordKind.notebook ||
+                  kind == NoteSyncRecordKind.folder ||
+                  kind == NoteSyncRecordKind.asset) &&
+              parent != '')) {
+        throw const FormatException('同步对象身份与地址不一致');
+      }
+      visited.add(address);
+      return json;
     }
 
     final metadata = read(NoteSyncRecordKind.notebook, '', noteId);
@@ -147,9 +126,15 @@ class NoteSyncProjection {
     final assets = <String, AssetRecord>{};
     for (final entry in records.entries) {
       if (entry.key.kind == NoteSyncRecordKind.folder) {
-        folders.add(NoteFolder.fromJson(decodeJsonMap(entry.value)));
+        folders.add(
+          NoteFolder.fromJson(
+            read(entry.key.kind, entry.key.parentId, entry.key.id),
+          ),
+        );
       } else if (entry.key.kind == NoteSyncRecordKind.asset) {
-        assets[entry.key.id] = AssetRecord.fromJson(decodeJsonMap(entry.value));
+        assets[entry.key.id] = AssetRecord.fromJson(
+          read(entry.key.kind, entry.key.parentId, entry.key.id),
+        );
       }
     }
     final snapshot = LibrarySnapshot(
@@ -159,7 +144,10 @@ class NoteSyncProjection {
       assets: Map.unmodifiable(assets),
       assetBytes: attachments,
     );
-    const SafeArchiveCodec().validateSnapshot(snapshot);
+    if (visited.length != records.length) {
+      throw const FormatException('同步准备包含未引用或父关系错误的对象');
+    }
+    _validateProjectionSnapshot(snapshot);
     return snapshot;
   }
 
@@ -167,6 +155,33 @@ class NoteSyncProjection {
       noteId == other.noteId &&
       records.length == other.records.length &&
       records.entries.every((e) => listEquals(e.value, other.records[e.key]));
+}
+
+// Shared by both public construction paths and reconstruction so that folder
+// ancestry and exact asset references never depend on a canonical re-encode.
+void _validateProjectionSnapshot(LibrarySnapshot snapshot) {
+  if (snapshot.notebooks.length != 1 ||
+      snapshot.settings.isNotEmpty ||
+      snapshot.recent.isNotEmpty) {
+    throw const FormatException('同步准备只接受一本笔记及其引用资源');
+  }
+  const SafeArchiveCodec().validateSnapshot(snapshot);
+  final note = snapshot.notebooks.single;
+  final folders = {for (final folder in snapshot.folders) folder.id: folder};
+  final ancestors = <String>{};
+  var folderId = note.folderId;
+  while (folderId != null) {
+    ancestors.add(folderId);
+    folderId = folders[folderId]!.parentId;
+  }
+  if (ancestors.length != folders.length) {
+    throw const FormatException('同步准备包含无关文件夹');
+  }
+  final referenced = notebookAssetIds(note);
+  if (referenced.length != snapshot.assets.length ||
+      !referenced.every(snapshot.assets.containsKey)) {
+    throw const FormatException('同步准备包含未引用资源');
+  }
 }
 
 /// Exact-base object delta for adapter fixtures and transaction preparation.

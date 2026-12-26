@@ -100,8 +100,9 @@ Future<Uint8List> _captureEditor(WidgetTester tester, String name) async {
       .image;
   final bytes = await tester.runAsync(() async {
     final png = await image.toByteData(format: ui.ImageByteFormat.png);
-    await File('artifacts/reports/verification/$name.png')
-        .writeAsBytes(png!.buffer.asUint8List());
+    final outputFile = File('artifacts/reports/verification/$name.png');
+    await outputFile.parent.create(recursive: true);
+    await outputFile.writeAsBytes(png!.buffer.asUint8List());
     return (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!.buffer
         .asUint8List();
   });
@@ -163,7 +164,8 @@ void main() {
                     as RenderRepaintBoundary)
                 .toImage();
         final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        await Directory('artifacts/reports/verification').create(recursive: true);
+        await Directory('artifacts/reports/verification')
+            .create(recursive: true);
         await File('artifacts/reports/verification/paper-$label.png')
             .writeAsBytes(data!.buffer.asUint8List());
         image.dispose();
@@ -490,8 +492,9 @@ void main() {
           );
           await Directory('artifacts/reports/verification/split-resize')
               .create(recursive: true);
-          await File('artifacts/reports/verification/split-resize/${spec.theme}-$name.jpg')
-              .writeAsBytes(img.encodeJpg(pixels, quality: 85));
+          await File(
+            'artifacts/reports/verification/split-resize/${spec.theme}-$name.jpg',
+          ).writeAsBytes(img.encodeJpg(pixels, quality: 85));
           image.dispose();
         });
       }

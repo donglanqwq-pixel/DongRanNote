@@ -10,6 +10,7 @@ import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
 import 'package:pdf/pdf.dart' as pdf;
 import 'package:pdfrx/pdfrx.dart';
+import 'support/host_pdfium.dart';
 
 Future<Uint8List> _originalPdf() async {
   final document = pdf.PdfDocument();
@@ -43,16 +44,7 @@ void main() {
     final cache = Directory('artifacts/reports/verification/snapshot-pdf-preview/cache');
     await cache.create(recursive: true);
     Pdfrx.cacheDirectoryPath = cache.absolute.path;
-    for (final path in [
-      'build/native_assets/linux/libpdfium.so',
-      'build/native_assets/macos/libpdfium.dylib',
-      'build/native_assets/windows/pdfium.dll',
-    ]) {
-      if (File(path).existsSync()) {
-        Pdfrx.pdfiumModulePath = File(path).absolute.path;
-        break;
-      }
-    }
+    useHostPdfium();
   });
 
   test(

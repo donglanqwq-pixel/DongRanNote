@@ -12,8 +12,11 @@ class _IdleLibraryWork {
   Future<bool>? inFlight;
   bool _initialized = false;
   int _ticket = 0;
+  int _initialThrough = 0;
   int? _reclamationFailedAt;
   final Map<String, int> _tasks = {};
+  // Session-local misses belong to a content version, not a scheduling ticket.
+  final Map<String, String> _uncacheableVersions = {};
 
   bool get _reclaimTrash =>
       (blocks?.hasPendingTrashReclamation ?? false) &&
@@ -25,6 +28,14 @@ class _IdleLibraryWork {
     // Reinsert changed work behind pending pages; each key has one latest ticket.
     _tasks.remove(key);
     _tasks[key] = ++_ticket;
+  }
+
+  bool stopInitialPrefetch() {
+    // A full-library scan in catalog order can evict the next page it needs
+    // on every launch. Keep work requested by later reads or edits.
+    if (_tasks.isEmpty || _tasks.values.first > _initialThrough) return false;
+    _tasks.removeWhere((_, ticket) => ticket <= _initialThrough);
+    return true;
   }
 
   void invalidatePage(String key) {
@@ -44,6 +55,7 @@ class _IdleLibraryWork {
       if (key.startsWith('page/')) _tasks.remove(key);
       if (key.startsWith('notebook/')) {
         _tasks.remove('n/${key.substring(9)}');
+        _uncacheableVersions.remove('n/${key.substring(9)}');
       }
     }
     for (final key in changedPages) {
@@ -59,13 +71,19 @@ class _IdleLibraryWork {
   Future<void> prune() async {
     final target = cache;
     if (target == null) return;
-    await target.retainKeys({
-      for (final page in blocks!.packablePageKeys) 'p/$page',
-      for (final page in blocks!.packablePageKeys) 's/$page',
-      for (final page in blocks!.packablePageKeys) 'ocr/$page',
-      for (final id in repo._entries.keys) 'n/$id',
-      for (final id in repo._entries.keys) 'c/$id',
-    });
+    final retained = <String>{};
+    for (final page in blocks!.packablePageKeys) {
+      retained
+        ..add('p/$page')
+        ..add('s/$page')
+        ..add('ocr/$page');
+    }
+    for (final id in repo._entries.keys) {
+      retained
+        ..add('n/$id')
+        ..add('c/$id');
+    }
+    await target.retainKeys(retained);
   }
 
   Future<String?> _version(NotebookCatalogEntry note) async {
@@ -115,6 +133,7 @@ class _IdleLibraryWork {
         }
         _schedule('n/${note.id}');
       }
+      _initialThrough = _ticket;
       _initialized = true;
     }
     if (_tasks.isEmpty) return false;
@@ -130,6 +149,7 @@ class _IdleLibraryWork {
         }
         final version = await _version(note);
         if (version != null &&
+            _uncacheableVersions[key] != version &&
             active() &&
             !await target.containsVersion(key, version) &&
             active()) {
@@ -151,11 +171,15 @@ class _IdleLibraryWork {
           final bytes = await prepareNotebookExportEntry(
             model,
             shouldContinue: active,
+            maxBytes: derivedCacheMaxEntryBytes,
           );
-          if (bytes != null &&
-              bytes.length <= derivedCacheMaxEntryBytes &&
-              active()) {
-            await target.put(key, version, bytes);
+          if (active()) {
+            if (bytes == null) {
+              _uncacheableVersions[key] = version;
+            } else {
+              await target.put(key, version, bytes);
+              _uncacheableVersions.remove(key);
+            }
           }
         }
       }
@@ -184,7 +208,7 @@ class _IdleLibraryWork {
       final key = 'n/${note.id}';
       final bytes = await target.get(key, version);
       if (bytes == null) {
-        _schedule(key);
+        if (_uncacheableVersions[key] != version) _schedule(key);
         continue;
       }
       try {

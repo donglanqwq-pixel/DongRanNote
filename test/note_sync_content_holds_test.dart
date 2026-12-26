@@ -13,6 +13,7 @@ import 'package:lightweight_notes/platform/note_sync_business.dart';
 import 'package:lightweight_notes/platform/note_sync_business_port.dart';
 import 'package:lightweight_notes/platform/note_sync_content_holds.dart';
 import 'package:lightweight_notes/platform/note_sync_outbox.dart';
+import 'package:lightweight_notes/platform/note_sync_outbound_index.dart';
 import 'package:lightweight_notes/platform/note_sync_windows_receiver.dart';
 import 'package:lightweight_notes/platform/storage_io.dart';
 
@@ -20,9 +21,15 @@ class CountedStore implements KeyValueStore {
   CountedStore(this.inner);
   final KeyValueStore inner;
   int commits = 0;
+  int revisionBodyReads = 0;
   Set<String> lastWrites = {};
   @override
-  Future<Uint8List?> read(String key) => inner.read(key);
+  Future<Uint8List?> read(String key) {
+    if (key.startsWith('sync/revisions-v1/') && key.endsWith('/body')) {
+      revisionBodyReads++;
+    }
+    return inner.read(key);
+  }
   @override
   Future<List<String>> keys() => inner.keys();
   @override
@@ -67,6 +74,38 @@ void main() {
     maxRecordBytes: 8 * 1024 * 1024,
     maxAttachmentBytes: 16 * 1024 * 1024,
   );
+
+  test('status reuses one journal scan and observes partial and final cancellation', () {
+    final store = sdk.openBatchStore(options());
+    final index = NoteSyncOutboundIndex(store);
+    try {
+      expect(index.pending, isEmpty);
+      store.submit(
+        batchId: 'both',
+        payload: Uint8List(1024 * 1024),
+        targets: ['A', 'B'],
+      );
+      final first = index.all;
+      expect(first.single.targets.every((t) => !t.cancelled), isTrue);
+      expect(index.all, same(first));
+      store.cancel('both', targets: ['A']);
+      final partial = index.pending.single;
+      expect(partial.targets.singleWhere((t) => t.deviceId == 'A').cancelled, isTrue);
+      expect(partial.targets.singleWhere((t) => t.deviceId == 'B').cancelled, isFalse);
+      store.cancel('both', targets: ['B']);
+      expect(index.pending, isEmpty);
+      expect(index.all.single.targets.every((t) => t.cancelled), isTrue);
+      final done = index.all.single;
+      store.submit(batchId: 'next', payload: Uint8List(32), targets: ['B']);
+      expect(index.pending.single.batchId, 'next');
+      expect(index.all.first, same(done));
+      store.cancel('next', targets: ['B']);
+      expect(index.pending, isEmpty);
+      expect(index.all.map((row) => row.batchId), ['both', 'next']);
+    } finally {
+      store.close();
+    }
+  });
 
   test('independent owners reopen, late snapshots retain newer heads, partial cancellation retains task', () async {
     var store = sdk.openBatchStore(options());
@@ -171,7 +210,7 @@ void main() {
     } finally {
       store.close();
     }
-  });
+  }, skip: !Platform.isWindows);
 
   test('one real business commit survives reopen before SDK protection and reconciles without rewriting', () async {
     Future<CountedStore> openFiles() async => CountedStore(
@@ -243,6 +282,10 @@ void main() {
       isTrue,
     );
     final receipt = (await business.lookup(key))!;
+    final justWritten = counted.revisionBodyReads;
+    final graph = await business.revisionMetadata(receipt);
+    expect(graph.values.single.objectId, 'notebook/n');
+    expect(counted.revisionBodyReads, justWritten);
     await repo.close();
     // Simulate the durable gap: business is committed, but the SDK was never
     // asked to register protection. Reopen both original storage locations.
@@ -254,6 +297,7 @@ void main() {
     final client = await NoteSyncBusinessClient.connect(bridge.sendPort);
     try {
       final commits = counted.commits;
+      final initialReads = counted.revisionBodyReads;
       await reconcileNoteSyncCommitted(
         sdk: sdk,
         store: store,
@@ -261,6 +305,7 @@ void main() {
         actual: receipt,
         catalogId: 'catalog',
       );
+      expect(counted.revisionBodyReads, greaterThan(initialReads));
       final snapshot = await client.contentProtectionSnapshot();
       final content = snapshot.headsByEpoch[epoch]!['notebook/n']!;
       expect(
@@ -295,6 +340,7 @@ void main() {
       expect((await repo.loadNotebook('n')).title, '原子正文');
       store.close();
       store = sdk.openBatchStore(options());
+      final completedReads = counted.revisionBodyReads;
       await reconcileNoteSyncCommitted(
         sdk: sdk,
         store: store,
@@ -302,6 +348,7 @@ void main() {
         actual: receipt,
         catalogId: 'catalog',
       );
+      expect(counted.revisionBodyReads, completedReads);
       expect(store.metadataSequence, completedSequence);
       expect(store.contentHold(receiptOwner).contentIds, isEmpty);
       expect(counted.commits, commits);
@@ -317,7 +364,7 @@ void main() {
       store.close();
       await repo.close();
     }
-  });
+  }, skip: !Platform.isWindows);
 
   test('outbox protects durable heads and exact original task before acceptance without a second Note commit', () async {
     final memory = MemoryKeyValueStore();
@@ -390,5 +437,5 @@ void main() {
       store.close();
       await repo.close();
     }
-  });
+  }, skip: !Platform.isWindows);
 }

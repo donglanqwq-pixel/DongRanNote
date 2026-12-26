@@ -21,6 +21,7 @@ import 'package:pdfrx/pdfrx.dart';
 import 'support/font_fixtures.dart';
 import 'support/drop_channel.dart';
 import 'support/editor_navigation.dart';
+import 'support/host_pdfium.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -30,9 +31,9 @@ void main() {
       'sans-serif': 'NotoSansSC',
       'monospace': 'NotoSansMono',
     }.entries) {
-      await (FontLoader(font.key)..addFont(
-            loadFontFixture('assets/fonts/${font.value}-Regular.ttf'),
-          ))
+      await (FontLoader(
+            font.key,
+          )..addFont(loadFontFixture('assets/fonts/${font.value}-Regular.ttf')))
           .load();
     }
   });
@@ -73,16 +74,7 @@ void main() {
       final cache = await Directory('build/test_pdf_cache')
           .create(recursive: true);
       Pdfrx.cacheDirectoryPath = cache.absolute.path;
-      for (final path in [
-        'build/native_assets/linux/libpdfium.so',
-        'build/native_assets/macos/libpdfium.dylib',
-        'build/native_assets/windows/pdfium.dll',
-      ]) {
-        if (File(path).existsSync()) {
-          Pdfrx.pdfiumModulePath = File(path).absolute.path;
-          break;
-        }
-      }
+      useHostPdfium();
       await media.initializePdf();
     });
     media.dispose();
@@ -124,6 +116,7 @@ void main() {
       {'text': '冬日里的笔记'},
     ]);
     expect(find.byType(EditorScreen), findsNothing);
+    expect(find.textContaining('已导入 4 本笔记。'), findsOneWidget);
     expect(
       repo.notebooks.map((note) => note.title),
       containsAll(['可编辑资料', '原图', '拖入文字']),
@@ -157,7 +150,24 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     await drop([
+      {'text': 'partial one'},
+      {'text': 'partial two'},
+      {
+        'name': 'fake.png',
+        'bytes': Uint8List.fromList([1, 2, 3]),
+      },
+    ]);
+    expect(find.byType(EditorScreen), findsNothing);
+    expect(find.textContaining('已导入 2 本笔记。'), findsOneWidget);
+    expect(find.textContaining('部分内容未导入'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await drop([
       {'document': true, 'name': '讲义.pdf', 'bytes': pdfBytes},
+      {
+        'name': 'fake.png',
+        'bytes': Uint8List.fromList([1, 2, 3]),
+      },
     ]);
     expect(
       repo.catalogEntries.map((entry) => entry.title),
@@ -186,6 +196,8 @@ void main() {
         .widget<EditorScreen>(find.byType(EditorScreen))
         .notebook;
     expect(opened.title, '讲义');
+    expect(find.textContaining('部分内容未导入'), findsOneWidget);
+    expect(find.textContaining('仅支持 PNG'), findsOneWidget);
     expect(opened.pages.first.background.kind, BackgroundKind.pdf);
     expect(channel.documents, false);
     expect(channel.pdf, true);
@@ -282,7 +294,8 @@ ${List.filled(56, r'观察与分析：记录偏差来源。$a_n=(-1)^n$').join('
         final pixels = img.decodePng(data!.buffer.asUint8List())!;
         bg.dispose();
         picture.dispose();
-        await Directory('artifacts/reports/verification').create(recursive: true);
+        await Directory('artifacts/reports/verification')
+            .create(recursive: true);
         await File('artifacts/reports/verification/markdown-native.jpg')
             .writeAsBytes(img.encodeJpg(pixels, quality: 92));
         final text = frame.search;

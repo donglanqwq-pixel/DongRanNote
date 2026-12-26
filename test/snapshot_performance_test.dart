@@ -176,8 +176,11 @@ void main() {
     final outputPath =
         Platform.environment['NOTE_SNAPSHOT_METRICS'] ??
         'artifacts/reports/verification/note-snapshots-ui/performance-current.json';
-    await File(outputPath)
-        .writeAsString(const JsonEncoder.withIndent('  ').convert(output));
+    final outputFile = File(outputPath);
+    await outputFile.parent.create(recursive: true);
+    await outputFile.writeAsString(
+      const JsonEncoder.withIndent('  ').convert(output),
+    );
     print(jsonEncode(output));
     await repo.close();
   }, timeout: const Timeout(Duration(minutes: 4)));

@@ -86,6 +86,7 @@ void main() {
     addTearDown(() => tester.runAsync(repository.close));
     final pending = Completer<LibraryRepository>();
     var readyCalls = 0;
+    var libraryBuilds = 0;
     var taps = 0;
     await tester.pumpWidget(
       NoteStartup(
@@ -94,7 +95,10 @@ void main() {
           expect(value, same(repository));
           readyCalls++;
         },
-        builder: (value) => _ready(value, onTap: () => taps++),
+        builder: (value) {
+          libraryBuilds++;
+          return _ready(value, onTap: () => taps++);
+        },
       ),
     );
     await tester.pump(const Duration(milliseconds: 16));
@@ -144,6 +148,7 @@ void main() {
 
     await _transition(tester);
     expect(readyCalls, 1);
+    expect(libraryBuilds, 1);
     expect(find.byType(MaterialApp), findsOneWidget);
     await tester.tap(find.text('笔记库已打开'));
     expect(taps, 1);

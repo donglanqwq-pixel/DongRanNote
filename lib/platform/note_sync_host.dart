@@ -40,9 +40,9 @@ class _NoteSyncHostState extends State<NoteSyncHost>
       prepareToClose: () async {
         await appCloseGuards.prepareToClose();
         await widget.repository.flushOrThrow();
-        await _controller.close();
         return true;
       },
+      closeSync: _controller.close,
       hasPendingChanges: () =>
           widget.repository.isSaving ||
           widget.repository.hasUnsavedChanges ||

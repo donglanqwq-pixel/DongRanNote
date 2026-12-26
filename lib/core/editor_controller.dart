@@ -1304,6 +1304,19 @@ class EditorController extends ChangeNotifier {
     }
     final objectsByPage = <int, Map<String, NoteObject>>{};
     final layout = ContinuousPageLayout(_notebook.pages);
+    // Replacements all read the same immutable notebook. Index linked views
+    // once on demand, rather than scanning every page for each selected view.
+    late final linkedObjects = () {
+      final result = <String, List<(int, NoteObject)>>{};
+      for (var i = 0; i < _notebook.pages.length; i++) {
+        for (final object in _notebook.pages[i].objects) {
+          if (object.crossPageId case final link?) {
+            (result[link] ??= []).add((i, object));
+          }
+        }
+      }
+      return result;
+    }();
     final byPage = <int, Map<String, NoteObject>>{};
     var geometryChanged = false;
     for (final replacement in replacements) {
@@ -1353,18 +1366,15 @@ class EditorController extends ChangeNotifier {
           old.height != local.height;
       (byPage[index] ??= {})[old.id] = local;
       if (old.crossPageId != null && !_notebook.scratchpadMode) {
-        for (var i = 0; i < _notebook.pages.length; i++) {
-          for (final linked in _notebook.pages[i].objects) {
-            if (linked.crossPageId == old.crossPageId &&
-                (allowLocked || !linked.locked)) {
-              (byPage[i] ??= {})[linked.id] = local.copyWith(
-                id: linked.id,
-                position:
-                    local.position +
-                    layout.offsetOf(index) -
-                    layout.offsetOf(i),
-              );
-            }
+        for (final (i, linked) in linkedObjects[old.crossPageId]!) {
+          if (allowLocked || !linked.locked) {
+            (byPage[i] ??= {})[linked.id] = local.copyWith(
+              id: linked.id,
+              position:
+                  local.position +
+                  layout.offsetOf(index) -
+                  layout.offsetOf(i),
+            );
           }
         }
       }
@@ -1406,9 +1416,22 @@ class EditorController extends ChangeNotifier {
     final lists = [
       for (final p in _notebook.pages) List<NoteObject>.of(p.objects),
     ];
-    final reservedIds = [
-      for (final p in _notebook.pages) p.objects.map((o) => o.id).toSet(),
-    ];
+    final reservedIds = <Set<String>>[];
+    final linkedViews = <Map<String, NoteObject>>[];
+    final linkedOriginals = <String, List<(int, NoteObject)>>{};
+    for (var i = 0; i < _notebook.pages.length; i++) {
+      final ids = <String>{};
+      final views = <String, NoteObject>{};
+      for (final object in _notebook.pages[i].objects) {
+        ids.add(object.id);
+        if (object.crossPageId case final link?) {
+          views.putIfAbsent(link, () => object);
+          (linkedOriginals[link] ??= []).add((i, object));
+        }
+      }
+      reservedIds.add(ids);
+      linkedViews.add(views);
+    }
     final selection = {
       for (final e in _selectionByPage.entries) e.key: Set<String>.of(e.value),
     };
@@ -1424,48 +1447,51 @@ class EditorController extends ChangeNotifier {
         changed.add((index: entry.key, old: old, next: next));
       }
     }
+    final removedIds = <int, Set<String>>{};
+    final removedLinks = <String>{};
     for (final record in changed) {
-      for (var i = 0; i < lists.length; i++) {
-        lists[i].removeWhere((o) {
-          final remove =
-              (i == record.index && o.id == record.old.id) ||
-              (record.old.crossPageId != null &&
-                  o.crossPageId == record.old.crossPageId);
-          if (remove) selection[_notebook.pages[i].id]?.remove(o.id);
-          return remove;
-        });
-      }
+      (removedIds[record.index] ??= {}).add(record.old.id);
+      if (record.old.crossPageId case final link?) removedLinks.add(link);
     }
+    for (var i = 0; i < lists.length; i++) {
+      lists[i].removeWhere((object) {
+        final remove =
+            (removedIds[i]?.contains(object.id) ?? false) ||
+            removedLinks.contains(object.crossPageId);
+        if (remove) selection[_notebook.pages[i].id]?.remove(object.id);
+        return remove;
+      });
+    }
+    final placedIds = [
+      for (final objects in lists) objects.map((o) => o.id).toSet(),
+    ];
     for (final record in changed) {
       final global = record.next.copyWith(
         position: record.next.position + layout.offsetOf(record.index),
       );
       final targets = layout.visiblePages(objectBounds(global), margin: 0);
       if (targets.isEmpty) {
-        for (var i = 0; i < lists.length; i++) {
-          for (final original in _notebook.pages[i].objects) {
-            if ((i == record.index && original.id == record.old.id) ||
-                (record.old.crossPageId != null &&
-                    original.crossPageId == record.old.crossPageId)) {
-              lists[i].add(original);
-              (selection[_notebook.pages[i].id] ??= {}).add(original.id);
-            }
-          }
+        final originals = record.old.crossPageId == null
+            ? [(record.index, record.old)]
+            : linkedOriginals[record.old.crossPageId]!;
+        for (final (i, original) in originals) {
+          lists[i].add(original);
+          placedIds[i].add(original.id);
+          (selection[_notebook.pages[i].id] ??= {}).add(original.id);
         }
         continue;
       }
       final link = record.old.crossPageId ?? newId('cross');
       for (final i in targets) {
-        final prior = _notebook.pages[i].objects
-            .where((o) => o.crossPageId == link)
-            .firstOrNull;
+        final prior = linkedViews[i][link];
         var id = i == record.index ? record.old.id : prior?.id ?? newId('obj');
         final reusableId = i == record.index ? record.old.id : prior?.id;
         while ((reservedIds[i].contains(id) && id != reusableId) ||
-            lists[i].any((o) => o.id == id)) {
+            placedIds[i].contains(id)) {
           id = newId('obj');
         }
         reservedIds[i].add(id);
+        placedIds[i].add(id);
         lists[i].add(
           global.copyWith(
             id: id,
@@ -2316,29 +2342,36 @@ class EditorController extends ChangeNotifier {
   }
 
   void distributeSelection({bool horizontal = true}) {
-    final moving = _selectionUnits();
-    if (moving.length < 3) return;
+    final units = _selectionUnits();
+    if (units.length < 3) return;
+    // The immutable group geometry does not change while planning this edit.
+    // Sorting, gap calculation and placement share one extent per group.
+    final moving = [
+      for (final unit in units) (objects: unit, bounds: unionBounds(unit)!),
+    ];
     moving.sort(
-      (a, b) => (horizontal ? unionBounds(a)!.left : unionBounds(a)!.top)
-          .compareTo(horizontal ? unionBounds(b)!.left : unionBounds(b)!.top),
+      (a, b) => (horizontal ? a.bounds.left : a.bounds.top)
+          .compareTo(horizontal ? b.bounds.left : b.bounds.top),
     );
-    final first = unionBounds(moving.first)!, last = unionBounds(moving.last)!;
+    final first = moving.first.bounds, last = moving.last.bounds;
     final total = moving.fold<double>(
       0,
       (sum, unit) =>
           sum +
-          (horizontal ? unionBounds(unit)!.width : unionBounds(unit)!.height),
+          (horizontal ? unit.bounds.width : unit.bounds.height),
     );
     final span = horizontal ? last.right - first.left : last.bottom - first.top;
     final gap = (span - total) / (moving.length - 1);
     var cursor = horizontal ? first.left : first.top;
     final updates = <NoteObject>[];
     for (final unit in moving) {
-      final b = unionBounds(unit)!;
+      final b = unit.bounds;
       final delta = horizontal
           ? Offset(cursor - b.left, 0)
           : Offset(0, cursor - b.top);
-      updates.addAll(unit.map((o) => o.copyWith(position: o.position + delta)));
+      updates.addAll(
+        unit.objects.map((o) => o.copyWith(position: o.position + delta)),
+      );
       cursor += (horizontal ? b.width : b.height) + gap;
     }
     updateObjects(updates, label: '等间距排列');

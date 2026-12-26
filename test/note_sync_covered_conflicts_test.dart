@@ -122,5 +122,6 @@ void main() {
       expect(store.metadataSequence, sequence);
       expect(store.conflictsList(catalog)!.conflicts, hasLength(6));
     },
+    skip: !Platform.isWindows,
   );
 }

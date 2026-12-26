@@ -1,19 +1,47 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show compute;
 
 import '../core/models.dart' show newId;
-import '../data/key_value_store.dart' show contentDigest;
-import '../data/library_models.dart' show encodeJson, decodeJsonMap;
+import '../data/library_models.dart' show decodeJsonMap;
 import '../data/library_sync_message.dart';
 import 'native_sync_sdk.dart';
 import 'note_sync_business.dart';
 import 'note_sync_content_holds.dart';
+import 'note_sync_outbound_index.dart';
 
 typedef _PendingDelivery = (
   NativeOutboundRecoveryEntry,
   NativeDispatchPlan,
   List<NativeDispatchTarget>,
 );
+
+// Preserve the original JSON bytes without materializing a payload-sized
+// base64 string, JSON string and UTF-8 buffer. Full chunks are divisible by
+// three, so only the last chunk can contain base64 padding.
+String _batchDigest((Uint8List, List<Object>) input) {
+  final (payload, route) = input;
+  late Digest digest;
+  final sink = sha256.startChunkedConversion(
+    ChunkedConversionSink<Digest>.withCallback((values) {
+      digest = values.single;
+    }),
+  );
+  sink.add(const [91, 34]); // ["
+  const chunkBytes = 48 * 1024;
+  for (var offset = 0; offset < payload.length; offset += chunkBytes) {
+    final end = (offset + chunkBytes).clamp(0, payload.length);
+    sink.add(
+      utf8.encode(base64Encode(Uint8List.sublistView(payload, offset, end))),
+    );
+  }
+  sink.add(utf8.encode('",${jsonEncode(route)}]'));
+  sink.close();
+  return digest.toString();
+}
 
 class NoteSyncSubmission {
   const NoteSyncSubmission(this.message, this.batchId, this.attachmentCount);
@@ -32,11 +60,58 @@ class NoteSyncOutbox {
     required this.store,
     required this.stagingDirectory,
     this.receivedFrom,
-  });
+    NoteSyncOutboundIndex? index,
+  }) : _index = index ?? NoteSyncOutboundIndex(store);
+  final NoteSyncOutboundIndex _index;
   final GlobalSendNative sdk;
   final NativeBatchStore store;
   final Directory stagingDirectory;
   final Iterable<String> Function(NativeDispatchTarget target)? receivedFrom;
+
+  /// Preserve an existing combined delivery across an upgrade. A content hold
+  /// is only a hint to try the original whole-library submission: [submit]
+  /// still checks the actual payload, route, cancellation and receipts.
+  Future<List<NoteLibraryPreparedOutgoing>> deliveryParts(
+    NoteLibraryPreparedOutgoing prepared,
+    NativeDispatchPlan plan,
+  ) async {
+    final parts = prepared.deliveryParts();
+    if (parts.length == 1 || !sdk.supportsContentHolds) return parts;
+    final heads = prepared.headContentIds.values;
+    for (final batch in _index.pending) {
+      final route = _index.plan(batch.batchId);
+      if (route == null ||
+          route.service != 'syncBatch' ||
+          route.instanceId != plan.instanceId ||
+          route.groupId != plan.groupId ||
+          !route.targets.any((old) =>
+              plan.targets.any((target) => _sameTarget(old, target)))) {
+        continue;
+      }
+      final held = store.contentHold(
+        NoteSyncContentHolds.taskOwner(batch.batchId),
+      );
+      final contents = held.contentIds.toSet();
+      if (contents.containsAll(heads)) return [prepared];
+      if (_index.hasTransactions(batch.batchId, prepared.businessEpoch) ||
+          contents.length < heads.length) {
+        continue;
+      }
+      final prior = await prepared.priorSnapshot(contents);
+      if (prior == null) continue;
+      final bytes = prior.encode();
+      if (bytes.length != batch.payloadBytes) continue;
+      final id = await _batchId(bytes, route);
+      if (batch.batchId == id || batch.batchId.startsWith('$id:r')) {
+        _index.rememberTransactions(
+          batch.batchId,
+          prepared.businessEpoch,
+          prior.transactions.map((t) => t.id),
+        );
+      }
+    }
+    return parts;
+  }
 
   Future<NoteSyncSubmission> submit(
     NoteLibraryPreparedOutgoing prepared,
@@ -49,7 +124,7 @@ class NoteSyncOutbox {
         : null;
     final heads = prepared.headContentIds;
     protection?.heads({prepared.businessEpoch: heads});
-    final (proofs, pending) = _deliveryHistory(plan);
+    final (proofs, pending) = _deliveryHistory(plan, heads.values);
     // A new recipient can need a full snapshot even if the other recipients
     // already have every head. Do not put those recipients back in the queue.
     final needed = plan.targets
@@ -82,13 +157,41 @@ class NoteSyncOutbox {
     if (message.transactions.isEmpty) {
       return NoteSyncSubmission(message, null, 0);
     }
+    // Skip encoding a standalone transaction already queued for all these
+    // installations. Never remove individual objects or infer a delta base.
+    if (message.transactions.length == 1 && beforeAdmission == null) {
+      final transaction = message.transactions.single.id;
+      final missing = needed.toSet();
+      for (final (batch, _, recipients) in pending) {
+        if (_index.containsTransaction(
+          batch.batchId,
+          prepared.businessEpoch,
+          transaction,
+        )) {
+          missing.removeAll(recipients);
+          if (missing.isEmpty) {
+            return NoteSyncSubmission(message, null, 0);
+          }
+        }
+      }
+      if (missing.length != needed.length) {
+        return submit(prepared, _subset(plan, missing.toList()));
+      }
+    }
+    void remember(String id) {
+      _index.rememberTransactions(
+        id,
+        prepared.businessEpoch,
+        message.transactions.map((t) => t.id),
+      );
+    }
+
     final payload = message.encode();
-    final encoded = base64Encode(payload);
-    final originalBatchId = await _batchId(encoded, plan);
+    final originalBatchId = await _batchId(payload, plan);
     var batchId = originalBatchId;
     var retry = 0;
     while (true) {
-      final original = store.dispatchPlan(batchId);
+      final original = _index.plan(batchId);
       if (original == null) break;
       final cancelled = original.targets
           .where(
@@ -102,7 +205,12 @@ class NoteSyncOutbox {
         if (beforeAdmission == null) {
           for (final (batch, _, _) in pending) {
             if (batch.batchId == batchId) {
-              return NoteSyncSubmission(message, batchId, batch.attachmentCount);
+              remember(batchId);
+              return NoteSyncSubmission(
+                message,
+                batchId,
+                batch.attachmentCount,
+              );
             }
           }
         }
@@ -133,7 +241,7 @@ class NoteSyncOutbox {
     // Reconstruct the original task ID, not just the new recipients' payload:
     // the earlier group could use a delta while a new device needs a snapshot.
     // Only original receipts can authorize a delta. Pending work is never proof.
-    if (pending.isNotEmpty && store.dispatchPlan(batchId) == null) {
+    if (pending.isNotEmpty && _index.plan(batchId) == null) {
       final remaining = needed.toSet();
       final ids = {jsonEncode(_route(plan)): originalBatchId};
       for (final (batch, previous, recipients) in pending) {
@@ -150,9 +258,7 @@ class NoteSyncOutbox {
               priorKnown.length == known.length &&
               priorKnown.containsAll(known);
           if (same && batch.payloadBytes != payload.length) continue;
-          final body = same
-              ? encoded
-              : base64Encode(messageFor(priorKnown).encode());
+          final body = same ? payload : messageFor(priorKnown).encode();
           ids[route] = await _batchId(body, previous);
         }
         final id = ids[route]!;
@@ -218,6 +324,7 @@ class NoteSyncOutbox {
         canRelease = true;
         if (!accepted) rethrow;
       }
+      remember(batchId);
       return NoteSyncSubmission(message, batchId, attachments.length);
     } finally {
       if (canRelease) {
@@ -252,66 +359,76 @@ class NoteSyncOutbox {
   ];
 
   static Future<String> _batchId(
-    String encoded,
+    Uint8List payload,
     NativeDispatchPlan plan,
   ) async =>
-      'note-library:${await contentDigest(encodeJson([encoded, _route(plan)]))}';
+      'note-library:${await compute(_batchDigest, (payload, _route(plan)), debugLabel: 'notes.sync.batch-id')}';
 
   (Map<NativeDispatchTarget, Set<String>>, List<_PendingDelivery>)
-  _deliveryHistory(NativeDispatchPlan plan) {
+  _deliveryHistory(NativeDispatchPlan plan, Iterable<String> heads) {
     final pending = <_PendingDelivery>[];
     final perTarget = {
       for (final target in plan.targets)
         target: <String>{...?receivedFrom?.call(target)},
     };
-    final through = store.metadataSequence;
-    var after = 0;
-    while (true) {
-      final page = store.recoveryOutbound(
-        afterSequence: after,
-        throughSequence: through,
-        scanLimit: 256,
-        pendingOnly: false,
-      );
-      for (final batch in page.entries) {
-        final original = store.dispatchPlan(batch.batchId);
-        if (original == null ||
-            original.service != 'syncBatch' ||
-            original.instanceId != plan.instanceId ||
-            original.groupId != plan.groupId) {
+    // Stop only when ALL destinations have every current revision. Otherwise
+    // reconstructing a pending multi-device route can need older parent IDs.
+    final missing = {
+      for (final target in plan.targets)
+        target: heads.toSet()..removeAll(perTarget[target]!),
+    };
+    for (final batch in _index.all.reversed) {
+      if (missing.values.every((ids) => ids.isEmpty)) break;
+      final original = _index.plan(batch.batchId);
+      if (original == null ||
+          original.service != 'syncBatch' ||
+          original.instanceId != plan.instanceId ||
+          original.groupId != plan.groupId) {
+        continue;
+      }
+      final recipients = <NativeDispatchTarget>[];
+      for (final desired in plan.targets) {
+        if (!original.targets.any((t) => _sameTarget(t, desired))) continue;
+        if (batch.batchId.startsWith('note-library:') &&
+            batch.targets.any(
+              (t) =>
+                  t.deviceId == desired.deviceId &&
+                  !t.cancelled &&
+                  t.stage != NativeBatchStage.applied,
+            )) {
+          recipients.add(desired);
           continue;
         }
-        final recipients = <NativeDispatchTarget>[];
-        for (final desired in plan.targets) {
-          if (!original.targets.any((t) => _sameTarget(t, desired))) continue;
-          if (batch.batchId.startsWith('note-library:') &&
-              batch.targets.any(
-                (t) =>
-                    t.deviceId == desired.deviceId &&
-                    !t.cancelled &&
-                    t.stage != NativeBatchStage.applied,
-              )) {
-            recipients.add(desired);
-            continue;
-          }
-          final receipt = store.applicationReceipt(
-            batch.batchId,
-            desired.deviceId,
-          );
-          if (receipt == null) continue;
-          final proof = decodeJsonMap(receipt);
-          if (proof['format'] == 'dongrannote.library-applied' ||
-              proof['format'] == 'dongrannote.applied') {
-            perTarget[desired]!.addAll(
-              (proof['revisionContentIds'] as List).cast<String>(),
-            );
-          }
-        }
-        if (recipients.isNotEmpty) pending.add((batch, original, recipients));
+        final receipt = store.applicationReceipt(
+          batch.batchId,
+          desired.deviceId,
+        );
+        if (receipt == null) continue;
+        final ids = _acknowledgedRevisions(receipt);
+        perTarget[desired]!.addAll(ids);
+        missing[desired]!.removeAll(ids);
       }
-      if (!page.hasMore) break;
-      after = page.nextSequence;
+      if (recipients.isNotEmpty) pending.add((batch, original, recipients));
     }
-    return (perTarget, pending);
+    return (perTarget, pending.reversed.toList());
+  }
+
+  // Old or unreadable business receipts are not proof. Send the snapshot
+  // rather than blocking unrelated notes or guessing a delta baseline.
+  static Iterable<String> _acknowledgedRevisions(Uint8List receipt) {
+    try {
+      final proof = decodeJsonMap(receipt);
+      final ids = proof['revisionContentIds'];
+      if ((proof['format'] == 'dongrannote.library-applied' ||
+              proof['format'] == 'dongrannote.applied') &&
+          ids is List && ids.every((id) => id is String)) {
+        return ids.cast<String>();
+      }
+    } on FormatException {
+      return const [];
+    } on TypeError {
+      return const [];
+    }
+    return const [];
   }
 }

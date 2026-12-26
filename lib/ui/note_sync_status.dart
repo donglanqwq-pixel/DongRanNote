@@ -15,12 +15,31 @@ import 'note_menu.dart'
         noteCommandMenuMinWidth,
         noteMenuRow;
 
+/// No positive route claim can be inferred from a roster or last center contact.
+/// Unknown stays unlabelled; only the exact pending relay target waits here.
+String? noteSyncDeviceConnectionStatus(
+  NoteSyncController controller,
+  NoteSyncDevice device, {
+  DateTime? now,
+}) {
+  if (controller.waitingSyncRelay != null &&
+      controller.relayDestination?.target.route == device.route) {
+    return '等待直连';
+  }
+  final observed = controller.lastDirectConnectionFor(device);
+  if (observed == null) return null;
+  final age = (now ?? DateTime.now()).difference(observed);
+  return !age.isNegative && age < noteSyncDirectEvidenceLifetime
+      ? '刚刚直连'
+      : null;
+}
+
 // The dispatcher's recovery count covers the whole queue. It is neither a
 // failed operation nor a reason to hide an actionable batch on another route.
 _Part? _attention(NoteSyncController s) {
   if (s.failure != null) return (LucideIcons.circleAlert, '同步异常', null);
   if (s.conflictCount > 0) return (LucideIcons.gitMerge, '冲突', s.conflictCount);
-  if (s.waitingSyncRelay != null) return (LucideIcons.cloud, '需要中继', null);
+  if (s.waitingSyncRelay != null) return (LucideIcons.cloud, '等待直连', null);
   if (s.waitingMobile) return (LucideIcons.pause, '手动同步', null);
   if (s.waitingNetwork) return (LucideIcons.wifiOff, '等待网络', null);
   if (s.waitingAuthorization > 0) return (LucideIcons.lock, '待授权', null);
@@ -253,10 +272,27 @@ class NoteSyncStatusBar extends StatelessWidget {
   final bool ownLine;
   final VoidCallback? onOpen;
 
+  static String? _relayLabel(NoteSyncController? sync) {
+    if (sync == null || sync.waitingSyncRelay == null) return null;
+    final target = sync.relayDestination?.target;
+    if (target == null) return null;
+    final name = sync.labelFor(target);
+    // A default application name or a shared name alone cannot identify a peer.
+    final ambiguous =
+        name == '冬冉Note' ||
+        name == '未命名设备' ||
+        sync.devices.any(
+          (peer) => peer.route != target.route && sync.labelFor(peer) == name,
+        );
+    return ambiguous ? sync.describeDevice(target) : name;
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = _SyncReadout.of(context);
     final items = state?.items ?? const <_Part>[];
+    final sync = NoteSyncScope.maybeOf(context);
+    final relayLabel = _relayLabel(sync);
     final style = Theme.of(context).textTheme.bodyMedium!.copyWith(
       color: NoteGlassSurface.foregroundOf(context),
       fontWeight: FontWeight.w600,
@@ -264,23 +300,41 @@ class NoteSyncStatusBar extends StatelessWidget {
     final iconColor = NoteGlassSurface.accentForegroundOf(context);
     // When several states coexist, the arrows and counts carry direction.
     // Reserve the short label for the reason, e.g. ↑ 3  ↓ 2  冲突 1.
-    Widget item(_Part part) {
+    Widget item(_Part part, {bool showIcon = true}) {
       final (icon, label, count) = part;
+      final device = icon == LucideIcons.cloud ? relayLabel : null;
       final showLabel =
           items.length == 1 ||
           (part == items.last &&
               (icon != LucideIcons.arrowDown || count == null));
       return Semantics(
         container: true,
-        label: _description(label, count),
+        label: device == null ? _description(label, count) : '$device，$label',
         excludeSemantics: true,
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: LibraryControls.iconSize, color: iconColor),
+            if (showIcon)
+              Icon(icon, size: LibraryControls.iconSize, color: iconColor),
+            if (device != null) ...[
+              if (showIcon) const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  device,
+                  key: const ValueKey('library-relay-device'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
+                ),
+              ),
+              Text(showIcon ? ' · ' : '·', style: style),
+            ],
             if (showLabel) ...[
-              const SizedBox(width: 4),
-              Flexible(child: Text(label, style: style)),
+              if (device == null) const SizedBox(width: 4),
+              if (device == null)
+                Flexible(child: Text(label, style: style))
+              else
+                Text(label, style: style),
             ],
             if (count != null) ...[
               const SizedBox(width: 4),
@@ -291,6 +345,17 @@ class NoteSyncStatusBar extends StatelessWidget {
       );
     }
 
+    final key = ValueKey((
+      items.map((p) => _description(p.$2, p.$3)).join('/'),
+      relayLabel,
+    ));
+    final inlineDevice =
+        !ownLine &&
+        LibraryControls.phone(context) &&
+        items.length == 2 &&
+        items.first.$3 != null &&
+        items.last.$1 == LucideIcons.cloud &&
+        relayLabel != null;
     final indicator = NoteGlassSurface(
       radius: LibraryControls.radius,
       child: Padding(
@@ -301,20 +366,20 @@ class NoteSyncStatusBar extends StatelessWidget {
           child: NoteContentTransition(
             fadeThrough: true,
             child: Wrap(
-              key: ValueKey(
-                items.map((p) => _description(p.$2, p.$3)).join('/'),
-              ),
-              spacing: 8,
+              key: key,
+              spacing: inlineDevice ? 4 : 8,
               runSpacing: 2,
               alignment: WrapAlignment.center,
               crossAxisAlignment: WrapCrossAlignment.center,
-              children: items.map(item).toList(),
+              children: [
+                for (final part in items)
+                  item(part, showIcon: !inlineDevice || part != items.last),
+              ],
             ),
           ),
         ),
       ),
     );
-    final sync = NoteSyncScope.maybeOf(context);
     final actionable =
         onOpen != null &&
         sync != null &&
@@ -331,7 +396,7 @@ class NoteSyncStatusBar extends StatelessWidget {
       child: Padding(
         padding: ownLine
             ? const EdgeInsets.symmetric(vertical: 4)
-            : const EdgeInsets.only(right: 10),
+            : EdgeInsets.only(right: inlineDevice ? 4 : 10),
         child: Semantics(
           liveRegion: true,
           child: Stack(

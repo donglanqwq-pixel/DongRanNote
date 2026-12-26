@@ -163,10 +163,7 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     previousSharePlatform = SharePlatform.instance;
     SharePlatform.instance = sharePlatform;
-    final systemFont = File('C:/Windows/Fonts/msyh.ttc');
-    final font = await systemFont.exists()
-        ? ByteData.sublistView(await systemFont.readAsBytes())
-        : await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
+    final font = await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
     await (FontLoader('sans-serif')..addFont(Future.value(font))).load();
     await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
           rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),

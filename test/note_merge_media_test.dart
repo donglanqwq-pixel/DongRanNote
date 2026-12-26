@@ -21,6 +21,7 @@ import 'package:lightweight_notes/ui/note_merge_paper.dart';
 import 'package:lightweight_notes/ui/note_painter.dart';
 
 import 'support/font_fixtures.dart';
+import 'support/host_pdfium.dart';
 
 Future<Uint8List> source(bool isPdf) async {
   if (isPdf) {
@@ -61,9 +62,7 @@ void main() {
     final cache = Directory('artifacts/reports/verification/merge-media/cache');
     await cache.create(recursive: true);
     Pdfrx.cacheDirectoryPath = cache.absolute.path;
-    Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-        .absolute
-        .path;
+    useHostPdfium();
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final media = MediaService(repo);
     try {

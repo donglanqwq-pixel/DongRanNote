@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 
 import '../data/library_repository.dart';
@@ -62,7 +63,14 @@ class _RuntimeClient {
   final _nativeDrained = Completer<void>();
   final _pending = <int, Completer<dynamic>>{};
   late final StreamSubscription<dynamic> _subscription, _exitSubscription;
-  SendPort? _requests;
+  SendPort? _requests, _drain;
+  bool _drainRequested = false;
+
+  void beginDrain() {
+    _drainRequested = true;
+    _drain?.send(null);
+  }
+
   int _next = 0;
   bool _portsClosed = false;
   NoteSyncAppleEngineBridge? _appleEngine;
@@ -85,6 +93,8 @@ class _RuntimeClient {
     } else if (raw['ready'] is Map) {
       final value = Map<String, dynamic>.from(raw['ready'] as Map);
       _requests = value.remove('requests') as SendPort;
+      _drain = value.remove('drain') as SendPort;
+      if (_drainRequested) beginDrain();
       if (!_ready.isCompleted) _ready.complete(value);
     } else if (raw['startupError'] != null) {
       if (!_ready.isCompleted) {
@@ -265,10 +275,15 @@ class WindowsNoteSyncController extends NoteSyncController {
   final _formerTargets = <String, NoteSyncDevice>{};
   final Map<String, dynamic> _status = {};
   List<NoteSyncDevice> _devices = [];
+  List<NoteFileRecipient> _fileRecipients = const [];
+  @override
+  List<NoteFileRecipient> get cachedFileRecipients =>
+      registered && !_exiting ? _fileRecipients : const [];
   String? _failure, _sourceFailure;
   bool _loading = true, _closed = false, _disposed = false, _attached = false;
   bool _executionPaused = false;
   int _busy = 0, _handledRevision = -1;
+  int _targetGeneration = 0;
   @override
   bool get supported => true;
   @override
@@ -289,6 +304,26 @@ class WindowsNoteSyncController extends NoteSyncController {
   List<NoteSyncDevice> get devices => List.unmodifiable(
     _devices.where((device) => !_removed.containsKey(device.route)),
   );
+  @override
+  DateTime? lastDirectConnectionFor(NoteSyncDevice device) {
+    if (!registered || _executionPaused || _closed || _exiting) return null;
+    for (final row in _status['directConnections'] as List? ?? const []) {
+      if (row['deviceId'] == device.deviceId &&
+          row['applicationId'] == device.applicationId &&
+          row['installationId'] == device.installationId &&
+          row['spaceId'] == device.spaceId) {
+        final observed = DateTime.fromMillisecondsSinceEpoch(
+          row['observedAtMs'] as int,
+        );
+        final age = DateTime.now().difference(observed);
+        if (!age.isNegative && age < noteSyncDirectEvidenceLifetime) {
+          return observed;
+        }
+      }
+    }
+    return null;
+  }
+
   final _removed = <(String, String, String, String), NoteSyncDevice>{};
   final _remembered = <NoteSyncDevice>[];
   final _aliases = <(String, String, String, String), String>{};
@@ -345,7 +380,7 @@ class WindowsNoteSyncController extends NoteSyncController {
       registered &&
       _attached &&
       targets.isNotEmpty &&
-      repository.committedCatalogRevision != _handledRevision;
+      repository.syncSourceRevision != _handledRevision;
   @override
   int get sentCount => _count('sentCount');
   @override
@@ -367,9 +402,37 @@ class WindowsNoteSyncController extends NoteSyncController {
     if (!_disposed) notifyListeners();
   }
 
+  // Compare the small, wire-format status rows, not notebook payloads.
+  // Discovery counters and dispatch timers only feed runtime diagnostics.
+  static bool _sameStatus(Object? a, Object? b) {
+    if (a == b) return true;
+    if (a is List && b is List && a.length == b.length) {
+      for (var i = 0; i < a.length; i++) {
+        if (!_sameStatus(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    if (a is Map && b is Map && a.length == b.length) {
+      return a.keys.every(
+        (key) => b.containsKey(key) && _sameStatus(a[key], b[key]),
+      );
+    }
+    return false;
+  }
+
   void _receiveStatus(Map<String, dynamic> value) {
+    final previousFailure = _failure;
+    final changed = value.entries.any(
+      (entry) =>
+          entry.key != 'dispatchReport' &&
+          entry.key != 'localDiscovery' &&
+          !_sameStatus(_status[entry.key], entry.value),
+    );
+    final updatePeers =
+        value.containsKey('managedPeers') &&
+        !_sameStatus(_status['managedPeers'], value['managedPeers']);
     _status.addAll(value);
-    if (value['managedPeers'] case final List rows) {
+    if (value['managedPeers'] case final List rows when updatePeers) {
       _removed.clear();
       _remembered.clear();
       _aliases.clear();
@@ -391,12 +454,13 @@ class WindowsNoteSyncController extends NoteSyncController {
     if (value.containsKey('lastError')) {
       _failure = value['lastError'] as String?;
     }
-    _emit();
+    if (changed || previousFailure != _failure) _emit();
   }
 
   Future<T> _operation<T>(
     Future<T> Function() action, {
     bool reportSyncFailure = true,
+    bool waitForPublication = true,
   }) async {
     if (_closed || _closing != null || _exiting) throw StateError('同步执行者正在关闭');
     final previous = _operations;
@@ -406,7 +470,7 @@ class WindowsNoteSyncController extends NoteSyncController {
     _emit();
     try {
       await previous;
-      await _publishing;
+      if (waitForPublication) await _publishing;
       final result = await action();
       _failure = _status['lastError'] as String?;
       return result;
@@ -450,11 +514,13 @@ class WindowsNoteSyncController extends NoteSyncController {
   }
 
   Future<void> _initialize() async {
+    if (_closing != null) return;
     _loading = true;
     _failure = null;
     _emit();
     try {
       if (_client != null) await _releaseRuntime();
+      if (_closing != null) return;
       _profiles = null;
       _ownerBusy = false;
       final profiles = NoteSyncProfileStore.forProvider(repository.store);
@@ -484,9 +550,11 @@ class WindowsNoteSyncController extends NoteSyncController {
         },
       );
       _storeSession = Object();
+      _fileRecipients = const [];
       _formerTargets.clear();
       _client = client;
       _receiveStatus(await client.start(root, _runtimeConfig));
+      if (_closing != null) return;
       if (supportsLocalEnrollment) {
         _localRelay = NoteSyncAndroidLocalRelay((requestId) async {
           if (_closing != null || _closed) throw StateError('同步执行者正在关闭');
@@ -494,6 +562,7 @@ class WindowsNoteSyncController extends NoteSyncController {
         });
       }
       if (registered) await _attachBusiness();
+      if (_closing != null) return;
       repository.addListener(_libraryChanged);
       if (registered) {
         _receiveStatus(
@@ -502,7 +571,7 @@ class WindowsNoteSyncController extends NoteSyncController {
         _scheduleSource(force: true);
       }
       _startupFailed = false;
-      if (registered) {
+      if (registered && _closing == null) {
         // Listing peers is not a prerequisite for local work or dispatch.
         unawaited(_refreshView().catchError((Object _) {}));
       }
@@ -542,10 +611,12 @@ class WindowsNoteSyncController extends NoteSyncController {
     _bridge = bridge;
     try {
       _mobileAuto = repository.preferences.value['mobileDataAutoSync'] == true;
-      await _client!.call('attach', {
+      final attached = await _client!.call('attach', {
         'business': bridge.sendPort,
         'mobileAuto': _mobileAuto,
-      });
+      }) as Map;
+      business.pendingSnapshotHolds =
+          attached['pendingSnapshots'] as List<Set<String>>? ?? const [];
     } catch (error) {
       // This can fail after enrollment as well as at cold start. Retrying
       // initialize() drains the old owner before attaching to the same profile.
@@ -705,17 +776,47 @@ class WindowsNoteSyncController extends NoteSyncController {
       for (final row in page['installations'] as List)
         NoteSyncDevice.fromJson(Map<String, dynamic>.from(row as Map)),
     ];
+    _fileRecipients = _recipientList(page['fileRecipients'] as List);
     _emit();
   }
 
+  List<NoteFileRecipient> _recipientList(List rows) => List.unmodifiable([
+    for (final row in rows)
+      NoteFileRecipient.fromJson(Map<String, dynamic>.from(row as Map)),
+  ]);
+
   @override
-  Future<List<NoteFileRecipient>> fileRecipients() => _operation(() async {
+  void Function()? beginFileSelection() {
+    final owner = _client;
+    if (!Platform.isWindows || owner == null || _exiting || _closing != null) {
+      return null;
+    }
+    Future<void> notify(bool selecting) async {
+      if (_client != owner || _exiting || _closing != null) return;
+      try {
+        await owner.call('file-selection', selecting);
+      } catch (_) {
+        // Scheduling hint only. The actual submission reports its own result.
+      }
+    }
+
+    unawaited(notify(true));
+    return () => unawaited(notify(false));
+  }
+
+  @override
+  Future<List<NoteFileRecipient>> fileRecipients() async {
     await initialize();
-    return [
-      for (final row in await _client!.call('file-recipients') as List)
-        NoteFileRecipient.fromJson(Map<String, dynamic>.from(row as Map)),
-    ];
-  });
+    final owner = _client;
+    if (owner == null || _closing != null || !registered || _exiting) {
+      throw StateError('请先登录同步账号');
+    }
+    final rows = await owner.call('file-recipients') as List;
+    if (owner != _client || _exiting || _closing != null) {
+      throw StateError('账号已切换，请刷新');
+    }
+    return _fileRecipients = _recipientList(rows);
+  }
 
   Future<dynamic> _fileQuery(String operation, [Object? args]) async {
     await initialize();
@@ -753,7 +854,7 @@ class WindowsNoteSyncController extends NoteSyncController {
       'mimeType': mimeType,
     });
     return NoteFileTransfer.fromJson(Map<String, dynamic>.from(row as Map));
-  });
+  }, waitForPublication: false);
   @override
   Future<void> cancelFileTransfer(String requestId) => _operation(() async {
     await initialize();
@@ -804,24 +905,48 @@ class WindowsNoteSyncController extends NoteSyncController {
         _closing == null) {
       await _client?.resumeExecution();
     }
-    if (!registered || busy || _closed || _exiting) return;
+    if (!registered || _closed || _exiting || _closing != null) return;
+    final client = _client;
+    if (client == null) return;
+    // The OS can suspend an outstanding refresh. Its pre-lock announcement
+    // isn't a substitute for a new one after unlocking. Coalesce successive
+    // resumes, but don't lose the last one behind a management request.
+    if (_refreshingInBackground) {
+      _foregroundPending = true;
+      return;
+    }
     _autoMergeRetry.wake();
     _scheduleSource();
-    // The actor serializes this wake-up. It does not own a modal UI operation.
-    final client = _client;
-    if (client == null || _refreshingInBackground) return;
     _refreshingInBackground = true;
     try {
+      if (_loading) await _initializing;
+      if (_busy != 0) await _operations;
+      if (client != _client ||
+          !registered ||
+          _closed ||
+          _exiting ||
+          _closing != null ||
+          _executionPaused) {
+        return;
+      }
+      _foregroundPending = false;
       await client.call('refresh');
       if (_client == client && !busy && !_closed && !_exiting) {
         await _refreshView();
       }
     } finally {
       _refreshingInBackground = false;
+      if (_foregroundPending) {
+        _foregroundPending = false;
+        if (client == _client && !_executionPaused && _closing == null) {
+          unawaited(foregroundExecutionOpportunity().catchError((Object _) {}));
+        }
+      }
     }
   }
 
   bool _refreshingInBackground = false;
+  bool _foregroundPending = false;
 
   @override
   Future<void> setTargets(Set<String> installationIds) => _operation(() async {
@@ -947,11 +1072,11 @@ class WindowsNoteSyncController extends NoteSyncController {
 
   @override
   Future<void> approve(String installationId) => _operation(() async {
-    await _client!.call('approve', installationId);
-    _receiveStatus(
-      Map<String, dynamic>.from(await _client!.call('status') as Map),
-    );
-  });
+    // Granting inbound access does not read the outgoing library snapshot.
+    // The runtime still serializes SDK access with actual batch submission.
+    final grants = await _client!.call('approve', installationId) as Map;
+    _receiveStatus(Map<String, dynamic>.from(grants));
+  }, waitForPublication: false);
 
   void _editorAvailabilityChanged() {
     _editorAvailabilityGeneration++;
@@ -1052,20 +1177,25 @@ class WindowsNoteSyncController extends NoteSyncController {
       return;
     }
     if (force) {
+      _targetGeneration++;
       _handledRevision = -1;
       _localBusyRetries = 0;
       _sourceTimer?.cancel();
       _sourceTimer = null;
     }
     if (_busy != 0 || _autoMerging) return;
-    if (repository.committedCatalogRevision == _handledRevision ||
+    if (repository.syncSourceRevision == _handledRevision ||
         _publishing != null) {
       return;
     }
-    if (_sourceTimer != null) return;
-    if (_retryRevision != repository.committedCatalogRevision) {
+    if (_localBusyRetries > 0 &&
+        _retryRevision != repository.syncSourceRevision) {
+      // A fresh edit must not wait behind an older admission's backoff.
+      _sourceTimer?.cancel();
+      _sourceTimer = null;
       _localBusyRetries = 0;
     }
+    if (_sourceTimer != null) return;
     // Start once on the first committed edit. Idle notifications and the
     // saves of subsequent strokes cannot postpone a pending submission.
     final delay = _localBusyRetries == 0 ? 100 : (100 << _localBusyRetries);
@@ -1088,34 +1218,56 @@ class WindowsNoteSyncController extends NoteSyncController {
       if (saveEditors) throw StateError('请先选择同步设备');
       return;
     }
-    if (!saveEditors &&
-        repository.committedCatalogRevision == _handledRevision) {
+    if (!saveEditors && repository.syncSourceRevision == _handledRevision) {
       return;
     }
     final completed = Completer<void>();
     _publishing = completed.future;
-    final revision = repository.committedCatalogRevision;
+    final revision = repository.syncSourceRevision;
     var phase = 'prepare';
+    var result = 'accepted';
+    final elapsed = Stopwatch()..start();
+    int? preparedMs;
     try {
-      await _business!.withPreparedLibrary((prepared) {
-        phase = 'submit';
-        return _client!.call('submit', {
-          'prepared': prepared,
-          'userInitiated': saveEditors,
-        });
-      }, saveEditors: saveEditors);
+      await _business!.withPreparedLibrary(
+        (prepared) {
+          preparedMs = elapsed.elapsedMilliseconds;
+          if (!saveEditors && prepared.headContentIds.isEmpty) {
+            return Future<dynamic>.value();
+          }
+          phase = 'submit';
+          return _client!.call('submit', {
+            'prepared': prepared,
+            'userInitiated': saveEditors,
+          });
+        },
+        saveEditors: saveEditors,
+        automaticRoutes: saveEditors
+            ? null
+            : [_targetGeneration, for (final target in targets) target.route],
+        // Only pre-admission work may be interrupted. Already accepted
+        // batches retain their original SDK journal and target on reopen.
+        shouldContinue: saveEditors
+            ? null
+            : () => _closing == null && !_exiting,
+      );
+      // A preparation alone may be abandoned. Only drop the cold hints
+      // after the live SDK index has had a chance to match the original IDs.
+      _business!.pendingSnapshotHolds = const [];
       _handledRevision = revision;
       _localBusyRetries = 0;
       _sourceFailure = null;
       _emit();
     } catch (error) {
+      result = '$phase:${error.runtimeType}';
+      if (!saveEditors && (_closing != null || _exiting)) return;
       // Retry local admission only. Once admitted, the SDK exclusively owns
       // transport retries and the original batch/target pair.
       if (error is StoreConflictException ||
           error is NoteSyncEditorBusyException ||
           error is _SyncBusy) {
         _retryRevision = revision;
-        _localBusyRetries = (_localBusyRetries + 1).clamp(1, 4);
+        _localBusyRetries = (_localBusyRetries + 1).clamp(1, 8);
       } else {
         _localBusyRetries = 0;
       }
@@ -1127,17 +1279,23 @@ class WindowsNoteSyncController extends NoteSyncController {
         'type': '${error.runtimeType}',
         'message': '$error',
         'startRevision': revision,
-        'endRevision': repository.committedCatalogRevision,
+        'endRevision': repository.syncSourceRevision,
       };
       onRuntimeStatus?.call(Map.unmodifiable(_status));
       rethrow;
     } finally {
+      if (elapsed.elapsedMilliseconds >= 1000) {
+        debugPrint(
+          'NoteRX publish prepare=${preparedMs ?? elapsed.elapsedMilliseconds}ms '
+          'total=${elapsed.elapsedMilliseconds}ms result=$result '
+          'changed=${repository.syncSourceRevision != revision}',
+        );
+      }
       _publishing = null;
       completed.complete();
       // A saved change may arrive while preparation is still in flight. Its
       // notification was coalesced, so preserve that wakeup even after failure.
-      if (repository.committedCatalogRevision != revision ||
-          _localBusyRetries > 0) {
+      if (repository.syncSourceRevision != revision || _localBusyRetries > 0) {
         _scheduleSource();
       }
     }
@@ -1320,6 +1478,9 @@ class WindowsNoteSyncController extends NoteSyncController {
   }
 
   Future<void> _close() async {
+    // The window save barrier has passed. Stop new background work now,
+    // before waiting for a foreground request queued behind a network call.
+    _client?.beginDrain();
     _autoMergeRetry.cancel();
     _sourceTimer?.cancel();
     try {
@@ -1355,6 +1516,7 @@ class WindowsNoteSyncController extends NoteSyncController {
     _remembered.clear();
     _aliases.clear();
     _devices = [];
+    _fileRecipients = const [];
     _executionPaused = false;
     _sourceFailure = null;
     _localBusyRetries = 0;

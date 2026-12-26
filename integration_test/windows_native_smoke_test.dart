@@ -12,8 +12,24 @@ import 'package:lightweight_notes/platform/window_lifecycle_io.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../test/support/library_actions.dart';
+
 void main() {
-  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    // The Windows runner shows the window after its first frame. Let the OS
+    // request accessibility before testWidgets counts outstanding handles.
+    final policy = binding.framePolicy;
+    binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+    try {
+      runApp(const SizedBox.shrink());
+      await binding.waitUntilFirstFrameRasterized.timeout(
+        const Duration(seconds: 10),
+      );
+    } finally {
+      binding.framePolicy = policy;
+    }
+  });
 
   testWidgets('Windows engine, native bridge, editor and disk reopen', (
     tester,
@@ -67,6 +83,8 @@ void main() {
         await repo.flushOrThrow();
         return true;
       },
+      // The isolated host mounts NotesApp without a background runtime.
+      closeSync: () async {},
       hasPendingChanges: () => repo.hasUnsavedChanges,
     );
     final boundary = GlobalKey();
@@ -100,6 +118,23 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(find.byType(NoteCanvas), findsNothing);
+    await tester.tap(find.byTooltip('列表视图'));
+    await tester.pumpAndSettle();
+    final button = find.descendant(
+      of: find.byKey(ValueKey('note-row-${note.id}')),
+      matching: find.byTooltip('笔记操作'),
+    );
+    await tapHoveredLibraryMenu(tester, button);
+    final menu = find.byKey(const ValueKey('card-menu-items'));
+    final source = find.byKey(const ValueKey('card-menu-live-source'));
+    expect(tester.getRect(menu).top, greaterThan(tester.getRect(source).bottom));
+    await capture('windows-engine-list-menu');
+    await tester.tap(find.descendant(of: menu, matching: find.text('收藏')));
+    await tester.pumpAndSettle();
+    await repo.flushOrThrow();
+    expect(repo.catalogEntry(note.id)!.favorite, isTrue);
+    await tester.tap(find.byTooltip('网格视图'));
+    await tester.pumpAndSettle();
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
@@ -124,6 +159,7 @@ void main() {
     await repo.close();
     repo = await LibraryRepository.open();
     final reloaded = await repo.loadNotebook(note.id);
+    expect(reloaded.favorite, isTrue);
     expect(reloaded.pages.first.objects.single.text, '原生窗口 · 纸与笔');
     await repo.close();
   });

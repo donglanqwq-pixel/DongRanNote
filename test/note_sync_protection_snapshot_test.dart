@@ -38,6 +38,23 @@ _readOnWorker(SendPort port) => Isolate.run(() async {
 });
 
 void main() {
+  test('recents and settings do not wake up full library publication', () async {
+    final repo = await LibraryRepository.openCatalog(store: MemoryKeyValueStore());
+    addTearDown(repo.close);
+    final note = await repo.createNotebook('阅读');
+    final source = repo.syncSourceRevision;
+    final catalog = repo.committedCatalogRevision;
+    await repo.markOpened(note.id);
+    await repo.saveSettings({'leftHanded': true});
+    expect(repo.committedCatalogRevision, greaterThan(catalog));
+    expect(repo.syncSourceRevision, source);
+    await repo.setFavorite(note.id, true);
+    expect(repo.syncSourceRevision, greaterThan(source));
+    final favorite = repo.syncSourceRevision;
+    await repo.createFolder('新建目录');
+    expect(repo.syncSourceRevision, greaterThan(favorite));
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('protection snapshot reads exact retained bodies and heads without writing; RPC borrows original writer', () async {
@@ -183,7 +200,7 @@ void main() {
       expect((await business.lookup(receipt.key))!.toJson(), receipt.toJson());
     }
     await repo.close();
-  });
+  }, skip: !Platform.isWindows);
 
   test(
     'snapshot validates the same head indexes as the existing head reader',

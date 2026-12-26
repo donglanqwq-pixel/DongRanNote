@@ -71,6 +71,7 @@ class _ExportPreviewStripState extends State<ExportPreviewStrip> {
             height: 220 + labelHeight + 24,
             child: ScrollConfiguration(
               behavior: ScrollConfiguration.of(context).copyWith(
+                scrollbars: false,
                 dragDevices: {
                   PointerDeviceKind.touch,
                   PointerDeviceKind.mouse,
@@ -79,43 +80,49 @@ class _ExportPreviewStripState extends State<ExportPreviewStrip> {
                   PointerDeviceKind.trackpad,
                 },
               ),
-              child: Scrollbar(
-                controller: _scroll,
-                thumbVisibility: true,
-                interactive: true,
-                scrollbarOrientation: ScrollbarOrientation.bottom,
-                child: ListView.builder(
-                  key: const ValueKey('export-preview-pages'),
+              // The popover is already inside the safe area. A second bottom
+              // inset would lift the horizontal thumb across the page labels.
+              child: MediaQuery.removePadding(
+                context: context,
+                removeBottom: true,
+                child: Scrollbar(
                   controller: _scroll,
-                  scrollDirection: Axis.horizontal,
-                  scrollCacheExtent: const ScrollCacheExtent.pixels(0),
-                  itemExtent: itemWidth,
-                  itemCount: widget.pages.length,
-                  itemBuilder: (context, index) {
-                    final entry = widget.pages[index];
-                    return Padding(
-                      key: ValueKey('export-preview-page-${entry.page.id}'),
-                      padding: const EdgeInsets.fromLTRB(6, 0, 6, 16),
-                      child: Column(
-                        children: [
-                          Expanded(
-                            child: Center(
-                              child: ExportPreview(
-                                page: entry.page,
-                                options: widget.options,
-                                render: widget.render,
+                  thumbVisibility: true,
+                  interactive: true,
+                  scrollbarOrientation: ScrollbarOrientation.bottom,
+                  child: ListView.builder(
+                    key: const ValueKey('export-preview-pages'),
+                    controller: _scroll,
+                    scrollDirection: Axis.horizontal,
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(0),
+                    itemExtent: itemWidth,
+                    itemCount: widget.pages.length,
+                    itemBuilder: (context, index) {
+                      final entry = widget.pages[index];
+                      return Padding(
+                        key: ValueKey('export-preview-page-${entry.page.id}'),
+                        padding: const EdgeInsets.fromLTRB(6, 0, 6, 16),
+                        child: Column(
+                          children: [
+                            Expanded(
+                              child: Center(
+                                child: ExportPreview(
+                                  page: entry.page,
+                                  options: widget.options,
+                                  render: widget.render,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '第 ${entry.number} 页',
-                            style: const TextStyle(fontSize: 14),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                            const SizedBox(height: 8),
+                            Text(
+                              '第 ${entry.number} 页',
+                              style: const TextStyle(fontSize: 14),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ),

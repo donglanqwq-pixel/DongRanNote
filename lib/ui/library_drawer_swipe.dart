@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -75,7 +77,12 @@ class _LibraryDrawerSwipeState extends State<LibraryDrawerSwipe> {
           -delta.dx >= 42 &&
           -delta.dx > delta.dy.abs() * 1.5;
       _reset();
-      if (open) widget.onOpen();
+      if (open) {
+        // Let the Scaffold finish handling this same release before opening.
+        scheduleMicrotask(() {
+          if (mounted && widget.enabled && widget.canOpen()) widget.onOpen();
+        });
+      }
     },
     child: widget.child,
   );

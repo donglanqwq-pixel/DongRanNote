@@ -199,6 +199,10 @@ void main() {
       await tester.tap(find.text('删除'));
       await tester.pumpAndSettle();
       expect(repo.catalogEntry('template')!.deletedAt, isNotNull);
+      expect(find.text('重命名后的课堂模板'), findsNothing);
+      // Built-in templates remain after deleting the only custom template.
+      await tester.enterText(find.byType(TextField).last, '重命名后的课堂模板');
+      await tester.pumpAndSettle();
       expect(find.text('还没有模板'), findsOneWidget);
       await shot('trashed');
       await tester.tap(find.text('关闭'));

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,7 +8,7 @@ import 'package:lightweight_notes/ui/library_note_drag.dart';
 
 void main() {
   {
-    testWidgets(
+    testFlutterDragWidgets(
       'uncached drag returns the fallback preview with cancellation motion',
       (tester) async {
         final key = GlobalKey();
@@ -86,7 +87,7 @@ void main() {
   }
 
   for (final kind in [PointerDeviceKind.touch, PointerDeviceKind.mouse]) {
-    testWidgets(
+    testFlutterDragWidgets(
       '$kind fallback waits for real pixels while taps and scroll remain available',
       (tester) async {
         var contentReady = false;
@@ -239,4 +240,20 @@ void main() {
       },
     );
   }
+}
+
+// These assertions inspect Flutter avatars, not an operating-system drag session.
+void testFlutterDragWidgets(
+  String description,
+  Future<void> Function(WidgetTester) body,
+) {
+  testWidgets(description, (tester) async {
+    final previous = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    try {
+      await body(tester);
+    } finally {
+      debugDefaultTargetPlatformOverride = previous;
+    }
+  });
 }

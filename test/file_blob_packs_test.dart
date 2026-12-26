@@ -11,18 +11,17 @@ import 'package:lightweight_notes/platform/storage_io.dart';
 
 void main() {
   late Directory root;
+  final parent = Directory(
+    'build/tool-temp/verification/ipad-inking-20261117/pack-tests',
+  );
   setUp(() async {
-    final parent = await Directory(
-      'build/tool-temp/verification/ipad-inking-20261117/pack-tests',
-    ).create(recursive: true);
+    await parent.create(recursive: true);
     root = await parent.createTemp('synthetic-');
   });
   tearDown(() async {
-    final parent = await Directory(
-      'artifacts/reports/verification/ipad-inking-20261117/pack-tests',
-    ).resolveSymbolicLinks();
+    final expected = await parent.resolveSymbolicLinks();
     final resolved = await root.resolveSymbolicLinks();
-    if (!resolved.startsWith('$parent${Platform.pathSeparator}synthetic-')) {
+    if (!resolved.startsWith('$expected${Platform.pathSeparator}synthetic-')) {
       throw StateError('unexpected path');
     }
     await root.delete(recursive: true);

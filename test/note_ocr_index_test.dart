@@ -75,6 +75,18 @@ class _Store extends MemoryKeyValueStore implements DerivedCacheProvider {
   final _Cache derivedCache = _Cache();
 }
 
+class _SearchReads extends MemoryKeyValueStore {
+  final reads = <String>[];
+
+  @override
+  Future<Uint8List?> read(String key) async {
+    if (key.startsWith('page/') || key.startsWith('navigation/')) {
+      reads.add(key);
+    }
+    return super.read(key);
+  }
+}
+
 NotePage _page({PageBackground background = const PageBackground()}) =>
     NotePage(
       id: 'page',
@@ -97,6 +109,58 @@ NotePage _page({PageBackground background = const PageBackground()}) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('a missing last page cannot hide other text or OCR hits', () async {
+    final store = _SearchReads();
+    final writer = await LibraryRepository.open(store: store);
+    await writer.saveNotebook(
+      Notebook(
+        id: 'book',
+        title: 'Course',
+        pages: [
+          NotePage(id: 'missing'),
+          NotePage(
+            id: 'typed',
+            objects: [
+              NoteObject(id: 'typed-text', type: ObjectType.text, text: 'needle'),
+            ],
+          ),
+          _page(),
+        ],
+      ),
+    );
+    await writer.rememberNotebookPage('book', 'missing');
+    await writer.close();
+    store.records.remove('page/book/missing');
+    final repo = await LibraryRepository.openCatalog(store: store);
+    addTearDown(repo.close);
+    final media = MediaService(repo);
+    addTearDown(media.dispose);
+    final ocr = NoteOcrIndex(
+      repo,
+      media,
+      system: _Ocr(),
+      rasterize: (_, _) async => Uint8List(1),
+    );
+    store.reads.clear();
+    final updates = await NoteSearch(repo, media, ocr: ocr)
+        .library('needle', shouldContinue: () => true)
+        .toList();
+    expect(updates.where((u) => u.issue != null).single.issue, contains('第 1 页'));
+    final hits = updates.expand((u) => u.hits);
+    expect(hits.map((hit) => hit.pageId), ['typed', 'page', 'page']);
+    expect(hits.last.source, NoteSearchSource.ocr);
+    expect(store.reads, [
+      'page/book/missing',
+      'page/book/typed',
+      'page/book/page',
+      'page/book/page',
+    ]);
+    expect(repo.notebooks, isEmpty);
+    final opened = await repo.openNotebookPage('book', initialPageId: hits.first.pageId);
+    expect(opened.notebook.pages.single.objects.single.text, 'needle');
+    await expectLater(repo.loadNotebook('book'), throwsFormatException);
+  });
+
   for (final library in [false, true]) {
     test(
       'slow first-page OCR cannot block later ordinary hits library=$library',

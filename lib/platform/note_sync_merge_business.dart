@@ -81,7 +81,7 @@ extension NoteSyncMergeBusiness on NoteSyncBusiness {
           prepared.epoch != epoch ||
           prepared.head?.contentId != head?.contentId ||
           prepared.head?.businessEpoch != head?.businessEpoch ||
-          !_sameProjection(prepared.projection, expectedLocal)) {
+          !await _sameProjection(prepared.projection, expectedLocal)) {
         throw const StoreConflictException(message: '本机修订已变化，请重新打开合并');
       }
       final read = await repository.readCommittedSyncNote(
@@ -89,7 +89,7 @@ extension NoteSyncMergeBusiness on NoteSyncBusiness {
         shouldContinue: () => true,
       );
       final current = await _projection(read);
-      if (read == null || !_sameProjection(current, expectedLocal)) {
+      if (read == null || !await _sameProjection(current, expectedLocal)) {
         throw const StoreConflictException(message: '本机内容已变化，请重新合并');
       }
       final local = await repository.readSyncRevision(localRevision);
@@ -114,7 +114,7 @@ extension NoteSyncMergeBusiness on NoteSyncBusiness {
       }
       NoteSyncRevision? retained;
       var parent = selected;
-      if (!_sameProjection(selected.projection, current)) {
+      if (!await _sameProjection(selected.projection, current)) {
         final version = {...selected.message.version};
         final next = (version[replicaId] ?? 0) + 1;
         if (next > 9007199254740991) throw StateError('同步副本计数已达上限');
@@ -142,7 +142,7 @@ extension NoteSyncMergeBusiness on NoteSyncBusiness {
           deferOpenEditors &&
           retained == null &&
           parent.isIdenticalMergeOf(remote) &&
-          _sameProjection(parent.projection, merged) &&
+          await _sameProjection(parent.projection, merged) &&
           sdk.compare(parent.message.version, remote.message.version) ==
               NativeCausalOrder.concurrent;
       if (!join) {

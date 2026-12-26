@@ -12,6 +12,8 @@ import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/brush_popover.dart';
 import 'package:lightweight_notes/core/models.dart';
 
+import 'support/font_fixtures.dart';
+
 void main() {
   final captureKey = GlobalKey();
   Future<void> mount(
@@ -118,7 +120,9 @@ void main() {
           .buffer
           .asUint8List();
       image.dispose();
-      final directory = Directory('artifacts/reports/verification/pencil/components');
+      final directory = Directory(
+        'artifacts/reports/verification/pencil/components',
+      );
       await directory.create(recursive: true);
       await File('${directory.path}/$name.png').writeAsBytes(bytes);
     });
@@ -180,14 +184,9 @@ void main() {
   );
 
   setUpAll(() async {
-    final systemFont = File('C:/Windows/Fonts/msyh.ttc');
-    if (await systemFont.exists()) {
-      final text = FontLoader('PencilVerification');
-      text.addFont(
-        systemFont.readAsBytes().then((bytes) => bytes.buffer.asByteData()),
-      );
-      await text.load();
-    }
+    final text = FontLoader('PencilVerification')
+      ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'));
+    await text.load();
     final loader = FontLoader('packages/lucide_icons_flutter/Lucide');
     loader.addFont(
       rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
@@ -268,7 +267,7 @@ void main() {
   );
 
   testWidgets(
-    'pen properties use an interior safe panel and explicit blue active state',
+    'pen properties use an interior safe panel and contrasting active foreground and fill',
     (tester) async {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
@@ -302,10 +301,11 @@ void main() {
             matching: find.byType(IconButton),
           ),
         );
-        expect(
-          pen.style!.foregroundColor!.resolve({}),
-          const Color(0xff3b82f6),
-        );
+        final foreground = pen.style!.foregroundColor!.resolve({})!;
+        final fill = pen.style!.backgroundColor!.resolve({})!;
+        expect(fill.a, 1);
+        final luminances = [foreground.computeLuminance(), fill.computeLuminance()]..sort();
+        expect((luminances.last + .05) / (luminances.first + .05), greaterThanOrEqualTo(4.5));
         await capture(tester, 'pen-connection-$dock');
         final toolbar = tester.getRect(
           find.byKey(const ValueKey('floating-toolbar')),

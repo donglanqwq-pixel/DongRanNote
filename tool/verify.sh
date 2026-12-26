@@ -66,16 +66,17 @@ run_check() {
 
 run_check flutter-version "$flutter_bin" --version
 run_check pub-get "$flutter_bin" pub get
-run_check analyze "$flutter_bin" analyze
-run_check tests "$flutter_bin" test --concurrency="$test_concurrency" --coverage --reporter=expanded
+run_check analyze "$flutter_bin" analyze --no-pub
+run_check tests "$flutter_bin" test --no-pub --concurrency="$test_concurrency" --coverage --reporter=expanded
 run_check ml-synthetic "$python_bin" ml_workspace/evaluation/smoke.py --output artifacts/reports/verification/ml-synthetic
 
 case "$mode" in
   --web)
-    run_check build-web env FLUTTER_BIN="$flutter_bin" PYTHON_BIN="$python_bin" bash tool/build_web.sh
+    run_check build-web env FLUTTER_BIN="$flutter_bin" PYTHON_BIN="$python_bin" bash tool/build_web.sh --no-pub
     run_check offline-cache node tool/test_offline_cache.mjs build/web
     ;;
   --ios)
+    # Release builds must regenerate plugin registration for release mode.
     run_check build-ios "$flutter_bin" build ios --release --no-codesign
     ;;
 esac

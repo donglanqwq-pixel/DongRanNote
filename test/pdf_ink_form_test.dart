@@ -14,6 +14,7 @@ import 'package:lightweight_notes/data/export_service.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/data/pdf_ink_form.dart';
+import 'support/host_pdfium.dart';
 
 const _output = 'artifacts/reports/verification/pdf-size-next-20261124/integration';
 
@@ -58,16 +59,7 @@ void main() {
   setUpAll(() async {
     await Directory('$_output-cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('$_output-cache').absolute.path;
-    for (final path in [
-      'build/native_assets/windows/pdfium.dll',
-      'build/native_assets/linux/libpdfium.so',
-      'build/native_assets/macos/libpdfium.dylib',
-    ]) {
-      if (File(path).existsSync()) {
-        Pdfrx.pdfiumModulePath = File(path).absolute.path;
-        break;
-      }
-    }
+    useHostPdfium();
     media = MediaService(
       await LibraryRepository.open(store: MemoryKeyValueStore()),
     );

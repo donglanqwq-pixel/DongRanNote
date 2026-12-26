@@ -975,6 +975,8 @@ class ExportRequest {
     this.range = 'all',
   });
   final ExportOptions options;
+
+  /// File base name without an output extension.
   final String filename;
   final bool share;
   final String range;
@@ -986,7 +988,7 @@ class ExportRequest {
 Future<void> showExportDialog(
   BuildContext context,
   Notebook note,
-  int currentPage, {
+  int? currentPage, {
   required Future<PreparedNoteFile?> Function(ExportRequest request) prepare,
   Future<Uint8List> Function(NotePage page, ExportOptions options)? preview,
   ExportPreferences preferences = const ExportPreferences(),
@@ -1017,7 +1019,7 @@ class _ExportDialog extends StatefulWidget {
   preview;
   final ExportPreferences preferences;
   final Notebook note;
-  final int current;
+  final int? current;
   @override
   State<_ExportDialog> createState() => _ExportDialogState();
 }
@@ -1030,7 +1032,9 @@ class _ExportDialogState extends State<_ExportDialog> {
   bool adaptInkLightness = true, adjustPdfBackground = false;
   double scale = 2, opacity = .35, size = 12, margin = 18;
   int quality = 90;
-  String? error;
+  String? filenameError, pagesError;
+  final filenameFocus = FocusNode(), pagesFocus = FocusNode();
+  final filenameKey = GlobalKey(), pagesKey = GlobalKey();
   late final filename = TextEditingController(text: widget.note.title),
       pages = TextEditingController(),
       brand = TextEditingController(text: '冬冉Note');
@@ -1040,7 +1044,9 @@ class _ExportDialogState extends State<_ExportDialog> {
     final saved = widget.preferences;
     final options = saved.options;
     format = options.format;
-    range = saved.range;
+    range = saved.range == 'current' && widget.current == null
+        ? 'all'
+        : saved.range;
     background = options.includeBackground;
     paperTheme = options.paperTheme;
     adaptInkLightness = options.adaptInkLightness;
@@ -1073,7 +1079,7 @@ class _ExportDialogState extends State<_ExportDialog> {
   List<({int number, NotePage page})>? get _previewPages {
     List<int> indices;
     if (range == 'current') {
-      indices = [widget.current];
+      indices = [widget.current!];
     } else if (range == 'range') {
       if (pages.text.trim().isEmpty) return null;
       try {
@@ -1091,11 +1097,72 @@ class _ExportDialogState extends State<_ExportDialog> {
     ];
   }
 
+  // Remove only recognized output suffixes. Dots inside titles are preserved.
+  String get _fileBase => filename.text
+      .trim()
+      .replaceFirst(
+        RegExp(r'(?:\.(?:pdf|png|jpe?g|zip))+$', caseSensitive: false),
+        '',
+      )
+      .trim();
+
+  void _locateField(GlobalKey key, FocusNode focus) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      focus.requestFocus();
+      final fieldContext = key.currentContext;
+      if (fieldContext != null) {
+        Scrollable.ensureVisible(
+          fieldContext,
+          alignment: .5,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeInOutCubic,
+        );
+      }
+    });
+  }
+
+  Future<PreparedNoteFile?> _prepare(bool share) async {
+    String? invalidPages;
+    var indices = <int>[];
+    try {
+      if (range == 'range' && pages.text.trim().isEmpty) {
+        throw const FormatException('请输入页码。');
+      }
+      indices = range == 'current'
+          ? [widget.current!]
+          : range == 'all'
+          ? <int>[]
+          : parsePageRange(pages.text, widget.note.pages.length);
+    } on FormatException catch (error) {
+      invalidPages = error.message;
+    }
+    final invalidName = _fileBase.isEmpty ? '请输入文件名。' : null;
+    setState(() {
+      filenameError = invalidName;
+      pagesError = invalidPages;
+    });
+    if (invalidName != null) {
+      _locateField(filenameKey, filenameFocus);
+      return null;
+    }
+    if (invalidPages != null) {
+      _locateField(pagesKey, pagesFocus);
+      return null;
+    }
+    // FileDeliveryActions keeps generation errors beside the fixed actions.
+    return widget.prepare(
+      ExportRequest(_options(indices), _fileBase, share, range: range),
+    );
+  }
+
   @override
   void dispose() {
     filename.dispose();
     pages.dispose();
     brand.dispose();
+    filenameFocus.dispose();
+    pagesFocus.dispose();
     super.dispose();
   }
 
@@ -1103,11 +1170,18 @@ class _ExportDialogState extends State<_ExportDialog> {
   Widget build(BuildContext context) {
     final pageCount = widget.note.pages.where((p) => !p.isBlank).length;
     final rangeLabel = range == 'current'
-        ? '当前页（${widget.current + 1}）'
+        ? '当前页（${widget.current! + 1}）'
         : range == 'range'
         ? '指定页码'
         : '整本（$pageCount 页内容）';
     final previewPages = _previewPages;
+    final imageCount = previewPages?.length;
+    final extension = format != ExportFormat.pdf && (imageCount ?? 0) > 1
+        ? 'zip'
+        : format.name;
+    final outputLabel = _fileBase.isEmpty
+        ? null
+        : '输出：$_fileBase.$extension${extension == 'zip' ? ' · $imageCount 张 ${format.name.toUpperCase()}' : ''}';
     final scaleLabel = '${scale.toInt()}× (${(scale * 72).toInt()} dpi)';
     return ToolbarPopoverBackScope(
       canPop: !busy,
@@ -1133,8 +1207,16 @@ class _ExportDialogState extends State<_ExportDialog> {
                 ),
               SizedBox(height: _fieldLabelReserve(context)),
               TextField(
+                key: filenameKey,
                 controller: filename,
-                decoration: _glassInput(label: '文件名称'),
+                focusNode: filenameFocus,
+                onChanged: (_) => setState(() => filenameError = null),
+                decoration: _glassInput(label: '文件名称').copyWith(
+                  errorText: filenameError,
+                  errorMaxLines: 3,
+                  helperText: outputLabel,
+                  helperMaxLines: 3,
+                ),
               ),
               const SizedBox(height: 14),
               Wrap(
@@ -1194,17 +1276,21 @@ class _ExportDialogState extends State<_ExportDialog> {
                 valueLabel: rangeLabel,
                 padding: EdgeInsets.zero,
                 itemBuilder: (_) => [
-                  PopupMenuItem(
-                    value: 'current',
-                    child: Text('当前页（${widget.current + 1}）'),
-                  ),
+                  if (widget.current != null)
+                    PopupMenuItem(
+                      value: 'current',
+                      child: Text('当前页（${widget.current! + 1}）'),
+                    ),
                   PopupMenuItem(
                     value: 'all',
                     child: Text('整本（$pageCount 页内容）'),
                   ),
                   const PopupMenuItem(value: 'range', child: Text('指定页码')),
                 ],
-                onSelected: (v) => setState(() => range = v),
+                onSelected: (v) => setState(() {
+                  range = v;
+                  pagesError = null;
+                }),
               ),
               NotePresence(
                 visible: range == 'range',
@@ -1213,9 +1299,14 @@ class _ExportDialogState extends State<_ExportDialog> {
                 child: Padding(
                   padding: const EdgeInsets.only(top: 12),
                   child: TextField(
+                    key: pagesKey,
                     controller: pages,
-                    onChanged: (_) => setState(() {}),
-                    decoration: _glassInput(label: '页码范围', hint: '例如：1-3,5,8'),
+                    focusNode: pagesFocus,
+                    onChanged: (_) => setState(() => pagesError = null),
+                    decoration: _glassInput(
+                      label: '页码范围',
+                      hint: '例如：1-3,5,8',
+                    ).copyWith(errorText: pagesError, errorMaxLines: 3),
                   ),
                 ),
               ),
@@ -1306,15 +1397,6 @@ class _ExportDialogState extends State<_ExportDialog> {
                   ],
                 ),
               ),
-              NotePresence(
-                visible: error != null,
-                axis: Axis.vertical,
-                alignment: Alignment.topLeft,
-                child: Text(
-                  error ?? '',
-                  style: const TextStyle(color: Colors.red),
-                ),
-              ),
             ],
           ),
         ),
@@ -1327,38 +1409,7 @@ class _ExportDialogState extends State<_ExportDialog> {
             onBusyChanged: (value) {
               if (mounted) setState(() => busy = value);
             },
-            prepare: (share) async {
-              try {
-                if (range == 'range' && pages.text.trim().isEmpty) {
-                  throw const FormatException('请输入页码。');
-                }
-                final indices = range == 'current'
-                    ? [widget.current]
-                    : range == 'all'
-                    ? <int>[]
-                    : parsePageRange(pages.text, widget.note.pages.length);
-                if (filename.text.trim().isEmpty) {
-                  throw const FormatException('请输入文件名。');
-                }
-                setState(() => error = null);
-                return await widget.prepare(
-                  ExportRequest(
-                    _options(indices),
-                    filename.text.trim(),
-                    share,
-                    range: range,
-                  ),
-                );
-              } catch (e) {
-                if (mounted) {
-                  setState(
-                    () =>
-                        error = e is FormatException ? e.message : e.toString(),
-                  );
-                }
-                return null;
-              }
-            },
+            prepare: _prepare,
           ),
         ],
       ),

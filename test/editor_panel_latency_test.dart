@@ -53,7 +53,8 @@ void main() {
         home: EditorScreen(repository: repo, notebook: note),
       ),
     );
-    await tester.pumpAndSettle();
+    // Settle can advance past the first idle timer before the stylus is down.
+    await tester.pump(const Duration(milliseconds: 100));
     final canvas = tester.widget<NoteCanvas>(find.byType(NoteCanvas));
     final pen = await tester.startGesture(
       const Offset(400, 300),

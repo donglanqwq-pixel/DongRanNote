@@ -60,8 +60,11 @@ void main() {
           numChannels: 4,
         );
         image.dispose();
-        await File('artifacts/reports/verification/note-snapshots-ui/$name.jpg')
-            .writeAsBytes(img.encodeJpg(frame, quality: 83));
+        final outputFile = File(
+          'artifacts/reports/verification/note-snapshots-ui/$name.jpg',
+        );
+        await outputFile.parent.create(recursive: true);
+        await outputFile.writeAsBytes(img.encodeJpg(frame, quality: 83));
       });
     }
 
@@ -103,7 +106,7 @@ void main() {
       findsNWidgets(3),
     );
     await render('page-navigation-delete-before');
-    await tester.tap(find.text('删除当前页'));
+    await tester.tap(find.text('删除第 2 页'));
     // The menu closes before dispatching the command. Observe the first
     // document-change frame rather than skipping the entire page transition.
     for (

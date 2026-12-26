@@ -21,6 +21,11 @@ fi
 [[ "$#" -gt 0 ]] || { echo 'No release APKs found.' >&2; exit 2; }
 for apk in "$@"; do
   echo "Verifying $(basename "$apk")"
+  bytes=$(wc -c < "$apk")
+  if (( bytes > 25000000 )); then
+    echo "APK exceeds the 25 MB distribution limit: $bytes bytes" >&2
+    exit 1
+  fi
   "$signer" verify --verbose --print-certs "$apk"
   "$aligner" -c -P 16 4 "$apk"
   "$aapt" dump badging "$apk"

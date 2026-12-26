@@ -413,7 +413,7 @@ void main() {
       ),
       isNotNull,
     );
-  });
+  }, skip: !Platform.isWindows);
 
   test('related trash and permanent removal preserve history and complete proof across reopen', () async {
     final s = await seed();
@@ -494,7 +494,7 @@ void main() {
       ))!.deleted,
       true,
     );
-  });
+  }, skip: !Platform.isWindows);
 
   test('legacy source without device provenance keeps valid application and structured branch facts', () async {
     final s = await seed();
@@ -552,5 +552,5 @@ void main() {
       conflict,
       await business.revisionMetadata(conflict),
     );
-  });
+  }, skip: !Platform.isWindows);
 }

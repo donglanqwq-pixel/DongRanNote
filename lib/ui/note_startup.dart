@@ -56,7 +56,7 @@ class _StartupContentState extends State<_StartupContent>
   Object? _error;
   LibraryRepository? _repository;
   bool _opening = true;
-  bool _transitioning = false;
+  final _transitioning = ValueNotifier(false);
   bool _handedOff = false;
 
   @override
@@ -113,7 +113,7 @@ class _StartupContentState extends State<_StartupContent>
 
   Future<void> _replace(_StartupPhase phase) async {
     if (!mounted) return;
-    setState(() => _transitioning = true);
+    _transitioning.value = true;
     await _animate(0);
     if (!mounted) return;
     if (phase == _StartupPhase.ready) {
@@ -128,11 +128,11 @@ class _StartupContentState extends State<_StartupContent>
       markLibraryPhase('startup.library_first_layout');
     }
     await _animate(1);
-    if (mounted) setState(() => _transitioning = false);
+    if (mounted) _transitioning.value = false;
   }
 
   Future<void> _retry() async {
-    if (_opening || _transitioning) return;
+    if (_opening || _transitioning.value) return;
     _opening = true;
     await _replace(_StartupPhase.loading);
     if (mounted) await _openAfterPaint();
@@ -199,16 +199,16 @@ class _StartupContentState extends State<_StartupContent>
 
   @override
   Widget build(BuildContext context) => ColoredBox(
-    color: buildNoteTheme(MediaQuery.platformBrightnessOf(context))
-        .colorScheme
-        .surface,
-    child: IgnorePointer(
-      ignoring: _transitioning,
-      child: ExcludeFocus(
-        excluding: _transitioning,
-        child: ExcludeSemantics(
-          excluding: _transitioning,
-          child: FadeTransition(opacity: _opacity, child: _content()),
+    color: noteSurfaceColor(MediaQuery.platformBrightnessOf(context)),
+    // Releasing input after the fade must not build the library a second time.
+    child: ValueListenableBuilder<bool>(
+      valueListenable: _transitioning,
+      child: FadeTransition(opacity: _opacity, child: _content()),
+      builder: (_, locked, child) => IgnorePointer(
+        ignoring: locked,
+        child: ExcludeFocus(
+          excluding: locked,
+          child: ExcludeSemantics(excluding: locked, child: child),
         ),
       ),
     ),
@@ -219,6 +219,7 @@ class _StartupContentState extends State<_StartupContent>
     if (!_handedOff && _repository != null) {
       unawaited(_repository!.close());
     }
+    _transitioning.dispose();
     _opacity.dispose();
     _motion.dispose();
     super.dispose();

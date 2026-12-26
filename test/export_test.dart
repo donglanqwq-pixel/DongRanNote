@@ -15,6 +15,7 @@ import 'package:lightweight_notes/core/ink.dart';
 import 'package:lightweight_notes/data/export_service.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
+import 'support/host_pdfium.dart';
 
 // Export fixtures carry a small real mark so size/composition tests continue
 // exercising rendering after blank paper is intentionally excluded from export.
@@ -58,16 +59,7 @@ void main() {
     // The native PDF engine cache is a rebuildable test-local directory.
     await Directory('build/test_pdf_cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    for (final path in [
-      'build/native_assets/linux/libpdfium.so',
-      'build/native_assets/macos/libpdfium.dylib',
-      'build/native_assets/windows/pdfium.dll',
-    ]) {
-      if (File(path).existsSync()) {
-        Pdfrx.pdfiumModulePath = File(path).absolute.path;
-        break;
-      }
-    }
+    useHostPdfium();
   });
   tearDown(() {
     media.dispose();
@@ -590,7 +582,9 @@ void main() {
           if (aInk && bInk) intersection++;
         }
       }
-      await File('artifacts/reports/legacy-build-root/side_reference.png').writeAsBytes(img.encodePng(png));
+      final reference = File('artifacts/reports/legacy-build-root/side_reference.png');
+      await reference.parent.create(recursive: true);
+      await reference.writeAsBytes(img.encodePng(png));
       final compared = img.Image.fromBytes(
         width: 460,
         height: 420,
@@ -768,7 +762,9 @@ void main() {
               lessThan(5),
             );
           }
-          await File('artifacts/reports/legacy-build-root/tilt-shading-reference.png')
+          final output = File('artifacts/reports/legacy-build-root/tilt-shading-reference.png');
+          await output.parent.create(recursive: true);
+          await output
               .writeAsBytes(img.encodePng(png));
           raster.dispose();
         } finally {

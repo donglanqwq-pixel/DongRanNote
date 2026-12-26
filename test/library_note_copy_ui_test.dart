@@ -239,7 +239,16 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(find.text('复制'), findsOneWidget);
-      for (final label in ['重命名', '复制', '移动', '收藏', '置顶', '导出', '删除']) {
+      for (final label in [
+        '重命名',
+        '复制',
+        '移动',
+        '收藏',
+        '置顶',
+        '导出 PDF / 图片',
+        '导出可编辑笔记',
+        '删除',
+      ]) {
         final row = find.widgetWithText(TextButton, label);
         final text = find.descendant(of: row, matching: find.text(label));
         expect(
@@ -258,7 +267,7 @@ void main() {
         }
       }
       expect(
-        find.byKey(const ValueKey('library-item-menu-face')),
+        find.byKey(const ValueKey('library-item-menu-button')),
         findsNothing,
       );
       final deleteStyle = DefaultTextStyle.of(tester.element(find.text('删除')))

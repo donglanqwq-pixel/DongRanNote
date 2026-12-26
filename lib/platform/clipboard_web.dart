@@ -41,20 +41,26 @@ Future<ClipboardContent> readClipboardContent(
       final types = item.types.toDart.map((type) => type.toDart).toSet();
       web.Blob? ownedHtml;
       if (internalToken != null && types.contains('text/html')) {
-        final html = await item.getType('text/html').toDart;
-        // Only inspect a full image representation after its bounded header
-        // matches. The id alone does not prove an external editor left it intact.
-        final header =
-            (await html.slice(0, clipboardOwnerHeaderBytes).text().toDart)
-                .toDart;
-        final template = web.HTMLTemplateElement()..innerHTML = header.toJS;
-        final ids = template.content.querySelectorAll('[id]');
-        for (var i = 0; i < ids.length; i++) {
-          final element = ids.item(i) as web.Element;
-          if (element.id == '$clipboardOwnerPrefix$internalToken') {
-            ownedHtml = html;
-            break;
+        try {
+          final html = await item.getType('text/html').toDart;
+          // Only inspect a full image representation after its bounded header
+          // matches. The id alone does not prove an external editor left it intact.
+          final header =
+              (await html.slice(0, clipboardOwnerHeaderBytes).text().toDart)
+                  .toDart;
+          final template = web.HTMLTemplateElement()..innerHTML = header.toJS;
+          final ids = template.content.querySelectorAll('[id]');
+          for (var i = 0; i < ids.length; i++) {
+            final element = ids.item(i) as web.Element;
+            if (element.id == '$clipboardOwnerPrefix$internalToken') {
+              ownedHtml = html;
+              break;
+            }
           }
+        } catch (_) {
+          // Ownership metadata is optional. A missing HTML representation must
+          // not discard a readable system image or text, or reuse old objects.
+          ownedHtml = null;
         }
       }
       final type = const [

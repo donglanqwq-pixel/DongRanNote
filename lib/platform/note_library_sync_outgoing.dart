@@ -1,5 +1,80 @@
 part of 'note_sync_business.dart';
 
+/// Session-local proof of a successfully retained source, never its body.
+class _RetainedLibraryNote {
+  _RetainedLibraryNote(
+    this.entry,
+    this.assets,
+    this.epoch,
+    this.restoreEpoch,
+    this.contentId,
+  );
+
+  final NotebookCatalogEntry? entry;
+  final Map<String, AssetRecord> assets;
+  final String epoch, contentId;
+  final int restoreEpoch;
+
+  bool matches(LibrarySyncCatalog catalog, String id, NoteSyncHead? head) =>
+      head != null &&
+      head.businessEpoch == epoch &&
+      head.contentId == contentId &&
+      catalog.businessEpoch == epoch &&
+      catalog.restoreEpoch == restoreEpoch &&
+      identical(catalog.notebooks[id], entry) &&
+      assets.entries.every((a) => identical(catalog.assets[a.key], a.value));
+}
+
+/// Only for subsequent auto-publishes to the same exact routes. The SDK owns
+/// retrying already admitted work; this is never used as a delivery receipt.
+class _PublishedLibrary {
+  _PublishedLibrary(this.routes, this.notes, this.folders, this.folderHeads);
+  final List<Object> routes;
+  final Map<String, _RetainedLibraryNote> notes;
+  final Map<String, NoteFolder> folders;
+  final Map<String, String> folderHeads;
+
+  // Reuse transaction boundaries only for edits within existing notebooks.
+  // A move, deletion, new object or changed route takes the full grouping
+  // path. A newly received head is re-read and its parent checked below.
+  Set<String> unchangedGroups(
+    List<Object> targets,
+    LibrarySyncCatalog catalog,
+    LibrarySyncHeads heads,
+    LibrarySyncGrouping grouping,
+  ) {
+    if (!listEquals(routes, targets) ||
+        !mapEquals(folders, catalog.folders) ||
+        folderHeads.length != heads.folders.length ||
+        heads.folders.entries.any(
+          (e) => folderHeads[e.key] != e.value.contentId,
+        ) ||
+        notes.length != heads.notebooks.length ||
+        !catalog.notebooks.keys.every(notes.containsKey)) {
+      return {};
+    }
+    final changed = <String>{};
+    for (final e in notes.entries) {
+      final old = e.value;
+      final entry = catalog.notebooks[e.key];
+      final head = heads.notebooks[e.key];
+      if (old.restoreEpoch != catalog.restoreEpoch ||
+          old.epoch != catalog.businessEpoch ||
+          head?.businessEpoch != old.epoch ||
+          (old.entry == null) != (entry == null) ||
+          old.entry?.folderId != entry?.folderId ||
+          old.entry?.deletedAt != entry?.deletedAt) {
+        return {};
+      }
+      if (!old.matches(catalog, e.key, head)) changed.add('notebook/${e.key}');
+    }
+    return {
+      for (final group in grouping.groups)
+        if (!group.any(changed.contains)) ...group,
+    };
+  }
+}
+
 class _LibrarySourceNote {
   const _LibrarySourceNote(this.revision, this.previous);
   final NoteSyncRevision revision;
@@ -19,6 +94,22 @@ class _LibrarySourceGroup {
   final String id;
   final List<_LibrarySourceNote> notes;
   final List<_LibrarySourceFolder> folders;
+
+  static Future<String> transactionId(List<String> references) async {
+    references.sort();
+    return 'library-tx:${await contentDigest(encodeJson(references))}';
+  }
+
+  static Future<_LibrarySourceGroup> create(
+    List<_LibrarySourceNote> notes,
+    List<_LibrarySourceFolder> folders,
+  ) async {
+    final references = [
+      for (final p in notes) p.revision.contentId,
+      for (final p in folders) p.revision.contentId,
+    ];
+    return _LibrarySourceGroup(await transactionId(references), notes, folders);
+  }
 }
 
 /// Owned saved business input. The shared SDK, not this value, admits tasks and
@@ -27,6 +118,116 @@ class NoteLibraryPreparedOutgoing {
   NoteLibraryPreparedOutgoing._(this.businessEpoch, this._groups);
   final String businessEpoch;
   final List<_LibrarySourceGroup> _groups;
+  final _olderNotes = <String, NoteSyncMessage>{};
+  final _olderFolders = <String, NoteFolderSyncRevision>{};
+
+  // Do this before pinning the epoch: the SDK worker cannot call back into
+  // the repository while accepting a prepared library. Look up only held
+  // revisions missing from the current/parent pairs, not the whole history.
+  Future<void> _loadPriorSnapshots(
+    LibraryRepository repo,
+    List<Set<String>> hints,
+  ) async {
+    if (hints.isEmpty || deliveryParts().length < 2) return;
+    final heads = headContentIds.values.toSet();
+    final known = revisionMetadata.keys.toSet();
+    var budget = 8 * 1024 * 1024;
+    for (final held in hints) {
+      if (held.length != heads.length || !heads.any(held.contains)) continue;
+      for (final id in held.difference(known)) {
+        if (!known.add(id)) continue;
+        try {
+          if (id.startsWith('note-revision-v1:')) {
+            final note = await repo.readSyncSnapshotForMatch(id, budget);
+            if (note == null) continue;
+            for (final record in note.upserts.values) {
+              budget -= record.length;
+            }
+            _olderNotes[id] = note;
+          } else if (id.startsWith('folder-revision-v1:')) {
+            final folder = await repo.readSyncFolderRevision(id);
+            if (folder != null) _olderFolders[id] = folder;
+          }
+        } on FormatException {
+          // A damaged historical candidate cannot prove an existing send.
+          // The current validated source is still eligible for submission.
+          continue;
+        }
+      }
+    }
+  }
+
+  /// Reconstruct a possible pre-split snapshot after a cold start. A hold
+  /// alone never establishes what was sent: the outbox must match the exact
+  /// original batch ID before reusing any of these transactions.
+  Future<NoteLibrarySyncMessage?> priorSnapshot(Set<String> held) async {
+    final transactions = <NoteLibraryTransaction>[];
+    for (final group in _groups) {
+      final refs = <String>[];
+      final notes = <NoteSyncMessage>[];
+      final folders = <NoteFolderSyncMessage>[];
+      for (final p in group.notes) {
+        final candidates = {
+          p.revision.contentId: p.revision.message,
+          if (p.previous case final old?) old.contentId: old.message,
+          for (final e in _olderNotes.entries)
+            if (e.value.noteId == p.revision.noteId) e.key: e.value,
+        };
+        final id = candidates.keys.where(held.contains).firstOrNull;
+        if (id == null) return null;
+        notes.add(candidates[id]!);
+        refs.add(id);
+      }
+      for (final p in group.folders) {
+        final candidates = [
+          p.revision,
+          ?p.previous,
+          for (final f in _olderFolders.values)
+            if (f.folderId == p.revision.folderId) f,
+        ];
+        final folder = candidates
+            .where((f) => held.contains(f.contentId))
+            .firstOrNull;
+        if (folder == null) return null;
+        folders.add(folder.message);
+        refs.add(folder.contentId);
+      }
+      transactions.add(
+        NoteLibraryTransaction(
+          id: await _LibrarySourceGroup.transactionId(refs),
+          notebooks: notes,
+          folders: folders,
+        ),
+      );
+    }
+    return NoteLibrarySyncMessage(transactions: transactions);
+  }
+
+  /// Keep each heavy transaction on a stable route of its own. A subsequent
+  /// edit to a different notebook then reuses the SDK's original batch ID.
+  /// Never separate a folder change from its dependent moves or deletions.
+  List<NoteLibraryPreparedOutgoing> deliveryParts() {
+    if (_groups.length < 2) return [this];
+    const largeRecordBytes = 8 * 1024 * 1024;
+    final small = <_LibrarySourceGroup>[], large = <_LibrarySourceGroup>[];
+    for (final group in _groups) {
+      var bytes = 0;
+      for (final note in group.notes) {
+        for (final record in note.revision.message.upserts.values) {
+          bytes += record.length;
+          if (bytes >= largeRecordBytes) break;
+        }
+        if (bytes >= largeRecordBytes) break;
+      }
+      (bytes >= largeRecordBytes ? large : small).add(group);
+    }
+    if (large.isEmpty) return [this];
+    return [
+      if (small.isNotEmpty) NoteLibraryPreparedOutgoing._(businessEpoch, small),
+      for (final group in large)
+        NoteLibraryPreparedOutgoing._(businessEpoch, [group]),
+    ];
+  }
 
   Map<String, String> get headContentIds => Map.unmodifiable({
     for (final group in _groups) ...{
@@ -129,15 +330,51 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
   Future<T> withPreparedLibrary<T>(
     Future<T> Function(NoteLibraryPreparedOutgoing prepared) accept, {
     bool saveEditors = true,
+    bool Function()? shouldContinue,
+    List<Object>? automaticRoutes,
   }) async {
     final repo = repository;
-    Future<NoteLibraryPreparedOutgoing> capture() async {
+    final prior = _published;
+    _published = null;
+    _PublishedLibrary? next;
+    bool active() => shouldContinue?.call() ?? true;
+    void checkActive() {
+      if (!active()) {
+        throw const StoreConflictException(message: '已停止准备本次同步');
+      }
+    }
+
+    Future<NoteLibraryPreparedOutgoing> capture({
+      bool reuseGroups = true,
+    }) async {
+      checkActive();
       final catalog = await repo.captureSyncCatalog();
+      // The final atomic commit rejects stale checkpoints. Stop reading large
+      // unrelated bodies as soon as the same check is known to fail.
+      bool current() =>
+          active() &&
+          repo.syncSourceRevision == catalog.syncSourceRevision &&
+          repo.restoreEpoch == catalog.restoreEpoch;
+      void checkCapture() {
+        if (!current()) {
+          throw const StoreConflictException(message: '资料库已变化，需要重新准备源投影');
+        }
+      }
+
       final heads = await repo.readLibrarySyncHeads();
       final grouping = await repo.readLibrarySyncGrouping();
+      final skip =
+          reuseGroups &&
+              prior != null &&
+              !saveEditors &&
+              automaticRoutes != null
+          ? prior.unchangedGroups(automaticRoutes, catalog, heads, grouping)
+          : const <String>{};
+      final folderHeads = <String, String>{};
       final notes = <_LibrarySourceNote>[], folders = <_LibrarySourceFolder>[];
       final noteChanges = <LibrarySyncNoteChange>[],
           folderChanges = <LibrarySyncFolderChange>[];
+      final retainedNotes = <String, _RetainedLibraryNote>{};
       final noteIds = {
         ...catalog.notebooks.keys,
         ...heads.notebooks.keys,
@@ -147,13 +384,11 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         ...heads.folders.keys,
       }.toList()..sort();
       for (final id in noteIds) {
-        final read = catalog.notebooks.containsKey(id)
-            ? await repo.readCommittedSyncNote(id, shouldContinue: () => true)
-            : null;
-        if (read == null && catalog.notebooks.containsKey(id)) {
-          throw const StoreConflictException(message: '资料库源快照已变化');
+        checkCapture();
+        if (skip.contains('notebook/$id')) {
+          retainedNotes[id] = prior!.notes[id]!;
+          continue;
         }
-        final projection = await _projection(read);
         final head = heads.notebooks[id];
         final old = head == null
             ? null
@@ -161,10 +396,29 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         if (head != null && old == null) {
           throw const FormatException('源笔记修订正文缺失');
         }
-        final unchanged =
+        checkCapture();
+        final retained = _retainedLibraryNotes[id];
+        final reuse =
             old != null &&
-            head!.businessEpoch == catalog.businessEpoch &&
-            _sameNotebookContent(old.projection, projection);
+            retained != null &&
+            retained.matches(catalog, id, head);
+        CommittedNoteSyncRead? read;
+        NoteSyncProjection? projection;
+        if (!reuse) {
+          read = catalog.notebooks.containsKey(id)
+              ? await repo.readCommittedSyncNote(id, shouldContinue: current)
+              : null;
+          if (read == null && catalog.notebooks.containsKey(id)) {
+            throw const StoreConflictException(message: '资料库源快照已变化');
+          }
+          projection = await _projection(read, shouldContinue: current);
+          checkCapture();
+        }
+        final unchanged =
+            reuse ||
+            (old != null &&
+                head!.businessEpoch == catalog.businessEpoch &&
+                await _sameNotebookContent(old.projection, projection));
         final body = unchanged ? old : _newSourceNote(id, old, projection);
         final previous = unchanged
             ? (body.message.parents.length == 1
@@ -174,7 +428,23 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
                     )
                   : null)
             : old;
+        // Receiving a stroke advances the head before automatic publication.
+        // Its direct parent proves that the unchanged placement above covers
+        // the whole transition. A missing link or merge needs full grouping.
+        if (skip.isNotEmpty) {
+          final admitted = prior!.notes[id]!.contentId;
+          if (head?.contentId != admitted && previous?.contentId != admitted) {
+            return capture(reuseGroups: false);
+          }
+        }
         notes.add(_LibrarySourceNote(body, previous));
+        retainedNotes[id] = _RetainedLibraryNote(
+          catalog.notebooks[id],
+          reuse ? retained.assets : (read?.assets ?? const {}),
+          catalog.businessEpoch,
+          catalog.restoreEpoch,
+          body.contentId,
+        );
         if (!unchanged) {
           noteChanges.add(
             LibrarySyncNoteChange(
@@ -190,6 +460,11 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         }
       }
       for (final id in folderIds) {
+        checkCapture();
+        if (skip.contains('folder/$id')) {
+          folderHeads[id] = prior!.folderHeads[id]!;
+          continue;
+        }
         final local = catalog.folders[id], head = heads.folders[id];
         final old = head == null
             ? null
@@ -211,6 +486,7 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
                   : null)
             : old;
         folders.add(_LibrarySourceFolder(body, previous));
+        folderHeads[id] = body.contentId;
         if (!unchanged) {
           folderChanges.add(
             LibrarySyncFolderChange(
@@ -224,13 +500,25 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
           );
         }
       }
-      final groups = await _sourceGroups(notes, folders, grouping.groups);
+      final groups = await _sourceGroups(notes, folders, [
+        for (final group in grouping.groups)
+          if (!skip.contains(group.first)) group,
+      ]);
+      checkCapture();
       await repo.retainLibrarySyncRevisions(
         checkpoint: catalog,
+        workingRevisionIds: {
+          for (final entry in retainedNotes.values) entry.contentId,
+          for (final note in notes) ...[
+            if (note.previous case final parent?) parent.contentId,
+          ],
+        },
         notebooks: noteChanges,
         folders: folderChanges,
         grouping: grouping,
         groups: [
+          for (final group in grouping.groups)
+            if (skip.contains(group.first)) group,
           for (final g in groups)
             [
               for (final p in g.notes) p.objectId,
@@ -238,6 +526,20 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
             ],
         ],
       );
+      // Publish only after the repository validates the full checkpoint and
+      // commits the heads. Edits replace entries; restore and asset metadata
+      // changes invalidate this proof independently.
+      _retainedLibraryNotes
+        ..clear()
+        ..addAll(retainedNotes);
+      if (automaticRoutes != null && !saveEditors) {
+        next = _PublishedLibrary(
+          List.of(automaticRoutes),
+          retainedNotes,
+          catalog.folders,
+          folderHeads,
+        );
+      }
       return NoteLibraryPreparedOutgoing._(catalog.businessEpoch, groups);
     }
 
@@ -247,12 +549,16 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         ? await NoteSyncEditorGuard.forRepository(repo)
               .withAllSavedEditors(capture)
         : await capture();
+    await prepared._loadPriorSnapshots(repo, pendingSnapshotHolds);
     final pin = await repo.acquireSyncEpochLease();
     try {
+      checkActive();
       if (pin.epoch != prepared.businessEpoch) {
         throw const StoreConflictException(message: '资料库已恢复，需要重新准备发送');
       }
-      return await accept(prepared);
+      final result = await accept(prepared);
+      _published = next;
+      return result;
     } finally {
       pin.close();
     }
@@ -350,9 +656,23 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         structural ? [p.revision.folderId, a?.parentId, b?.parentId] : [],
       );
     }
+    // Grouping needs only the validated notebook header, not every stroke
+    // in both revisions of every notebook.
+    ({String? folderId, DateTime? deletedAt})? placement(
+      NoteSyncProjection? p,
+    ) {
+      if (p == null) return null;
+      final metadata = _notebookHeader(p);
+      final deletedAt = metadata['deletedAt'] as String?;
+      return (
+        folderId: metadata['folderId'] as String?,
+        deletedAt: deletedAt == null ? null : DateTime.parse(deletedAt).toUtc(),
+      );
+    }
+
     for (final p in notes) {
-      final a = p.previous?.projection?.toSnapshot().notebooks.single;
-      final b = p.revision.projection?.toSnapshot().notebooks.single;
+      final a = placement(p.previous?.projection);
+      final b = placement(p.revision.projection);
       final structural =
           p.previous == null ||
           p.previous!.deleted != p.revision.deleted ||
@@ -376,17 +696,7 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
       emitted.addAll(group);
       final n = notes.where((p) => group.contains(p.objectId)).toList();
       final f = folders.where((p) => group.contains(p.objectId)).toList();
-      final references = [
-        for (final p in n) p.revision.contentId,
-        for (final p in f) p.revision.contentId,
-      ]..sort();
-      result.add(
-        _LibrarySourceGroup(
-          'library-tx:${await contentDigest(encodeJson(references))}',
-          n,
-          f,
-        ),
-      );
+      result.add(await _LibrarySourceGroup.create(n, f));
     }
     return List.unmodifiable(result);
   }

@@ -1,6 +1,10 @@
 # GlobalSend SDK 交付件
 
-Windows、Android、Apple 与公共 Dart 绑定当前使用 ABI 1.126。Windows、Android 与 Dart 来源见 `origin.json`，Windows 原生能力见 `windows/candidate.json`。
+Windows、Android、Apple 与公共 Dart 绑定当前使用 ABI 1.128。Windows、Android 与 Dart 来源见 `origin.json`，Windows 原生能力见 `windows/candidate.json`。
+
+1.128 的 Windows `pumpFileDispatchWindowsWork` 可按原请求 ID 在独立执行者中推进普通文件，与同一 store 的同步交换并行；每次推进一步，仍须按重试与回执继续，并在关停时等待两路归还。Android 配套入口为 `AndroidBatchDispatcher.pumpFileWork`；Apple 配套入口为 `pumpAppleFileDispatchWork`。
+
+1.127 在打开的 store 内复用批次元数据，避免查询进度时反复读取大正文，连接尚未建立时不再为每次调度读取正文。Windows 修复静默连接不按时超时的问题，Android 在读写有进展时续期，握手仍有上限。Apple 源码保留 apple_peer_tls.mm 的 dispatch_data_t 显式类型修正。
 
 1.125 提供通用账号管理接口 `NativeCenterClient.accountAuthorizations` 与 `revokeAppAuthorization`。以调用方会话确定账号和应用，不能查看或撤销其他应用的授权。
 
@@ -29,10 +33,12 @@ Windows、Android、Apple 与公共 Dart 绑定当前使用 ABI 1.126。Windows�
 
 ### Apple
 
-Runner 构建时自动编译并链接 `apple/GlobalSend-AppleSDK-source.zip`。该包基于官方 `GlobalSend-AppleSDK-source-20261221-223006-93cb9e9e.zip`，保留原有离线构建所需的 curl 和 Mbed TLS 源码。Runner 导出检查增加 `gs_center_account_authorizations_with_activity`；该版尚未在 Mac 构建。Mac 构建、Apple 宿主接线与验收见项目 `docs/SYNC_APPLE_INTEGRATION.md`。
+Runner 构建时自动编译并链接 `apple/GlobalSend-AppleSDK-source.zip`。该包基于官方 `GlobalSend-AppleSDK-source-20261225-003041-0cd854fd.zip`，保留原有离线构建所需的 curl 和 Mbed TLS 源码。Runner 导出检查包含 `gs_center_account_authorizations_with_activity` 与 `gs_batch_dispatch_pump_file_apple`；该版尚未在 Mac 构建。Mac 构建、Apple 宿主接线与验收见项目 `docs/SYNC_APPLE_INTEGRATION.md`。
 
 本地加载与持久接纳测试：
 
 ```powershell
 ./tool/run_project.ps1 flutter test --no-pub test/native_sync_sdk_test.dart
 ```
+
+测试只使用 `build/verification/native-sync-sdk/` 的合成库。已有批准作用域、原子业务应用和 SDK 调度的接线及实际验收见项目 `docs/SYNC_PROVIDER_HANDOFF.md`。1.115对1.51／1.103原任务的真实重开及一次业务提交保护检查见 `build/verification/gs-sdk-completion/`；此前Dart1.111与原生1.103的兼容证据位于 `build/apple-sdk-contract/`；Android 包体与模拟器系统验收分别记录，不能相互替代。

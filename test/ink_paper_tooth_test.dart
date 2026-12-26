@@ -13,6 +13,7 @@ import 'package:lightweight_notes/core/editor_controller.dart';
 import 'package:lightweight_notes/data/export_service.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
+import 'support/host_pdfium.dart';
 
 const output = 'build/material-review/v3';
 List<InkPoint> line(double y, double tilt, {double pressure = .65}) => [
@@ -144,9 +145,7 @@ void main() {
     final media = MediaService(repo);
     final service = ExportService(media);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-        .absolute
-        .path;
+    useHostPdfium();
     await media.initializePdf();
     final objects = <NoteObject>[];
     for (final version in [2, 3]) {

@@ -461,6 +461,9 @@ class PageBlockCodec {
       }
 
       final ids = <String>{};
+      // InkPoint copies the six values. Reuse this decode-local scratch space
+      // instead of allocating a list and a closure for every pen sample.
+      final values = Float64List(6);
       final windowSize = batchRead == null ? 1 : objectWindow;
       for (var start = 0; start < refs.length; start += windowSize) {
         final keys = refs.skip(start).take(windowSize).cast<String>().toList();
@@ -573,10 +576,9 @@ class PageBlockCodec {
             }
             if (n > record.count - points.length) _fail('采样总数无效');
             for (var p = 0; p < n; p++) {
-              final values = List<double>.generate(
-                6,
-                (j) => columns[j].getFloat64(p * 8, Endian.little),
-              );
+              for (var j = 0; j < 6; j++) {
+                values[j] = columns[j].getFloat64(p * 8, Endian.little);
+              }
               points.add(_point(values));
             }
             if (watch.elapsedMicroseconds >= sliceUs) {

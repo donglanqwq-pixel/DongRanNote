@@ -12,6 +12,7 @@ import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
+import 'support/host_pdfium.dart';
 
 class _CountingStore extends MemoryKeyValueStore {
   int assetReads = 0;
@@ -83,7 +84,7 @@ Future<Uint8List> pixels(WidgetTester tester, NotePage page) async {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 2)),
     );
-    await tester.pump();
+    await tester.pump(Duration.zero);
   }
   expect(finder, findsOneWidget);
   await tester.runAsync(
@@ -119,7 +120,7 @@ void main() {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 2)),
         );
-        await tester.pump();
+        await tester.pump(Duration.zero);
         if (image.evaluate().isNotEmpty && tester.binding.hasScheduledFrame) {
           break;
         }
@@ -271,7 +272,7 @@ void main() {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 2)),
         );
-        await tester.pump();
+        await tester.pump(Duration.zero);
       }
       expect(find.byTooltip('重试缩略图'), findsOneWidget);
       await tester.tap(find.byTooltip('重试缩略图'));
@@ -304,7 +305,7 @@ void main() {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 2)),
         );
-        await tester.pump();
+        await tester.pump(Duration.zero);
       }
       final covers = tester.widgetList<Image>(find.byType(Image)).toList();
       expect(covers, hasLength(2));
@@ -375,16 +376,7 @@ void main() {
       final cache = Directory('build/test_thumbnail_pdf_cache');
       await tester.runAsync(() => cache.create(recursive: true));
       Pdfrx.cacheDirectoryPath = cache.absolute.path;
-      for (final path in [
-        'build/native_assets/windows/pdfium.dll',
-        'build/native_assets/linux/libpdfium.so',
-        'build/native_assets/macos/libpdfium.dylib',
-      ]) {
-        if (File(path).existsSync()) {
-          Pdfrx.pdfiumModulePath = File(path).absolute.path;
-          break;
-        }
-      }
+      useHostPdfium();
       final store = _CountingStore();
       final repo = await LibraryRepository.open(store: store);
       final media = MediaService(repo);

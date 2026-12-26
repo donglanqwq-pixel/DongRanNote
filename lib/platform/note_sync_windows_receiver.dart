@@ -42,7 +42,7 @@ Future<Set<String>> reconcileNoteSyncHeads(
 }
 
 /// Reconcile the SDK side of one already atomic Note commit, including reopen.
-/// This validates the original receipt and never rewrites the business content.
+/// The replica supplies the original receipt after matching its key and epoch.
 Future<void> reconcileNoteSyncCommitted({
   required GlobalSendNative sdk,
   required NativeBatchStore store,
@@ -50,17 +50,20 @@ Future<void> reconcileNoteSyncCommitted({
   required NoteSyncCommitReceipt actual,
   required String catalogId,
 }) async {
-  final revisions = await client.revisionMetadata(actual);
-  if (sdk.supportsContentHolds) {
-    final holds = NoteSyncContentHolds(store);
-    final owner = NoteSyncContentHolds.receiptOwner(actual.key.toJson());
+  final owner = sdk.supportsContentHolds
+      ? NoteSyncContentHolds.receiptOwner(actual.key.toJson())
+      : null;
+  if (owner != null) {
     final previous = store.contentHold(owner);
-    // Only SDK-confirmed completion releases this owner. Its nonzero empty
-    // revision is a durable terminal fact, not a never-registered owner; replay
-    // must not recreate/release it on every scan of confirmed declarations.
-    if (previous.revision == 0 || previous.contentIds.isNotEmpty) {
-      holds.ensure(owner, revisions.keys);
-    }
+    // Only _apply releases this exact owner, after graph publication, head
+    // reconciliation and SDK confirmation. Recovery also lists completed
+    // declarations; don't decode their archived notebooks again. An absent
+    // owner (revision zero) or a retained conflict still needs reconciliation.
+    if (previous.revision != 0 && previous.contentIds.isEmpty) return;
+  }
+  final revisions = await client.revisionMetadata(actual);
+  if (owner != null) {
+    NoteSyncContentHolds(store).ensure(owner, revisions.keys);
   }
   NoteSyncMetadata(sdk: sdk, store: store).reconcileBusinessReceipt(
     result: actual,
@@ -185,11 +188,30 @@ Future<List<NoteSyncInboundResult>> completeNoteSyncReceiveTurn({
   return List.unmodifiable(results);
 }
 
+/// Bindings of one store can see the same declaration during recovery or a
+/// retry on another interface. Join only an active turn, never cache success:
+/// later calls still check the current epoch and original receipt.
+class NoteSyncInboundTurns {
+  final _active = <(String, String), Future<NativeBatchBusinessReceipt?>>{};
+
+  Future<NativeBatchBusinessReceipt?> run(
+    String source,
+    String batch,
+    Future<NativeBatchBusinessReceipt?> Function() apply,
+  ) {
+    final key = (source, batch);
+    return _active.putIfAbsent(key, () => Future.sync(apply).whenComplete(() {
+      _active.remove(key);
+    }));
+  }
+}
+
 /// SDK-worker glue for the one Note writer. The SDK owns received batches and
 /// recovery; this class retains only a process-local view for synchronous C
 /// callbacks. It opens no repository and starts no discovery or retry engine.
 class NoteSyncWindowsReceiver {
   NoteSyncWindowsReceiver({
+    NoteSyncInboundTurns? inboundTurns,
     required this.sdk,
     required this.store,
     required this.center,
@@ -206,7 +228,8 @@ class NoteSyncWindowsReceiver {
     this.onVerified,
     this.onListenerTurn,
     this.admitNextStep,
-  });
+  }) : _turns = inboundTurns ?? NoteSyncInboundTurns();
+  final NoteSyncInboundTurns _turns;
   final GlobalSendNative sdk;
   final NativeBatchStore store;
   final NativeCenterClient center;
@@ -264,11 +287,21 @@ class NoteSyncWindowsReceiver {
 
   String _address(NoteSyncCommitKey key) => jsonEncode(key.lookupAddress);
 
-  Future<NativeBatchBusinessReceipt?> apply(String source, String batch) {
-    final inbox = androidTransport;
-    return inbox == null
-        ? _apply(source, batch)
-        : inbox.withReceivesPaused(() => _apply(source, batch));
+  Future<NativeBatchBusinessReceipt?> apply(String source, String batch) async {
+    final confirmed = await _turns.run(source, batch, () {
+      final inbox = androidTransport;
+      return inbox == null
+          ? _apply(source, batch)
+          : inbox.withReceivesPaused(() => _apply(source, batch));
+    });
+    if (confirmed != null && confirmed.key.businessEpoch == _proofEpoch) {
+      final key = noteSyncCommitKey(confirmed.key);
+      _proofs[_address(key)] = NoteSyncCommitReceipt(
+        key: key,
+        receipt: confirmed.receipt,
+      );
+    }
+    return confirmed;
   }
 
   Future<NativeBatchBusinessReceipt?> _apply(
@@ -313,7 +346,6 @@ class NoteSyncWindowsReceiver {
         key: noteSyncCommitKey(confirmed.key),
         receipt: confirmed.receipt,
       );
-      _proofs[_address(actual.key)] = actual;
       if (sdk.supportsContentHolds) {
         final proof = jsonDecode(utf8.decode(actual.receipt)) as Map;
         final conflict =
@@ -584,7 +616,7 @@ class NoteSyncWindowsReceiver {
       return const [];
     }
     if (!bridge.canReceiveBinding(bindingId)) {
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await bridge.waitForReceiveTurn();
       return const [];
     }
     final pending = <(String, String)>{};

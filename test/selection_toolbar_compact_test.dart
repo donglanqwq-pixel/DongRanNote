@@ -125,7 +125,12 @@ void main() {
           canvas.editor.selectIds(['ink-0']);
           await tester.pumpAndSettle();
           expect(find.byTooltip('排列与对齐').hitTestable(), findsNothing);
+          if (width == 390) {
+            await tester.drag(bar, const Offset(-120, 0));
+            await tester.pumpAndSettle();
+          }
           expect(find.byTooltip('对象属性').hitTestable(), findsOneWidget);
+          expect(find.byTooltip('排列与对齐').hitTestable(), findsNothing);
           expect(tester.takeException(), isNull);
         } finally {
           await tester.pumpWidget(const SizedBox());

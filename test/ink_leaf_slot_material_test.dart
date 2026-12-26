@@ -96,9 +96,11 @@ void main() {
                 numChannels: 4,
                 order: img.ChannelOrder.rgba,
               );
-              await File(
+              final outputFile = File(
                 'artifacts/reports/verification/leaf-slot-motion-20261123/leaf-${kind.name}-v$version.jpg',
-              ).writeAsBytes(img.encodeJpg(bitmap, quality: 84));
+              );
+              await outputFile.parent.create(recursive: true);
+              await outputFile.writeAsBytes(img.encodeJpg(bitmap, quality: 84));
             }
             image.dispose();
             picture.dispose();

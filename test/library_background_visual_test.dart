@@ -231,25 +231,10 @@ void main() {
             of: routeWallpaper,
             matching: find.byKey(const ValueKey('library-background-current')),
           );
-          for (
-            var i = 0;
-            i < 100 &&
-                find
-                    .descendant(of: settingsImage, matching: find.byType(Image))
-                    .evaluate()
-                    .isEmpty;
-            i++
-          ) {
-            await tester.runAsync(
-              () => Future<void>.delayed(const Duration(milliseconds: 5)),
-            );
-            await tester.pump(const Duration(milliseconds: 30));
-          }
-          await tester.pumpAndSettle();
-          expect(
+          final settingsWallpaper = tester.widget<Image>(
             find.descendant(of: settingsImage, matching: find.byType(Image)),
-            findsOneWidget,
           );
+          expect(settingsWallpaper.image, equals(wallpaper.image));
           final back = find.byTooltip('返回');
           final palette = find.byTooltip('主题色');
           expect(tester.getTopLeft(back).dy, greaterThanOrEqualTo(24));

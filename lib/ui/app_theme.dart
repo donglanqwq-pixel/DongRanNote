@@ -64,6 +64,10 @@ Color _contrast(Color background) => background.computeLuminance() > 0.179
     ? const Color(0xff000000)
     : const Color(0xffffffff);
 
+Color noteSurfaceColor(Brightness brightness) => brightness == Brightness.dark
+    ? const Color(0xff17181c)
+    : const Color(0xfffbfaf6);
+
 ThemeData buildNoteTheme(Brightness brightness, {Object? seed}) {
   final selected = parseThemeSeed(seed);
   final dark = brightness == Brightness.dark;
@@ -75,7 +79,7 @@ ThemeData buildNoteTheme(Brightness brightness, {Object? seed}) {
     dark ? 0.22 : 0.93,
     saturationScale: 0.18,
   );
-  final surface = dark ? const Color(0xff17181c) : const Color(0xfffbfaf6);
+  final surface = noteSurfaceColor(brightness);
   final text = dark ? const Color(0xffe8e8ec) : const Color(0xff2a2b31);
   final scheme =
       ColorScheme.fromSeed(

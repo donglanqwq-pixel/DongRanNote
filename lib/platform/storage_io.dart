@@ -395,11 +395,20 @@ class FileKeyValueStore
           final group = jobs[cursor++];
           final cached = packs?.remove(group.key);
           if (cached != null) packs![group.key] = cached;
-          if ((group.value.length == 1 && cached == null) ||
-              !group.value.any((k) => _index[k]!.length != 64)) {
-            for (final key in group.value) {
-              result[key] = await _readPinned(key);
+          if (!group.value.any((k) => _index[k]!.length != 64)) {
+            // Aliases share immutable bytes and the same verified digest, but
+            // callers still own each returned value independently.
+            final first = group.value.first;
+            final bytes = (await _readPinned(first))!;
+            result[first] = bytes;
+            for (final key in group.value.skip(1)) {
+              result[key] = Uint8List.fromList(bytes);
             }
+            continue;
+          }
+          if (group.value.length == 1 && cached == null) {
+            final key = group.value.single;
+            result[key] = await _readPinned(key);
             continue;
           }
           final Uint8List data;

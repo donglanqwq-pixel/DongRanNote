@@ -10,14 +10,12 @@ import 'package:lightweight_notes/core/interaction.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/tool_properties.dart';
 
+import 'support/font_fixtures.dart';
+
 void main() {
   setUpAll(() async {
     final font = FontLoader('PanelVerification')
-      ..addFont(
-        File('C:/Windows/Fonts/msyh.ttc')
-            .readAsBytes()
-            .then((b) => b.buffer.asByteData()),
-      );
+      ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'));
     await font.load();
     final icons = FontLoader('packages/lucide_icons_flutter/Lucide')
       ..addFont(

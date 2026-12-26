@@ -321,7 +321,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(editor.page.id, selectedBeforeMenu);
-        expect(find.text('复制当前页'), findsOneWidget);
+        expect(find.text('复制第 1 页'), findsOneWidget);
         expect(find.text('添加书签'), findsNothing);
         expect(find.text('纸张与尺寸'), findsNothing);
         await shot('page-actions');

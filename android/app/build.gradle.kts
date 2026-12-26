@@ -53,7 +53,7 @@ android {
 
     packaging {
         jniLibs {
-            // Directly distributed APKs have a 20 MB budget. Compress the
+            // Directly distributed APKs have a 25 MB budget. Compress the
             // Flutter/PDFium libraries in the APK; Android extracts them at install.
             useLegacyPackaging = true
         }

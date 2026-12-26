@@ -185,7 +185,16 @@ class NoteLibrarySyncMessage {
 
   static NoteLibrarySyncMessage decode(Uint8List bytes) {
     try {
-      final json = decodeJsonMap(bytes);
+      return fromJson(decodeJsonMap(bytes));
+    } on FormatException {
+      rethrow;
+    } on Object catch (error) {
+      throw FormatException('资料库同步消息格式无效：$error');
+    }
+  }
+
+  static NoteLibrarySyncMessage fromJson(Map<String, dynamic> json) {
+    try {
       _exactFields(json, const {'format', 'schemaVersion', 'transactions'});
       if (json['format'] != 'dongrannote.library-sync' ||
           json['schemaVersion'] is! int ||

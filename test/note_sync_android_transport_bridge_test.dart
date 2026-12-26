@@ -13,34 +13,37 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-  test('default startup asks Android for a network with a map payload', () async {
-    final bridge = NoteSyncAndroidTransportBridge();
-    final modes = <NativeSyncMode>[];
-    var androidNetwork = 0;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'mobileNetwork');
-      // Kotlin wraps all ordinary requests in NotesSyncTransportValues.
-      if (call.arguments is! Map) {
-        throw PlatformException(code: 'invalid_arguments');
-      }
-      expect(call.arguments, isEmpty);
-      return androidNetwork;
-    });
+  test(
+    'default startup asks Android for a network with a map payload',
+    () async {
+      final bridge = NoteSyncAndroidTransportBridge();
+      final modes = <NativeSyncMode>[];
+      var androidNetwork = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'mobileNetwork');
+        // Kotlin wraps all ordinary requests in NotesSyncTransportValues.
+        if (call.arguments is! Map) {
+          throw PlatformException(code: 'invalid_arguments');
+        }
+        expect(call.arguments, isEmpty);
+        return androidNetwork;
+      });
 
-    expect(
-      bridge.mobile.updateNetwork(await bridge.mobileNetwork(), modes.add),
-      isTrue,
-    );
-    expect(bridge.mobile.allowDirect, isTrue);
-    androidNetwork = 0x100000001;
-    expect(
-      bridge.mobile.updateNetwork(await bridge.mobileNetwork(), modes.add),
-      isTrue,
-    );
-    expect(bridge.mobile.allowDirect, isFalse);
-    expect(bridge.mobile.permittedNetwork, androidNetwork);
-    expect(modes, [NativeSyncMode.auto, NativeSyncMode.paused]);
-  });
+      expect(
+        bridge.mobile.updateNetwork(await bridge.mobileNetwork(), modes.add),
+        isTrue,
+      );
+      expect(bridge.mobile.allowDirect, isTrue);
+      androidNetwork = 0x100000001;
+      expect(
+        bridge.mobile.updateNetwork(await bridge.mobileNetwork(), modes.add),
+        isTrue,
+      );
+      expect(bridge.mobile.allowDirect, isFalse);
+      expect(bridge.mobile.permittedNetwork, androidNetwork);
+      expect(modes, [NativeSyncMode.auto, NativeSyncMode.paused]);
+    },
+  );
 
   test('cellular sync grants only the tapped queue and one receipt sweep', () {
     final policy = NoteMobileSyncPolicy();
@@ -192,6 +195,59 @@ void main() {
       expect(report.moreToScan, isTrue);
     },
   );
+
+  test('file dispatch forwards exact request while sync is in flight without changing mode', () async {
+    const work = (centerId: 9007199254740993, storeId: 9007199254740995);
+    final sync = Completer<Map<String, Object>>();
+    final calls = <MethodCall>[];
+    final wire = <String, Object>{
+      'attempted': true,
+      'transportStatus': 6,
+      'peerStatus': 12,
+      'directoryCacheStatus': 17,
+      'retryAfterMs': 321,
+      'waitingAuthorization': 2,
+      'waitingRecovery': 3,
+      'unplanned': 4,
+      'moreToScan': true,
+    };
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'pump') return sync.future;
+      expect(call.method, 'pumpFile');
+      return wire;
+    });
+    final bridge = NoteSyncAndroidTransportBridge();
+    final modes = <NativeSyncMode>[];
+    bridge.mobile.updateNetwork(71, modes.add);
+    bridge.mobile.beginManual(['original-sync'], modes.add);
+    final round = bridge.mobile.round;
+    final pendingSync = bridge.pump(work, 'group', 53180);
+    final report = await bridge.pumpFile(work, 'group', 53180, 'original-file');
+    expect(sync.isCompleted, isFalse);
+    expect(calls.map((call) => call.method), ['pump', 'pumpFile']);
+    expect(calls.last.arguments, {
+      'centerId': work.centerId,
+      'storeId': work.storeId,
+      'groupId': 'group',
+      'attachmentPort': 53180,
+      'requestId': 'original-file',
+    });
+    expect(report.attempted, isTrue);
+    expect(report.transportStatus, 6);
+    expect(report.peerStatus, 12);
+    expect(report.directoryCacheStatus, 17);
+    expect(report.retryAfterMs, 321);
+    expect(report.waitingAuthorization, 2);
+    expect(report.waitingRecovery, 3);
+    expect(report.unplanned, 4);
+    expect(report.moreToScan, isTrue);
+    expect(bridge.mobile.round, round);
+    expect(bridge.mobile.allowsBatch('original-sync'), isTrue);
+    expect(modes, [NativeSyncMode.paused, NativeSyncMode.current]);
+    sync.complete(wire);
+    await pendingSync;
+  });
 
   test(
     'serve retains partial received work, download jobs and native error',
@@ -368,6 +424,58 @@ void main() {
       );
       await bridge.serve(bindingId: 2, epoch: 'epoch', proofs: []);
       expect(calls, [2]);
+    },
+  );
+
+  test(
+    'file scopes update independently of an accepting attachment listener',
+    () async {
+      final listener = Completer<void>();
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        if (call.method == 'serveAttachment') await listener.future;
+        return null;
+      });
+      final bridge = NoteSyncAndroidTransportBridge();
+      final file = <String, Object?>{
+        'spaceId': nativeFileInboxSpace,
+        'batchId': 'file',
+      };
+      final sync = <String, Object?>{'spaceId': 'library', 'batchId': 'sync'};
+      bridge.mobile.updateNetwork(71, (_) {});
+      bridge.mobile.beginManual(['sync'], (_) {});
+      final serving = bridge.serveAttachment(7, [file, sync]);
+      await bridge.updateFileScopes(7, [file, sync]);
+      await bridge.updateFileScopes(7, []);
+      await bridge.updateFileScopes(8, [file]);
+      expect(listener.isCompleted, isFalse);
+      expect((calls.first.arguments as Map)['allowed'], [sync]);
+      expect(
+        calls.skip(1).map((call) => call.method),
+        everyElement('updateFileScopes'),
+      );
+      expect(calls[1].arguments, {
+        'bindingId': 7,
+        'revision': 1,
+        'allowed': [file],
+      });
+      expect(calls[2].arguments, {
+        'bindingId': 7,
+        'revision': 2,
+        'allowed': [],
+      });
+      expect(calls[3].arguments, {
+        'bindingId': 8,
+        'revision': 3,
+        'allowed': [file],
+      });
+      listener.complete();
+      await serving;
+      bridge.retireReceiveBinding(7);
+      expect(() => bridge.updateFileScopes(7, [file]), throwsStateError);
+      await bridge.close();
+      await expectLater(bridge.updateFileScopes(8, [file]), throwsStateError);
     },
   );
 

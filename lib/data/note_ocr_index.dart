@@ -111,6 +111,16 @@ class NoteOcrIndex {
   Future<bool> available() async =>
       (await (_capabilities ??= system.capabilities())).available;
 
+  static bool _recognizable(NoteObject object) =>
+      object.type == ObjectType.ink || object.type == ObjectType.image;
+
+  static bool _includeBackground(NotePage page, bool hasPdfText) =>
+      page.background.kind == BackgroundKind.image ||
+      (page.background.kind == BackgroundKind.pdf && !hasPdfText);
+
+  static bool hasSource(NotePage page, {required bool hasPdfText}) =>
+      _includeBackground(page, hasPdfText) || page.objects.any(_recognizable);
+
   Future<NoteOcrText?> read(
     NotePage page, {
     required bool hasPdfText,
@@ -118,12 +128,8 @@ class NoteOcrIndex {
     String? committedKey,
     String? committedVersion,
   }) async {
-    final objects = page.objects
-        .where((o) => o.type == ObjectType.ink || o.type == ObjectType.image)
-        .toList();
-    final sourceBackground =
-        page.background.kind == BackgroundKind.image ||
-        (page.background.kind == BackgroundKind.pdf && !hasPdfText);
+    final objects = page.objects.where(_recognizable).toList();
+    final sourceBackground = _includeBackground(page, hasPdfText);
     if (objects.isEmpty && !sourceBackground) return null;
     final epoch = repository.restoreEpoch;
     final assetIds = <String>{
@@ -133,13 +139,13 @@ class NoteOcrIndex {
         if (object.assetId != null) object.assetId!,
     }.toList()..sort();
     final assets = {
-      for (final id in assetIds) id: repository.assets[id]?.sha256,
+      for (final id in assetIds) id: repository.asset(id)?.sha256,
     };
     bool current() =>
         shouldContinue() &&
         repository.restoreEpoch == epoch &&
         assets.entries.every(
-          (e) => repository.assets[e.key]?.sha256 == e.value,
+          (e) => repository.asset(e.key)?.sha256 == e.value,
         );
     if (!current()) return null;
     final capabilities = await (_capabilities ??= system.capabilities());

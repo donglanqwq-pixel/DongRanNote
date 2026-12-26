@@ -1,41 +1,41 @@
 [
   {
-    "license": "curl",
-    "marker": "CMakeLists.txt",
-    "archive": "curl-8.23.0.tar.xz",
-    "url": "https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.xz",
-    "path": "src/curl-8.23.0",
     "version": "8.23.0",
-    "name": "curl"
+    "url": "https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.xz",
+    "license": "curl",
+    "name": "curl",
+    "archive": "curl-8.23.0.tar.xz",
+    "path": "src/curl-8.23.0",
+    "marker": "CMakeLists.txt"
   },
   {
-    "license": "Apache-2.0 (selected from dual license)",
-    "marker": "CMakeLists.txt",
-    "archive": "mbedtls-4.1.2.tar.bz2",
-    "url": "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2",
-    "path": "src/mbedtls-release",
     "version": "4.1.2",
-    "name": "mbedtls"
+    "url": "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2",
+    "license": "Apache-2.0 (selected from dual license)",
+    "name": "mbedtls",
+    "archive": "mbedtls-4.1.2.tar.bz2",
+    "path": "src/mbedtls-release",
+    "marker": "CMakeLists.txt"
   },
   {
-    "marker": "CMakeLists.txt",
     "commit": "6315e1554bc28fddeb1d8ef7646fc06a5da6aa8e",
+    "archive": "tf-psa-crypto.tar.gz",
+    "license": "Apache-2.0 (selected from dual license)",
     "version": "1.1.2",
+    "containedIn": "mbedtls-4.1.2.tar.bz2",
     "url": "https://api.github.com/repos/Mbed-TLS/TF-PSA-Crypto/tarball/6315e1554bc28fddeb1d8ef7646fc06a5da6aa8e",
     "name": "tf-psa-crypto",
     "path": "src/mbedtls-release/tf-psa-crypto",
-    "archive": "tf-psa-crypto.tar.gz",
-    "license": "Apache-2.0 (selected from dual license)",
-    "containedIn": "mbedtls-4.1.2.tar.bz2"
+    "marker": "CMakeLists.txt"
   },
   {
-    "name": "mbedtls-framework",
-    "commit": "ced31491c5ec907a6be533512f19dc1779230ac1",
+    "containedIn": "mbedtls-4.1.2.tar.bz2",
     "marker": "CMakeLists.txt",
     "path": "src/mbedtls-release/framework",
+    "name": "mbedtls-framework",
     "url": "https://api.github.com/repos/Mbed-TLS/mbedtls-framework/tarball/ced31491c5ec907a6be533512f19dc1779230ac1",
-    "archive": "framework.tar.gz",
     "license": "Apache-2.0 (selected from dual license)",
-    "containedIn": "mbedtls-4.1.2.tar.bz2"
+    "commit": "ced31491c5ec907a6be533512f19dc1779230ac1",
+    "archive": "framework.tar.gz"
   }
 ]

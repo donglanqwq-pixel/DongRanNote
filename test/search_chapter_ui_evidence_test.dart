@@ -17,6 +17,7 @@ import 'package:lightweight_notes/ui/note_search_results.dart';
 import 'package:lightweight_notes/ui/search_highlight.dart';
 
 import 'support/font_fixtures.dart';
+import 'support/host_pdfium.dart';
 
 const renderOnly = bool.fromEnvironment('RENDER_ONLY');
 
@@ -101,8 +102,7 @@ void registerSearchChapterTests({
     if (existingPdfWidth != null) {
       await Directory('build/test_pdf_cache').create(recursive: true);
       Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-      final pdfium = File('build/native_assets/windows/pdfium.dll');
-      if (pdfium.existsSync()) Pdfrx.pdfiumModulePath = pdfium.absolute.path;
+      useHostPdfium();
       await pdfrxFlutterInitialize();
     }
     for (final family in ['NotoSansSC', 'sans-serif']) {

@@ -783,6 +783,47 @@ void main() {
     },
   );
 
+  testWidgets('device management separates new changes from queued work', (
+    tester,
+  ) async {
+    final pending = NoteSyncPendingTarget(
+      target: device,
+      session: Object(),
+      queuedCount: 2,
+      queuedBatchIds: const ['first', 'second'],
+    );
+    final controller = FakeSyncController()
+      ..registered = true
+      ..targets = [device]
+      ..pendingTargets = [pending];
+    await open(tester, controller);
+    Future<void> press(String label) async {
+      final button = find.text(label);
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await press('管理');
+    await press('取消待发');
+    expect(find.text('停止后续发送？'), findsOneWidget);
+    expect(
+      find.textContaining('「${controller.labelFor(device)}」'),
+      findsOneWidget,
+    );
+    await press('取消');
+    expect(controller.targets, [device]);
+    expect(controller.cancellations, isEmpty);
+    await press('取消待发');
+    await press('确认停发');
+    expect(controller.targets, isEmpty);
+    expect(controller.cancellations, isEmpty);
+    expect(find.text('取消 2 项待发？'), findsOneWidget);
+    await press('停止发送');
+    expect(controller.cancellations, [pending]);
+  });
+
   testWidgets(
     'only a deselected destination can cancel the tasks in its confirmation',
     (tester) async {
@@ -905,7 +946,7 @@ void main() {
       expect(controller.approvedRelay, isNull);
       expect(tester.widget<Text>(label).data, device.name);
       expect(find.text('批次 23'), findsOneWidget);
-      expect(find.text('需要中继'), findsOneWidget);
+      expect(find.text('等待直连'), findsOneWidget);
       await tester.tap(relay);
       await tester.pumpAndSettle();
       expect(controller.approvedRelay, next);
@@ -1198,7 +1239,7 @@ void main() {
         );
         if (layout != 'phone-large') {
           expect(
-            tester.getCenter(find.text('需要中继').last).dy,
+            tester.getCenter(find.text('等待直连').last).dy,
             closeTo(
               tester.getCenter(find.byKey(const ValueKey('note-sync-now'))).dy,
               1,

@@ -42,6 +42,7 @@ REQUIRED_EXPORTS = (
     'gs_batch_listener_close_apple', 'gs_batch_dispatch_pump_apple',
     'gs_batch_dispatch_pump_apple_restricted_relay', 'gs_batch_sync_relay',
     'gs_batch_sync_relay_details',
+    'gs_batch_dispatch_pump_file_apple',
     'gs_batch_dispatch_set_authorization_revalidation',
     'gs_center_revoke_batch_write_grant',
     'gs_center_poll_relay_files_signed', 'gs_batch_stop_relay_file_polls',
@@ -87,9 +88,9 @@ def validate_bundle(bundle):
         if missing:
             raise ValueError(f'Incomplete Apple SDK: {sorted(missing)}')
         header = archive.read(f'{CORE}/include/globalsend/gs.h')
-        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x0001007e\)',
+        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x00010080\)',
                          header, re.IGNORECASE):
-            raise ValueError('Expected Apple SDK ABI 1.126')
+            raise ValueError('Expected Apple SDK ABI 1.128')
         if archive.testzip() is not None:
             raise ValueError('Corrupt Apple SDK source')
 
@@ -278,7 +279,7 @@ def main():
     output = PROJECT / 'build/apple-sync'
     if args.check_bundle:
         validate_bundle(PROJECT / BUNDLED_SOURCE)
-        print('Bundled Apple SDK ABI 1.126 source and HTTPS dependencies verified')
+        print('Bundled Apple SDK ABI 1.128 source and HTTPS dependencies verified')
         return
     if args.xcode:
         output.mkdir(parents=True, exist_ok=True)

@@ -99,12 +99,10 @@ void main() {
               .any((o) => o.id == 'unsaved'),
           isFalse,
         );
-        final beforeViewport = canvas.viewport.snapshot;
         final canvasState = tester.state<NoteCanvasState>(
           find.byType(NoteCanvas),
         );
         final viewCenter = canvasState.viewportSize.center(Offset.zero);
-        final beforeAnchor = canvasState.screenToPage(viewCenter);
         final reached = Completer<void>(), release = Completer<void>();
         var savedLocalAtApply = false;
         final pending = NoteSyncEditorGuard.forRepository(repo)
@@ -170,7 +168,7 @@ void main() {
         }
         expect(reached.isCompleted, isTrue);
         expect(savedLocalAtApply, isTrue);
-        expect(find.text('同步中…'), findsOneWidget);
+        expect(find.text('同步中…'), findsNothing);
         Future<void> capture(String stage) async {
           await tester.pump(const Duration(milliseconds: 400));
           await tester.runAsync(() async {
@@ -182,7 +180,7 @@ void main() {
               format: ui.ImageByteFormat.png,
             ))!.buffer.asUint8List();
             final file = File(
-              'artifacts/reports/verification/note-sync-editor/$tag-$stage.png',
+              'artifacts/reports/verification/note-sync-editor62/$tag-$stage.png',
             );
             await file.parent.create(recursive: true);
             await file.writeAsBytes(bytes);
@@ -191,6 +189,31 @@ void main() {
         }
 
         await capture('applying');
+        if (dark) {
+          // Navigate while the incoming snapshot is being prepared. The
+          // reload must retain the new viewport, not the one at sync start.
+          final initialScale = canvas.viewport.scale;
+          final center = tester.getCenter(find.byType(NoteCanvas));
+          final left = await tester.startGesture(
+            center - const Offset(60, 0),
+            pointer: 31,
+          );
+          final right = await tester.startGesture(
+            center + const Offset(60, 0),
+            pointer: 32,
+          );
+          for (var i = 1; i <= 6; i++) {
+            await left.moveBy(const Offset(-4, 3));
+            await right.moveBy(const Offset(4, 3));
+            await tester.pump(const Duration(milliseconds: 16));
+          }
+          await left.up();
+          await right.up();
+          await tester.pumpAndSettle();
+          expect(canvas.viewport.scale, greaterThan(initialScale));
+        }
+        final beforeViewport = canvas.viewport.snapshot;
+        final beforeAnchor = canvasState.screenToPage(viewCenter);
         final editorFocus = tester
             .widgetList<Focus>(find.byType(Focus))
             .singleWhere(
@@ -199,32 +222,12 @@ void main() {
             .focusNode!;
         editorFocus.requestFocus();
         await tester.pump();
-        final blockedRevision = editor.committedRevision;
-        editor.selectIds(['unsaved']);
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.delete);
-        FocusManager.instance.rootScope.requestScopeFocus();
-        await tester.pump();
-        expect(
-          FocusManager.instance.primaryFocus,
-          FocusManager.instance.rootScope,
-        );
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.delete);
-        final revisionWhileBlocked = editor.committedRevision;
         var closed = false;
         final closing = appCloseGuards.prepareToClose().then(
           (_) => closed = true,
         );
         await tester.pump(const Duration(milliseconds: 80));
         expect(closed, isFalse);
-        final beforeObjects = editor.page.objects.length;
-        await tester.dragFrom(Offset(width * .7, 480), const Offset(30, 50));
-        expect(editor.page.objects.length, beforeObjects);
         release.complete();
         await tester.pumpAndSettle();
         await pending;
@@ -233,7 +236,6 @@ void main() {
         }
         expect(closed, isTrue);
         await closing;
-        expect(revisionWhileBlocked, blockedRevision);
         await tester.pumpAndSettle();
         expect(find.text('同步中…'), findsNothing);
         expect(editor.notebook.title, '远端已应用');
@@ -392,5 +394,158 @@ void main() {
         await repo.close();
       });
     }
+  }
+  for (final deleteNote in [false, true]) {
+    testWidgets(
+      'preparing sync preserves live stylus input delete=$deleteNote',
+      (tester) async {
+        tester.view.physicalSize = const Size(1180, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final store = MemoryKeyValueStore();
+        final repo = await LibraryRepository.open(store: store);
+        await repo.saveNotebook(
+          Notebook(
+            id: 'note',
+            title: '同步竞争',
+            pages: [NotePage(id: 'page')],
+          ),
+        );
+        await tester.pumpWidget(NotesApp(repository: repo));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('同步竞争'));
+        await tester.pumpAndSettle();
+        final editor = tester
+            .widget<NoteCanvas>(find.byType(NoteCanvas))
+            .editor;
+        final reached = Completer<void>(), release = Completer<void>();
+        final key = NoteSyncCommitKey(
+          applicationId: 'note',
+          spaceId: 'space',
+          replicaId: 'receiver',
+          businessEpoch: await repo.syncBusinessEpoch(),
+          sourceReplicaId: 'sender',
+          batchId: 'race-$deleteNote',
+          contentDigest: Uint8List(32),
+        );
+        Object? failure;
+        var attemptedCommit = false;
+        final pending = NoteSyncEditorGuard.forRepository(repo)
+            .withSavedEditor('note', () async {
+              final read = (await repo.readCommittedSyncNote(
+                'note',
+                shouldContinue: () => true,
+              ))!;
+              reached.complete();
+              await release.future;
+              attemptedCommit = true;
+              await repo.commitSyncApplication(
+                noteId: 'note',
+                result: NoteSyncCommitReceipt(
+                  key: key,
+                  receipt: Uint8List.fromList([3]),
+                ),
+                expectedRestoreEpoch: repo.restoreEpoch,
+                localRead: read,
+                deleteNote: deleteNote,
+                snapshot: deleteNote
+                    ? null
+                    : LibrarySnapshot(
+                        notebooks: [read.notebook],
+                        folders: const [],
+                        settings: const {},
+                        assets: const {},
+                        assetBytes: const {},
+                      ),
+                syncRecords: const {},
+              );
+            })
+            .then<void>((_) {}, onError: (Object error) => failure = error);
+        for (var i = 0; i < 80 && !reached.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        expect(reached.isCompleted, isTrue);
+        expect(find.text('同步中…'), findsNothing);
+        final firstStroke = await tester.startGesture(
+          const Offset(740, 440),
+          kind: ui.PointerDeviceKind.stylus,
+        );
+        await firstStroke.moveBy(const Offset(30, 20));
+        await firstStroke.up();
+        await tester.pumpAndSettle();
+        expect(
+          editor.page.objects.where((o) => o.type == ObjectType.ink),
+          hasLength(1),
+        );
+        final firstStrokeId = editor.page.objects.single.id;
+        final editorFocus = tester
+            .widgetList<Focus>(find.byType(Focus))
+            .singleWhere(
+              (focus) => focus.focusNode?.debugLabel == 'Editor shortcuts',
+            )
+            .focusNode!;
+        editorFocus.requestFocus();
+        await tester.pump();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        expect(editor.page.objects.any((o) => o.id == firstStrokeId), isFalse);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        expect(editor.page.objects.any((o) => o.id == firstStrokeId), isTrue);
+        final stroke = await tester.startGesture(
+          const Offset(800, 480),
+          kind: ui.PointerDeviceKind.stylus,
+        );
+        await stroke.moveBy(const Offset(20, 30));
+        await tester.pump();
+        release.complete();
+        await tester.pumpAndSettle();
+        await pending;
+        expect(attemptedCommit, isTrue);
+        expect(
+          failure,
+          anyOf(
+            isA<NoteSyncEditorBusyException>(),
+            isA<StoreConflictException>(),
+          ),
+        );
+        expect(await repo.lookupSyncApplication(key), isNull);
+        expect(repo.catalogEntry('note'), isNotNull);
+        await stroke.moveBy(const Offset(20, -10));
+        await stroke.up();
+        await tester.pumpAndSettle();
+        final ink = editor.page.objects
+            .where((o) => o.type == ObjectType.ink)
+            .toList();
+        expect(ink, hasLength(2));
+        final strokeIds = ink.map((o) => o.id).toSet();
+        expect(strokeIds, contains(firstStrokeId));
+        final saving = NoteSyncEditorGuard.forRepository(repo)
+            .withSavedEditor('note', () async {});
+        await tester.pumpAndSettle();
+        await saving;
+        expect(await repo.lookupSyncApplication(key), isNull);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+        await repo.close();
+        final reopened = await LibraryRepository.open(store: store);
+        final persisted = await reopened.loadNotebook('note');
+        expect(
+          persisted.pages.first.objects.map((o) => o.id),
+          containsAll(strokeIds),
+        );
+        expect(
+          persisted.pages.first.objects.where((o) => o.type == ObjectType.ink),
+          hasLength(2),
+        );
+        expect(await reopened.lookupSyncApplication(key), isNull);
+        await reopened.close();
+        expect(tester.takeException(), isNull);
+      },
+    );
   }
 }

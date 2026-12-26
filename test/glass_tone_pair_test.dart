@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +31,17 @@ Color _expectedTone(Color color, double progress, Brightness brightness) {
   );
 }
 
+// The finishing Gaussian removes coarse reconstruction while preserving sigma².
+ui.ImageFilter expectedGlassBlur(double sigma) {
+  ui.ImageFilter pass(double value) =>
+      ui.ImageFilter.blur(sigmaX: value, sigmaY: value);
+  if (sigma <= 12) return pass(sigma);
+  final finish = ((sigma - 12) / 4).clamp(0.0, 4.0);
+  final primary = math.sqrt(sigma * sigma - finish * finish);
+  expect(primary * primary + finish * finish, closeTo(sigma * sigma, 1e-9));
+  return ui.ImageFilter.compose(outer: pass(finish), inner: pass(primary));
+}
+
 ui.ImageFilter _expectedFilter(
   double progress,
   double sigma,
@@ -51,7 +63,7 @@ ui.ImageFilter _expectedFilter(
       1,
       0,
     ]),
-    inner: ui.ImageFilter.blur(sigmaX: sigma * t, sigmaY: sigma * t),
+    inner: expectedGlassBlur(sigma * t),
   );
 }
 
@@ -82,7 +94,7 @@ void main() {
     test(
       'paired filter composes tone outside sigma times progress $brightness',
       () {
-        for (final sigma in [0.0, 12.0, 30.0]) {
+        for (final sigma in [0.0, 12.0, 12.01, 28.0, 30.0, 60.0]) {
           for (final progress in [-1.0, 0.0, .25, .5, .75, 1.0, 2.0]) {
             expect(
               NoteGlassSurface.filterFor(
@@ -94,10 +106,7 @@ void main() {
             );
             expect(
               NoteGlassSurface.blurFor(progress),
-              ui.ImageFilter.blur(
-                sigmaX: 30 * progress.clamp(0.0, 1.0),
-                sigmaY: 30 * progress.clamp(0.0, 1.0),
-              ),
+              expectedGlassBlur(30 * progress.clamp(0.0, 1.0)),
             );
           }
         }

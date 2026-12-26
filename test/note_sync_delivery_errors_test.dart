@@ -38,6 +38,23 @@ NoteSyncInboundResult _applied(String source, String batch) =>
     );
 
 void main() {
+  test('Apple rebinds a stuck listener, not individual failed transfers', () {
+    final health = AppleListenerHealth();
+    for (final reset in [
+      NativeCallStatus.ok,
+      NativeCallStatus.tlsError,
+      NativeCallStatus.protocolError,
+      NativeCallStatus.deadlineExceeded,
+    ]) {
+      expect(health.needsRebind(NativeCallStatus.networkError), isFalse);
+      expect(health.needsRebind(NativeCallStatus.networkError), isFalse);
+      expect(health.needsRebind(reset), isFalse);
+    }
+    expect(health.needsRebind(NativeCallStatus.networkError), isFalse);
+    expect(health.needsRebind(NativeCallStatus.networkError), isFalse);
+    expect(health.needsRebind(NativeCallStatus.networkError), isTrue);
+  });
+
   const queued = NativeBatchStage.queued;
   const a = ('notes', 'a', queued);
   const b = ('notes', 'b', queued);

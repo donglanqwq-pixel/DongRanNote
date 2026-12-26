@@ -11,15 +11,14 @@ import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/export_service.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
+import 'support/host_pdfium.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
     await Directory('build/test_pdf_cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-        .absolute
-        .path;
+    useHostPdfium();
   });
   test('PDF export applies optional lightness while retaining photos, vectors and source bytes', () async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());

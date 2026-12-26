@@ -1,7 +1,7 @@
 name: lightweight_notes
 description: Local-first handwriting notebook for iPad, with a cloud-verifiable Flutter web build.
 publish_to: none
-version: 0.4.2+45
+version: 0.4.2+70
 environment:
   sdk: '>=3.13.0 <4.0.0'
   flutter: '>=3.47.0'

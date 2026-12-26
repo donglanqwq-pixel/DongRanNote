@@ -331,9 +331,11 @@ void main() {
             final data = await rendered.toByteData(
               format: ui.ImageByteFormat.png,
             );
-            await File(
+            final outputFile = File(
               'artifacts/reports/verification/android-local-enrollment/ui-join-$layout-${brightness.name}.png',
-            ).writeAsBytes(data!.buffer.asUint8List());
+            );
+            await outputFile.parent.create(recursive: true);
+            await outputFile.writeAsBytes(data!.buffer.asUint8List());
           } finally {
             rendered.dispose();
           }

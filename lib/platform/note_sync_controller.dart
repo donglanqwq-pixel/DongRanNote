@@ -9,6 +9,8 @@ import 'note_file_delivery.dart';
 export 'note_sync_local_enrollment.dart';
 export 'note_file_delivery.dart';
 
+const noteSyncDirectEvidenceLifetime = Duration(seconds: 15);
+
 class NoteLoginRequest {
   const NoteLoginRequest(this.id, this.center);
   final String id;
@@ -243,6 +245,12 @@ abstract class NoteSyncController extends ChangeNotifier
     implements NoteFileDeliveryController {
   @override
   bool get supportsFileDelivery => false;
+
+  /// File-capable installations from this session's last completed catalog.
+  List<NoteFileRecipient> get cachedFileRecipients => const [];
+
+  VoidCallback? beginFileSelection() => null;
+
   @override
   Future<List<NoteFileRecipient>> fileRecipients() =>
       Future.error(UnsupportedError('当前平台尚无文件发送入口'));
@@ -290,6 +298,10 @@ abstract class NoteSyncController extends ChangeNotifier
   }) => Future.error(UnsupportedError('当前平台不支持撤销授权'));
   String? get failure;
   List<NoteSyncDevice> get devices;
+
+  /// Live, exact-installation direct receive evidence, never journal recovery.
+  /// Null also covers platforms that cannot identify the live peer.
+  DateTime? lastDirectConnectionFor(NoteSyncDevice device) => null;
   List<NoteSyncDevice> get savedPeers => const [];
   List<NoteSyncDevice> get removedDevices => const [];
   String? aliasFor(NoteSyncDevice device) => null;

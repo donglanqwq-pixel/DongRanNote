@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/note_sync_editor_guard.dart';
+import 'package:lightweight_notes/data/store_contract.dart';
 import 'package:lightweight_notes/platform/native_sync_sdk.dart';
 import 'package:lightweight_notes/platform/note_sync_windows_receiver.dart';
 import 'package:lightweight_notes/platform/note_sync_receiver_execution.dart';
@@ -68,6 +69,31 @@ class ProbeReceiver implements NoteSyncWindowsReceiver {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class BusinessRetryReceiver extends ProbeReceiver {
+  BusinessRetryReceiver(this.applyBatch, {this.batches = const ['batch']});
+
+  final Future<NativeBatchBusinessReceipt?> Function(String batch) applyBatch;
+  final List<String> batches;
+
+  @override
+  Stream<NoteSyncInboundResult> recoverReceived() async* {
+    for (final batch in batches) {
+      yield NoteSyncInboundResult(
+        'source',
+        batch,
+        null,
+        const NoteSyncEditorBusyException(),
+      );
+    }
+  }
+
+  @override
+  Future<NativeBatchBusinessReceipt?> apply(String source, String batch) {
+    applyCalls++;
+    return applyBatch(batch);
+  }
+}
+
 NoteSyncInboundResult appliedResult() => NoteSyncInboundResult(
   'source',
   'applied',
@@ -87,69 +113,216 @@ NoteSyncInboundResult appliedResult() => NoteSyncInboundResult(
 );
 
 void main() {
-  for (final partial in [false, true]) {
-    test('SDK busy resumes the same listener without refresh (partial=$partial)', () async {
-      final applied = appliedResult();
-      final receiver = ProbeReceiver(
-        failServe: true,
-        failure: NativeCallStatus.busy,
-        partialResults: partial ? [applied] : null,
-      );
-      final results = <NoteSyncInboundResult>[];
-      final execution = NoteSyncReceiverExecution(
+  for (final busy in <Object>[
+    const NoteSyncEditorBusyException(),
+    const StoreConflictException(),
+  ]) {
+    test(
+      'slow $busy retries from completion with increasing intervals',
+      () async {
+        final clock = Stopwatch()..start();
+        final starts = <int>[], ends = <int>[];
+        final done = Completer<void>();
+        final receiver = BusinessRetryReceiver((_) async {
+          starts.add(clock.elapsedMilliseconds);
+          await Future<void>.delayed(const Duration(milliseconds: 1100));
+          ends.add(clock.elapsedMilliseconds);
+          if (starts.length == 3) return null;
+          throw busy;
+        });
+        final execution = NoteSyncReceiverExecution(
+          receiver: receiver,
+          knownRevoked: (_) => false,
+          runDownload: (_) async {},
+          onResult: (result) {
+            if (result.error == null) done.complete();
+          },
+          onError: (error, _) => fail('$error'),
+        );
+        try {
+          execution.start();
+          await done.future.timeout(const Duration(seconds: 12));
+          await execution.pauseAtCheckpoint();
+          expect(starts.length, 3);
+          expect(
+            starts.first,
+            lessThan(500),
+            reason: 'retain the first fast retry',
+          );
+          expect(starts[1] - ends[0], greaterThanOrEqualTo(1000));
+          expect(starts[2] - ends[1], greaterThanOrEqualTo(2000));
+        } finally {
+          await execution.close();
+        }
+      },
+    );
+  }
+
+  test('each batch gets its own interval measured after completion', () async {
+    final clock = Stopwatch()..start();
+    final secondStarts = <int>[];
+    var secondEnd = 0;
+    final done = Completer<void>();
+    final receiver = BusinessRetryReceiver((batch) async {
+      if (batch == 'first') {
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+        return null;
+      }
+      secondStarts.add(clock.elapsedMilliseconds);
+      if (secondStarts.length == 2) return null;
+      secondEnd = clock.elapsedMilliseconds;
+      throw const StoreConflictException();
+    }, batches: const ['first', 'second']);
+    final execution = NoteSyncReceiverExecution(
+      receiver: receiver,
+      knownRevoked: (_) => false,
+      runDownload: (_) async {},
+      onResult: (result) {
+        if (result.batchId == 'second' && result.error == null) done.complete();
+      },
+      onError: (error, _) => fail('$error'),
+    );
+    try {
+      execution.start();
+      await done.future.timeout(const Duration(seconds: 5));
+      await execution.pauseAtCheckpoint();
+      expect(secondStarts[1] - secondEnd, greaterThanOrEqualTo(1000));
+      expect(receiver.applyCalls, 3);
+    } finally {
+      await execution.close();
+    }
+  });
+
+  for (final when in ['waiting', 'result', 'in-flight']) {
+    test('real business opportunity bypasses backoff ($when)', () async {
+      final entered = Completer<void>(), release = Completer<void>();
+      final done = Completer<void>(), busyObserved = Completer<void>();
+      late NoteSyncReceiverExecution execution;
+      var requestedAt = 0, retriedAt = 0;
+      final clock = Stopwatch()..start();
+      final receiver = BusinessRetryReceiver((_) async {
+        if (!entered.isCompleted) {
+          entered.complete();
+          await release.future;
+          throw const NoteSyncEditorBusyException();
+        }
+        retriedAt = clock.elapsedMilliseconds;
+        return null;
+      });
+      execution = NoteSyncReceiverExecution(
         receiver: receiver,
         knownRevoked: (_) => false,
         runDownload: (_) async {},
-        onResult: results.add,
-        onError: (error, _) => fail('busy stopped the listener: $error'),
-        onTransferError: (_) => fail('busy reported as a connection failure'),
+        onResult: (result) {
+          if (entered.isCompleted && result.error != null) {
+            busyObserved.complete();
+            if (when == 'result') {
+              requestedAt = clock.elapsedMilliseconds;
+              execution.requestBusinessOpportunity();
+            }
+          }
+          if (result.error == null) done.complete();
+        },
+        onError: (error, _) => fail('$error'),
       );
       try {
         execution.start();
-        await Future<void>.delayed(const Duration(milliseconds: 160));
+        await entered.future.timeout(const Duration(seconds: 2));
+        if (when == 'in-flight') {
+          requestedAt = clock.elapsedMilliseconds;
+          execution.requestBusinessOpportunity();
+        }
+        release.complete();
+        if (when == 'waiting') {
+          await busyObserved.future.timeout(const Duration(seconds: 2));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          requestedAt = clock.elapsedMilliseconds;
+          execution.requestBusinessOpportunity();
+        }
+        await done.future.timeout(const Duration(seconds: 2));
         await execution.pauseAtCheckpoint();
-        expect(receiver.serveCalls, greaterThan(1));
-        expect(results, partial ? [same(applied)] : isEmpty);
-        expect(receiver.applyCalls, 0);
+        expect(receiver.applyCalls, 2);
+        expect(retriedAt - requestedAt, lessThan(500));
       } finally {
+        if (!release.isCompleted) release.complete();
         await execution.close();
       }
     });
   }
 
-  test('persistent SDK busy yields and respects pause, resume and close', () async {
-    final receiver = ProbeReceiver(
-      alwaysFailServe: true,
-      failure: NativeCallStatus.busy,
+  for (final partial in [false, true]) {
+    test(
+      'SDK busy resumes the same listener without refresh (partial=$partial)',
+      () async {
+        final applied = appliedResult();
+        final receiver = ProbeReceiver(
+          failServe: true,
+          failure: NativeCallStatus.busy,
+          partialResults: partial ? [applied] : null,
+        );
+        final results = <NoteSyncInboundResult>[];
+        final execution = NoteSyncReceiverExecution(
+          receiver: receiver,
+          knownRevoked: (_) => false,
+          runDownload: (_) async {},
+          onResult: results.add,
+          onError: (error, _) => fail('busy stopped the listener: $error'),
+          onTransferError: (_) => fail('busy reported as a connection failure'),
+        );
+        try {
+          execution.start();
+          await Future<void>.delayed(const Duration(milliseconds: 160));
+          await execution.pauseAtCheckpoint();
+          expect(receiver.serveCalls, greaterThan(1));
+          expect(results, partial ? [same(applied)] : isEmpty);
+          expect(receiver.applyCalls, 0);
+        } finally {
+          await execution.close();
+        }
+      },
     );
-    final execution = NoteSyncReceiverExecution(
-      receiver: receiver,
-      knownRevoked: (_) => false,
-      runDownload: (_) async {},
-      onResult: (_) => fail('busy created business work'),
-      onError: (error, _) => fail('busy stopped the listener: $error'),
-    );
-    try {
-      execution.start();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      await execution.pauseAtCheckpoint();
-      final pausedAt = receiver.serveCalls;
-      expect(pausedAt, 1, reason: 'busy must not spin an immediate native loop');
-      execution.start();
-      await Future<void>.delayed(const Duration(milliseconds: 70));
-      expect(receiver.serveCalls, pausedAt);
-      execution.resumeFromCheckpoint();
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      await execution.close();
-      final closedAt = receiver.serveCalls;
-      expect(closedAt, greaterThan(pausedAt));
-      execution.resumeFromCheckpoint();
-      await Future<void>.delayed(const Duration(milliseconds: 70));
-      expect(receiver.serveCalls, closedAt);
-    } finally {
-      await execution.close();
-    }
-  });
+  }
+
+  test(
+    'persistent SDK busy yields and respects pause, resume and close',
+    () async {
+      final receiver = ProbeReceiver(
+        alwaysFailServe: true,
+        failure: NativeCallStatus.busy,
+      );
+      final execution = NoteSyncReceiverExecution(
+        receiver: receiver,
+        knownRevoked: (_) => false,
+        runDownload: (_) async {},
+        onResult: (_) => fail('busy created business work'),
+        onError: (error, _) => fail('busy stopped the listener: $error'),
+      );
+      try {
+        execution.start();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await execution.pauseAtCheckpoint();
+        final pausedAt = receiver.serveCalls;
+        expect(
+          pausedAt,
+          1,
+          reason: 'busy must not spin an immediate native loop',
+        );
+        execution.start();
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+        expect(receiver.serveCalls, pausedAt);
+        execution.resumeFromCheckpoint();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await execution.close();
+        final closedAt = receiver.serveCalls;
+        expect(closedAt, greaterThan(pausedAt));
+        execution.resumeFromCheckpoint();
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+        expect(receiver.serveCalls, closedAt);
+      } finally {
+        await execution.close();
+      }
+    },
+  );
 
   test('SDK busy applying admitted work gets a business retry', () async {
     final busy = GlobalSendNativeException(NativeCallStatus.busy.index);

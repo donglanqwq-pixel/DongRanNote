@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
 import 'package:lightweight_notes/platform/storage_io.dart';
-import 'package:lightweight_notes/data/store_contract.dart';
 
 Future<Process> _startPosixLockHolder(String lockPath) async {
   final child = await Process.start('python3', [

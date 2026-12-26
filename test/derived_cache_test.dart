@@ -8,6 +8,7 @@ import 'package:lightweight_notes/data/derived_cache_indexed_db.dart';
 import 'package:lightweight_notes/data/indexed_db_key_value_store.dart';
 import 'package:lightweight_notes/platform/storage_io.dart';
 import 'package:lightweight_notes/data/derived_cache.dart';
+import 'package:lightweight_notes/data/idle_page_scope.dart';
 import 'package:lightweight_notes/platform/derived_cache_io.dart';
 
 import 'support/derived_cache_cases.dart';
@@ -15,7 +16,7 @@ import 'support/derived_cache_cases.dart';
 void main() {
   late Directory root;
   setUp(() async {
-    root = await Directory('.dart_tool/derived-cache-tests')
+    root = await Directory('build/tool-temp/derived-cache-tests')
         .create(recursive: true);
     root = await root.createTemp('case-');
   });
@@ -73,6 +74,28 @@ void main() {
     derivedCacheCases(
       (name) async =>
           FileDerivedCache(Directory('${root.path}/$name/derived-cache-v1')),
+    );
+    test(
+      'speculative writes leave a full cache alone, normal writes evict',
+      () async {
+        final dir = await Directory('${root.path}/full').create();
+        final cache = FileDerivedCache(dir);
+        addTearDown(cache.close);
+        final occupied = File('${dir.path}/occupied.entry');
+        final handle = await occupied.open(mode: FileMode.write);
+        await handle.truncate(derivedCacheMaxBytes);
+        await handle.close();
+        await withIdlePagePriority(
+          () => cache.put('page', 'v', Uint8List(1)),
+          () => true,
+          stopPrefetch: () => true,
+        );
+        expect(await occupied.exists(), isTrue);
+        expect(await cache.containsVersion('page', 'v'), isFalse);
+        await cache.put('page', 'v', Uint8List(1));
+        expect(await occupied.exists(), isFalse);
+        expect(await cache.get('page', 'v'), [0]);
+      },
     );
     test('corruption and unavailable cache become misses', () async {
       final dir = Directory('${root.path}/bad');

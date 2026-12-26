@@ -138,6 +138,7 @@ Future<void> main(List<String> args) async {
   Future<void>? listening;
   var stop = true;
   var errors = <String>[];
+  final downloads = <Map<String, int>>[];
   final pending = <String, String>{};
   void reply(Object value) => stdout.writeln(jsonEncode(value));
   try {
@@ -199,8 +200,14 @@ Future<void> main(List<String> args) async {
         try {
           final read = await _serveAsync(field('dll'), work, inbox);
           if (read.download case final job?) {
+            final timing = {'offered': DateTime.now().millisecondsSinceEpoch};
+            downloads.add(timing);
             try {
               await _downloadAsync(field('dll'), job, work.centerId, group);
+              timing['finished'] = DateTime.now().millisecondsSinceEpoch;
+            } catch (_) {
+              timing['failed'] = DateTime.now().millisecondsSinceEpoch;
+              rethrow;
             } finally {
               core.closeWindowsBatchDownloadWork(job);
             }
@@ -282,6 +289,7 @@ Future<void> main(List<String> args) async {
             reply({
               'ok': true,
               'pending': pending.keys.toList(),
+              'downloads': downloads,
               'errors': errors,
               'saved': Directory(inbox)
                   .listSync()

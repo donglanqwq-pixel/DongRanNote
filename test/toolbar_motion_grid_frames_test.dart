@@ -17,7 +17,8 @@ const _out = 'artifacts/reports/verification/toolbar-motion-grid-latest';
 Finder _key(String key) => find.byKey(ValueKey(key));
 
 void main() {
-  for (final width in [390.0, 1100.0]) {
+  // Eight 44-pixel slots must overflow the horizontal row for the scroll case.
+  for (final width in [350.0, 1100.0]) {
     for (final dark in [false, true]) {
       testWidgets('16ms actual drag envelope $width dark=$dark', (
         tester,
@@ -136,10 +137,10 @@ void main() {
             root.currentContext!.findRenderObject()! as RenderBox,
           )!;
           expect(local, rectMoreOrLessEquals(bounds));
-          expect(bounds.left, greaterThanOrEqualTo(20 - .01));
-          expect(bounds.right, lessThanOrEqualTo(width - 26 + .01));
-          expect(bounds.top, greaterThanOrEqualTo(52 - .01));
-          expect(bounds.bottom, lessThanOrEqualTo(802 + .01));
+          expect(bounds.left, greaterThanOrEqualTo(8 - .01));
+          expect(bounds.right, lessThanOrEqualTo(width - 8 + .01));
+          expect(bounds.top, greaterThanOrEqualTo(8 - .01));
+          expect(bounds.bottom, lessThanOrEqualTo(836 + .01));
           final secondary = _key('toolbar-secondary-actions');
           final opacity = secondaryProgress();
           final axis = orientation();
@@ -221,7 +222,7 @@ void main() {
         }
 
         record('initial', 0);
-        if (width == 390) {
+        if (width == 350) {
           final primaryBefore = tester.getCenter(_key('main-0'));
           final secondaryBefore = tester.getCenter(_key('extra-0'));
           await tester.drag(_key('toolbar-actions'), const Offset(-81, 0));
@@ -319,15 +320,15 @@ void main() {
               bounds = tester.getRect(surface);
           if ((actual.dx - pointer.dx).abs() > .01) {
             expect(
-              (bounds.left - 20).abs() < .01 ||
-                  (bounds.right - (width - 26)).abs() < .01,
+              (bounds.left - 8).abs() < .01 ||
+                  (bounds.right - (width - 8)).abs() < .01,
               isTrue,
             );
           }
           if ((actual.dy - pointer.dy).abs() > .01) {
             expect(
-              (bounds.top - 52).abs() < .01 ||
-                  (bounds.bottom - 802).abs() < .01,
+              (bounds.top - 8).abs() < .01 ||
+                  (bounds.bottom - 836).abs() < .01,
               isTrue,
             );
           }

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../core/models.dart' show newId;
 import 'native_sync_sdk.dart';
+import 'note_sync_outbound_index.dart';
 
 /// Local file custody only. Both services use the original provider store and
 /// native dispatcher; export bytes never enter a Note business transaction.
@@ -113,35 +114,24 @@ Map<String, dynamic>? noteFileTransferSnapshot(
 List<Map<String, dynamic>> noteFileTransferSnapshots(
   NativeBatchStore store, {
   Map<String, Map<String, String>> labels = const {},
+  NoteSyncOutboundIndex? index,
 }) {
   final active = <Map<String, dynamic>>[], completed = <Map<String, dynamic>>[];
-  final through = store.metadataSequence;
-  var after = 0;
-  while (true) {
-    final page = store.recoveryOutbound(
-      afterSequence: after,
-      throughSequence: through,
-      scanLimit: 256,
-      pendingOnly: false,
+  for (final original in (index ?? NoteSyncOutboundIndex(store)).all) {
+    if (!original.batchId.startsWith('note-export_')) continue;
+    final value = noteFileTransferSnapshot(
+      store,
+      original.batchId,
+      fileCount: original.attachmentCount,
+      labels: labels,
     );
-    for (final original in page.entries) {
-      if (!original.batchId.startsWith('note-export_')) continue;
-      final value = noteFileTransferSnapshot(
-        store,
-        original.batchId,
-        fileCount: original.attachmentCount,
-        labels: labels,
-      );
-      if (value == null) continue;
-      if (value['stage'] == 'queued' || value['stage'] == 'received') {
-        active.add(value);
-      } else {
-        completed.add(value);
-        if (completed.length > 20) completed.removeAt(0);
-      }
+    if (value == null) continue;
+    if (value['stage'] == 'queued' || value['stage'] == 'received') {
+      active.add(value);
+    } else {
+      completed.add(value);
+      if (completed.length > 20) completed.removeAt(0);
     }
-    if (!page.hasMore) break;
-    after = page.nextSequence;
   }
   return [...active.reversed, ...completed.reversed];
 }

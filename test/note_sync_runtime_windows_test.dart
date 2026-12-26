@@ -104,6 +104,7 @@ void main() {
     expect(await stream.moveNext(), isTrue);
     expect((stream.current as Map)['ok'], isTrue);
     expect(await File('${root.path}/profile.json').exists(), isFalse);
+    (ready['drain'] as SendPort).send(null);
     requests.send({'id': 2, 'op': 'close'});
     expect(await stream.moveNext(), isTrue);
     expect((stream.current as Map)['id'], 2);

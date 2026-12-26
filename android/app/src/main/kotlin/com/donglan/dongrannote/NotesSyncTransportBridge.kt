@@ -50,6 +50,7 @@ internal class NotesSyncTransportBridge(
     private var nextBinding = 1L
     private var nextDiscovery = 1L
     private var pumping = false
+    private var pumpingFile = false
     private var relayWork: AndroidProviderWork? = null
     private var draining = false
     private var drainFuture: CompletableFuture<Void>? = null
@@ -67,6 +68,8 @@ internal class NotesSyncTransportBridge(
         var closing = false
         var listenerClosed = false
         var sourceClosed = source == null
+        var fileScopeRevision = 0L
+        var fileScopes = emptyList<NotesSyncTransportAllowed>()
     }
     private class Download(val job: BatchDownloadJob, val binding: Binding) {
         var ready = false
@@ -158,6 +161,7 @@ internal class NotesSyncTransportBridge(
         }
         "openBinding" -> openBinding(args)
         "pump" -> pump(args)
+        "pumpFile" -> pumpFile(args)
         "pollRelay" -> pollRelay(args)
         "stopRelay" -> {
             AndroidProviderWork.fromDart(args.long("centerId"), args.long("storeId")).stopRestrictedFileRelay()
@@ -165,6 +169,7 @@ internal class NotesSyncTransportBridge(
         }
         "serve" -> if (permitsSync(args)) serve(args) else null
         "serveAttachment" -> serveAttachment(args)
+        "updateFileScopes" -> { updateFileScopes(args); null }
         "runDownload" -> runDownload(args)
         "closeDownload" -> { closeDownload(args.long("jobId")); null }
         "closeBinding" -> { closeBinding(args.long("bindingId")); null }
@@ -195,11 +200,11 @@ internal class NotesSyncTransportBridge(
         NotesSyncTransportValues.requireIpv4(address)
         val port = args.port("attachmentPort")
         val work = AndroidProviderWork.fromDart(center, store)
-        val listener = AndroidBatchListener(address, args.optionalPort("controlPort"), 50)
+        val listener = AndroidBatchListener(address, args.optionalPort("controlPort"), IDLE_ACCEPT_MS)
         var source: AndroidAttachmentSource? = null
         var binding: Binding? = null
         try {
-            source = AndroidAttachmentSource(address, port, 50)
+            source = AndroidAttachmentSource(address, port, IDLE_ACCEPT_MS)
             synchronized(gate) {
                 val opened = Binding(nextBinding++, center, store, group, work, listener, source)
                 binding = opened
@@ -232,6 +237,25 @@ internal class NotesSyncTransportBridge(
                 "waitingRecovery" to report.waitingRecovery(), "unplanned" to report.unplanned(),
                 "moreToScan" to report.moreToScan())
         } finally { synchronized(gate) { pumping = false } }
+    }
+
+    private fun pumpFile(args: NotesSyncTransportValues): Map<String, Any> {
+        val requestId = args.string("requestId")
+        require(requestId.isNotEmpty())
+        // A separate lease allows one ordinary-file step alongside sync, never
+        // two file exchanges. Both calls remain in active until their replies settle.
+        synchronized(gate) { check(!pumpingFile); pumpingFile = true }
+        try {
+            val work = AndroidProviderWork.fromDart(args.long("centerId"), args.long("storeId"))
+            val report = AndroidBatchDispatcher.pumpFileWork(identity(), work, requestId,
+                BatchDispatcher.Options(5000, 5000, args.port("attachmentPort"), 64),
+                revoked(work, args.string("groupId")), false)
+            return mapOf("attempted" to report.attempted(), "transportStatus" to report.transportStatus(),
+                "peerStatus" to report.peerStatus(), "directoryCacheStatus" to report.directoryCacheStatus(),
+                "retryAfterMs" to report.retryAfterMs(), "waitingAuthorization" to report.waitingAuthorization(),
+                "waitingRecovery" to report.waitingRecovery(), "unplanned" to report.unplanned(),
+                "moreToScan" to report.moreToScan())
+        } finally { synchronized(gate) { pumpingFile = false } }
     }
 
     private fun acquireBinding(id: Long, attachment: Boolean): Binding = synchronized(gate) {
@@ -302,8 +326,24 @@ internal class NotesSyncTransportBridge(
         }
     }
 
+    private fun updateFileScopes(args: NotesSyncTransportValues) {
+        val revision = args.long("revision")
+        require(revision > 0)
+        val allowed = args.list("allowed").map { NotesSyncTransportAllowed(NotesSyncTransportValues(it)) }
+            .filter { it.isFileScope() }
+        synchronized(gate) {
+            val binding = bindings[args.long("bindingId")] ?: throw IllegalArgumentException()
+            check(!draining && !binding.closing)
+            if (revision > binding.fileScopeRevision) {
+                binding.fileScopes = allowed
+                binding.fileScopeRevision = revision
+            }
+        }
+    }
+
     private fun serveAttachment(args: NotesSyncTransportValues): Any? {
         val allowed = args.list("allowed").map { NotesSyncTransportAllowed(NotesSyncTransportValues(it)) }
+            .filterNot { it.isFileScope() }
         val binding = acquireBinding(args.long("bindingId"), true)
         try {
             checkNotNull(binding.source).serveWorkOnce(binding.work, binding.group, identity(), 5000, 5000,
@@ -311,8 +351,12 @@ internal class NotesSyncTransportBridge(
                 source.applicationId() == APPLICATION_ID && source.spaceId() == SPACE_ID &&
                     destination.applicationId() == recipient.applicationId() &&
                     (destination.spaceId() != SPACE_ID || permitsSync(args)) &&
-                    allowed.any { it.matches(batchId, recipient.deviceId(), recipient.applicationId(),
-                        recipient.installationId(), destination.spaceId()) }
+                    synchronized(gate) {
+                        !draining && !binding.closing &&
+                            (if (destination.spaceId() == "globalsend.files") binding.fileScopes else allowed)
+                                .any { it.matches(batchId, recipient.deviceId(), recipient.applicationId(),
+                                    recipient.installationId(), destination.spaceId()) }
+                    }
             }
             return null
         } finally { synchronized(gate) { binding.servingAttachment = false } }
@@ -354,7 +398,10 @@ internal class NotesSyncTransportBridge(
     private fun releaseBinding(binding: Binding) {
         // Serialize competing close attempts without blocking the global admission gate.
         synchronized(binding) {
-            synchronized(gate) { binding.closing = true }
+            synchronized(gate) {
+                binding.closing = true
+                binding.fileScopes = emptyList()
+            }
             var failed = false
             if (!binding.listenerClosed) {
                 try { binding.listener.close(); binding.listenerClosed = true }
@@ -513,9 +560,12 @@ internal class NotesSyncTransportBridge(
     }
 
     companion object {
+        // A new connection wakes accept immediately. Only an idle listener
+        // needs to return to Dart periodically to hand off its binding.
+        private const val IDLE_ACCEPT_MS = 200
         private const val APPLICATION_ID = "com.donglan.dongrannote"
         private const val SPACE_ID = "library"
-        private val METHODS = setOf("mobileNetwork", "receiveWindow", "openBinding", "pump", "pollRelay", "stopRelay", "serve", "serveAttachment", "runDownload",
+        private val METHODS = setOf("mobileNetwork", "receiveWindow", "openBinding", "pump", "pumpFile", "pollRelay", "stopRelay", "serve", "serveAttachment", "updateFileScopes", "runDownload",
             "closeDownload", "closeBinding", "openDiscovery", "receiveDiscovery", "sendDiscovery",
             "closeDiscovery", "announcement")
     }
@@ -637,6 +687,7 @@ internal class NotesSyncTransportAllowed(args: NotesSyncTransportValues) {
     private val application = args.string("applicationId")
     private val installation = args.string("installationId")
     private val space = args.string("spaceId")
+    fun isFileScope() = space == "globalsend.files"
     fun matches(batch: String, device: String, app: String, install: String, space: String) =
         this.batch == batch && this.device == device && application == app && installation == install && this.space == space
 }

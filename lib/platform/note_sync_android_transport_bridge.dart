@@ -201,6 +201,21 @@ class NoteSyncAndroidTransportBridge {
   void releaseReceiveInterest(int bindingId) =>
       _waitingBindings.remove(bindingId);
 
+  /// Other addresses need no polling while Java is already serving a socket.
+  Future<void> waitForReceiveTurn() async {
+    final active = _activeReceive;
+    if (active == null) {
+      // The owner is between the admission check and serve, or paused.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      return;
+    }
+    try {
+      await active;
+    } catch (_) {
+      // The owning listener reports the result, including any failed turn.
+    }
+  }
+
   void retireReceiveBinding(int bindingId) {
     _retiredBindings.add(bindingId);
     releaseReceiveInterest(bindingId);
@@ -298,18 +313,36 @@ class NoteSyncAndroidTransportBridge {
       ..._work(work, group),
       'attachmentPort': attachmentPort,
     }))!;
-    return NativeDispatchReport(
-      attempted: result['attempted'] as bool,
-      transportStatus: result['transportStatus'] as int,
-      peerStatus: result['peerStatus'] as int,
-      directoryCacheStatus: result['directoryCacheStatus'] as int,
-      retryAfterMs: result['retryAfterMs'] as int,
-      waitingAuthorization: result['waitingAuthorization'] as int,
-      waitingRecovery: result['waitingRecovery'] as int,
-      unplanned: result['unplanned'] as int,
-      moreToScan: result['moreToScan'] as bool,
-    );
+    return _dispatchReport(result);
   }
+
+  /// Borrows the same owners on Android's independent ordinary-file worker.
+  /// This does not refresh the sync selection or authorize relay fallback.
+  Future<NativeDispatchReport> pumpFile(
+    NativeDispatchWork work,
+    String group,
+    int attachmentPort,
+    String requestId,
+  ) async {
+    final result = (await _call<Map>('pumpFile', {
+      ..._work(work, group),
+      'attachmentPort': attachmentPort,
+      'requestId': requestId,
+    }))!;
+    return _dispatchReport(result);
+  }
+
+  NativeDispatchReport _dispatchReport(Map result) => NativeDispatchReport(
+    attempted: result['attempted'] as bool,
+    transportStatus: result['transportStatus'] as int,
+    peerStatus: result['peerStatus'] as int,
+    directoryCacheStatus: result['directoryCacheStatus'] as int,
+    retryAfterMs: result['retryAfterMs'] as int,
+    waitingAuthorization: result['waitingAuthorization'] as int,
+    waitingRecovery: result['waitingRecovery'] as int,
+    unplanned: result['unplanned'] as int,
+    moreToScan: result['moreToScan'] as bool,
+  );
 
   /// Null is an unadmitted local execution opportunity, never a peer reply.
   /// Do not queue here: the caller may hold an epoch pin needed by a restore.
@@ -336,14 +369,33 @@ class NoteSyncAndroidTransportBridge {
     }
   }
 
+  int _fileScopeRevision = 0;
+
+  Future<void> updateFileScopes(
+    int bindingId,
+    List<Map<String, Object?>> allowed,
+  ) {
+    if (_retiredBindings.contains(bindingId)) {
+      throw StateError('Android 同步监听正在关闭');
+    }
+    return _call<void>('updateFileScopes', {
+      'bindingId': bindingId,
+      'revision': ++_fileScopeRevision,
+      'allowed': allowed
+          .where((row) => row['spaceId'] == nativeFileInboxSpace)
+          .toList(),
+    });
+  }
+
   Future<void> serveAttachment(
     int bindingId,
     List<Map<String, Object?>> allowed,
   ) => _call<void>('serveAttachment', {
     'bindingId': bindingId,
-    'allowed': mobile.restricted
-        ? allowed.where(mobile.allowAttachment).toList()
-        : allowed,
+    'allowed': allowed
+        .where((row) => row['spaceId'] != nativeFileInboxSpace)
+        .where((row) => !mobile.restricted || mobile.allowAttachment(row))
+        .toList(),
     'permittedNetwork': mobile.permittedNetwork,
   });
 

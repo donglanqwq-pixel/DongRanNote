@@ -21,8 +21,10 @@ import 'file_delivery_actions.dart';
 import 'note_dialog.dart';
 import 'note_dialog_route.dart';
 import 'menu_motion.dart';
+import 'preference_group.dart';
 import 'note_menu.dart' show NoteGlassSurface, noteDestructiveButtonStyleFor;
 import 'note_sync_local_scope_dialog.dart';
+import 'note_sync_status.dart' show noteSyncDeviceConnectionStatus;
 
 export 'note_sync_status.dart' show noteSyncStatus;
 
@@ -99,6 +101,9 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
   bool _conflictReadFailed = false;
   final _scroll = ScrollController();
   final _conflictHeading = GlobalKey();
+  // Login moves the command into the account group. Keep its fade-through
+  // and pointer cancellation alive while its parent changes.
+  final _actionTransition = GlobalKey();
   int _accountRefresh = 0;
   String? _activityOwner;
   Map<(String, String), DateTime> _connections = {};
@@ -364,6 +369,34 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     }
   });
 
+  Future<void> _stopAndReviewPending(NoteSyncPendingTarget pending) async {
+    final target = pending.target;
+    final stop = await confirmAction(
+      context,
+      '停止后续发送？',
+      '「${controller.labelFor(target)}」 ${_peerInfo(target)}\n取消勾选后不再发送新改动。下一步可取消 ${pending.queuedBatchIds.length} 项待发。',
+      action: '确认停发',
+    );
+    if (!mounted || !stop) return;
+    bool stillSelected() =>
+        controller.targets.any((d) => d.route == target.route);
+    bool sameQueue() => controller.pendingTargets.any(
+      (row) =>
+          row.target.route == target.route &&
+          identical(row.session, pending.session),
+    );
+    if (!sameQueue() || !stillSelected()) return;
+    await _run(
+      () => controller.setTargets({
+        for (final device in controller.targets)
+          if (device.route != target.route) device.installationId,
+      }),
+      queue: true,
+    );
+    if (!mounted || stillSelected() || !sameQueue()) return;
+    await _cancelPending(pending);
+  }
+
   Future<void> _cancelPending(NoteSyncPendingTarget pending) async {
     final confirmed = await confirmAction(
       context,
@@ -464,6 +497,14 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
               TextButton(
                 onPressed: _busy ? null : () => _revoke(device),
                 child: const Text('撤回写入'),
+              ),
+            if (pending != null &&
+                pending.queuedBatchIds.isNotEmpty &&
+                controller.targets.any((d) => d.route == device.route))
+              TextButton(
+                style: noteDestructiveButtonStyleFor(context),
+                onPressed: _busy ? null : () => _stopAndReviewPending(pending),
+                child: const Text('取消待发'),
               ),
             TextButton(
               style: noteDestructiveButtonStyleFor(context),
@@ -579,6 +620,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
+        color: PreferenceGroup.surfaceColor(context),
         border: Border.all(
           color: relayTarget == device.route
               ? NoteGlassSurface.accentOf(context)
@@ -761,13 +803,17 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
                     );
             },
           ),
-          if (_connectionFor(device) != null ||
+          if (noteSyncDeviceConnectionStatus(controller, device) != null ||
+              _connectionFor(device) != null ||
               device.spaceId != 'library' ||
               !listed.contains(device.route))
             Padding(
               padding: const EdgeInsets.only(left: 28),
               child: Text(
                 [
+                  if (noteSyncDeviceConnectionStatus(controller, device)
+                      case final status?)
+                    status,
                   if (!listed.contains(device.route)) '未发现',
                   if (device.spaceId != 'library') device.spaceId,
                   if (_connectionFor(device) case final time?)
@@ -889,44 +935,51 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
               },
             ),
           if (removed.isNotEmpty)
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              title: const Text('已移除'),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('${removed.length}'),
-                  const SizedBox(width: 6),
-                  const Icon(LucideIcons.chevronDown, size: 18),
-                ],
-              ),
+            PreferenceGroup(
               children: [
-                for (final device in removed)
-                  ListTile(
-                    key: ValueKey(('note-sync-removed', device.route)),
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(controller.labelFor(device)),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (_peerInfo(device).isNotEmpty)
-                          Text(_peerInfo(device)),
-                        if (pending.containsKey(device.route))
-                          deliveryStatus(device),
-                      ],
-                    ),
-                    trailing: OutlinedButton(
-                      onPressed: _busy
-                          ? null
-                          : () => _run(
-                              () => controller.managePeer(
-                                device,
-                                NotePeerAction.restore,
-                              ),
-                            ),
-                      child: const Text('恢复'),
-                    ),
+                ExpansionTile(
+                  shape: const Border(),
+                  collapsedShape: const Border(),
+                  childrenPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+                  title: const Text('已移除'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('${removed.length}'),
+                      const SizedBox(width: 6),
+                      const Icon(LucideIcons.chevronDown, size: 18),
+                    ],
                   ),
+                  children: [
+                    for (final device in removed)
+                      ListTile(
+                        key: ValueKey(('note-sync-removed', device.route)),
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(controller.labelFor(device)),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (_peerInfo(device).isNotEmpty)
+                              Text(_peerInfo(device)),
+                            if (pending.containsKey(device.route))
+                              deliveryStatus(device),
+                          ],
+                        ),
+                        trailing: OutlinedButton(
+                          onPressed: _busy
+                              ? null
+                              : () => _run(
+                                  () => controller.managePeer(
+                                    device,
+                                    NotePeerAction.restore,
+                                  ),
+                                ),
+                          child: const Text('恢复'),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
         ],
@@ -1155,7 +1208,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
           children: [
             const Icon(LucideIcons.cloud, size: 18),
             const SizedBox(width: 6),
-            const Text('需要中继'),
+            const Text('等待直连'),
             const SizedBox(width: 12),
             _syncAction(request),
           ],
@@ -1203,6 +1256,72 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     }
   }
 
+  void _showConnection() => showNoteDialog<void>(
+    context: context,
+    builder: (detailsContext) => NoteDialog(
+      title: '连接信息',
+      width: 420,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SelectableText(controller.origin ?? ''),
+          const SizedBox(height: 8),
+          SelectableText('本机：${controller.deviceId ?? ''}'),
+          if (controller.installationId case final installation?)
+            SelectableText('安装 ID：$installation'),
+          Row(
+            children: [
+              Expanded(child: Text(controller.deviceName ?? '本机名称')),
+              IconButton(
+                tooltip: '修改本机名称',
+                icon: const Icon(LucideIcons.pencil, size: 18),
+                onPressed: () async {
+                  final name = await requestText(
+                    detailsContext,
+                    '修改本机名称',
+                    value: controller.deviceName ?? '',
+                  );
+                  if (name == null || !detailsContext.mounted || !mounted) {
+                    return;
+                  }
+                  Navigator.pop(detailsContext);
+                  await _run(() => controller.renameDevice(name), queue: true);
+                },
+              ),
+            ],
+          ),
+          if (controller.supportsLocalEnrollment)
+            TextButton(
+              key: const ValueKey('note-sync-local-scope'),
+              onPressed: () => showNoteDialog<void>(
+                context: detailsContext,
+                barrierDismissible: false,
+                builder: (_) =>
+                    NoteSyncLocalScopeDialog(controller: controller),
+              ),
+              child: const Text('同机可信应用'),
+            ),
+        ],
+      ),
+      actions: [
+        if (controller.canExitSync)
+          TextButton(
+            key: const ValueKey('note-sync-exit'),
+            onPressed: () {
+              Navigator.pop(detailsContext);
+              unawaited(_exitSync());
+            },
+            child: const Text('退出同步'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.pop(detailsContext),
+          child: const Text('关闭'),
+        ),
+      ],
+    ),
+  );
+
   Widget _connectionActions() => NotePresence(
     visible: controller.registered || controller.initializationFailed,
     axis: Axis.horizontal,
@@ -1241,76 +1360,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
             key: const ValueKey('note-sync-info'),
             tooltip: '连接信息',
             constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-            onPressed: () => showNoteDialog<void>(
-              context: context,
-              builder: (detailsContext) => NoteDialog(
-                title: '连接信息',
-                width: 420,
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SelectableText(controller.origin ?? ''),
-                    const SizedBox(height: 8),
-                    SelectableText('本机：${controller.deviceId ?? ''}'),
-                    if (controller.installationId case final installation?)
-                      SelectableText('安装 ID：$installation'),
-                    Row(
-                      children: [
-                        Expanded(child: Text(controller.deviceName ?? '本机名称')),
-                        IconButton(
-                          tooltip: '修改本机名称',
-                          icon: const Icon(LucideIcons.pencil, size: 18),
-                          onPressed: () async {
-                            final name = await requestText(
-                              detailsContext,
-                              '修改本机名称',
-                              value: controller.deviceName ?? '',
-                            );
-                            if (name == null ||
-                                !detailsContext.mounted ||
-                                !mounted) {
-                              return;
-                            }
-                            Navigator.pop(detailsContext);
-                            await _run(
-                              () => controller.renameDevice(name),
-                              queue: true,
-                            );
-                          },
-                        ),
-                      ],
-                    ),
-                    if (controller.supportsLocalEnrollment)
-                      TextButton(
-                        key: const ValueKey('note-sync-local-scope'),
-                        onPressed: () => showNoteDialog<void>(
-                          context: detailsContext,
-                          barrierDismissible: false,
-                          builder: (_) =>
-                              NoteSyncLocalScopeDialog(controller: controller),
-                        ),
-                        child: const Text('同机可信应用'),
-                      ),
-                  ],
-                ),
-                actions: [
-                  if (controller.canExitSync)
-                    TextButton(
-                      key: const ValueKey('note-sync-exit'),
-                      onPressed: () {
-                        Navigator.pop(detailsContext);
-                        unawaited(_exitSync());
-                      },
-                      child: const Text('退出同步'),
-                    ),
-                  TextButton(
-                    onPressed: () => Navigator.pop(detailsContext),
-                    child: const Text('关闭'),
-                  ),
-                ],
-              ),
-            ),
+            onPressed: _showConnection,
             icon: const Icon(LucideIcons.info, size: 20),
           ),
         IconButton(
@@ -1334,7 +1384,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
   );
 
   Widget _primaryAction() => NoteContentTransition(
-    key: const ValueKey('note-sync-action-transition'),
+    key: _actionTransition,
     fadeThrough: true,
     child: KeyedSubtree(
       key: ValueKey(
@@ -1406,13 +1456,6 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
         axis: Axis.vertical,
         child: const LinearProgressIndicator(),
       ),
-      if (controller.registered && controller.supportsAccountManagement)
-        _AccountSection(
-          key: ValueKey((controller, controller.installationId)),
-          controller: controller,
-          refresh: _accountRefresh,
-          onLoaded: _updateConnections,
-        ),
       if (controller.supportsIndependentLogin)
         NotePresence(
           visible: !controller.registered,
@@ -1430,30 +1473,120 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
             ),
           ),
         ),
-      Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 12,
-          runSpacing: 8,
-          children: [
-            if (controller.registered)
-              Text(
-                '本机：${controller.deviceName ?? '未命名设备'}',
-                style: Theme.of(context).textTheme.titleMedium,
+
+      LayoutBuilder(
+        builder: (context, bounds) {
+          final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          final split =
+              controller.registered &&
+              controller.conflictCount == 0 &&
+              bounds.maxWidth >= 840 * scale;
+          final localWidth = split
+              ? (bounds.maxWidth * .42).clamp(360.0 * scale, 456.0 * scale)
+              : bounds.maxWidth;
+          return Wrap(
+            spacing: 20,
+            runSpacing: 18,
+            children: [
+              SizedBox(width: localWidth, child: _localControls()),
+              SizedBox(
+                width: split
+                    ? bounds.maxWidth - localWidth - 20
+                    : bounds.maxWidth,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (controller.registered && controller.conflictCount == 0)
+                      const PreferenceHeading('同步设备'),
+                    _tasksAndDevices(),
+                  ],
+                ),
               ),
-            _primaryAction(),
+            ],
+          );
+        },
+      ),
+    ],
+  );
+
+  Widget _localControls() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (controller.registered) ...[
+        PreferenceHeading(
+          controller.supportsAccountManagement ? '账号与本机' : '本机',
+        ),
+        PreferenceGroup(
+          children: [
+            if (controller.supportsAccountManagement)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 6, 4, 0),
+                child: _AccountSection(
+                  key: ValueKey((controller, controller.installationId)),
+                  controller: controller,
+                  refresh: _accountRefresh,
+                  onLoaded: _updateConnections,
+                ),
+              ),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(4, 6, 12, 10),
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: NoteGlassSurface.foregroundOf(context),
+                      minimumSize: const Size(44, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: _showConnection,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '本机：${controller.deviceName ?? '未命名设备'}',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        const Icon(LucideIcons.chevronRight, size: 18),
+                      ],
+                    ),
+                  ),
+                  _primaryAction(),
+                ],
+              ),
+            ),
+            if (widget.repository case final repo?
+                when !kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+              ValueListenableBuilder(
+                valueListenable: repo.preferences,
+                builder: (context, settings, _) => SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 14),
+                  title: const Text('使用移动数据自动同步'),
+                  value: settings['mobileDataAutoSync'] == true,
+                  onChanged: (v) => guarded(
+                    context,
+                    () => repo.saveSettings({'mobileDataAutoSync': v}),
+                  ),
+                ),
+              ),
           ],
         ),
-      ),
+      ] else
+        Align(alignment: Alignment.centerLeft, child: _primaryAction()),
       NotePresence(
         key: const ValueKey('note-sync-error-presence'),
         visible: (_error ?? controller.failure) != null,
         axis: Axis.vertical,
         alignment: Alignment.topLeft,
         child: Padding(
-          padding: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.only(top: 12),
           child: _replacement(
             Text(
               _error ?? controller.failure ?? '',
@@ -1484,21 +1617,6 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
           padding: EdgeInsets.only(bottom: 12),
           child: Text('待授权 · 请在对方设备上允许本机写入'),
         ),
-      _tasksAndDevices(),
-      if (widget.repository case final repo?
-          when !kIsWeb && defaultTargetPlatform == TargetPlatform.android)
-        ValueListenableBuilder(
-          valueListenable: repo.preferences,
-          builder: (context, settings, _) => SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('使用移动数据自动同步'),
-            value: settings['mobileDataAutoSync'] == true,
-            onChanged: (v) => guarded(
-              context,
-              () => repo.saveSettings({'mobileDataAutoSync': v}),
-            ),
-          ),
-        ),
     ],
   );
 
@@ -1520,6 +1638,16 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
         builder: (context, bounds) {
           final compact = bounds.maxWidth < 600;
           final inset = compact ? 16.0 : 28.0;
+          final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          final multiple =
+              controller.devices.length > 1 ||
+              controller.targets.length > 1 ||
+              controller.pendingTargets.length > 1;
+          final maxWidth = (multiple ? 1440.0 : 1100.0) * scale;
+          final extra = (bounds.maxWidth - inset * 2 - maxWidth).clamp(
+            0.0,
+            double.infinity,
+          );
           return Column(
             key: const ValueKey('note-sync-page'),
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1528,7 +1656,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
                 padding: EdgeInsets.fromLTRB(
                   inset - 10,
                   compact ? 8 : 14,
-                  inset - 8,
+                  inset - 8 + extra,
                   6,
                 ),
                 child: Row(
@@ -1558,27 +1686,8 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
               Expanded(
                 child: SingleChildScrollView(
                   controller: _scroll,
-                  padding: EdgeInsets.fromLTRB(inset, 4, inset, 24),
-                  child: Align(
-                    alignment: Alignment.topLeft,
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth:
-                            controller.registered &&
-                                controller.conflictCount == 0 &&
-                                controller.devices.length <= 1 &&
-                                controller.targets.length <= 1 &&
-                                controller.pendingTargets.length <= 1
-                            ? 680 *
-                                  MediaQuery.textScalerOf(context).scale(14) /
-                                  14
-                            : 1200 *
-                                  MediaQuery.textScalerOf(context).scale(14) /
-                                  14,
-                      ),
-                      child: _content(),
-                    ),
-                  ),
+                  padding: EdgeInsets.fromLTRB(inset, 4, inset + extra, 24),
+                  child: _content(),
                 ),
               ),
             ],

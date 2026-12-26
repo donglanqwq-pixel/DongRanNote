@@ -85,7 +85,13 @@ void main() {
     await tester.runAsync(repo.close);
   });
 
-  for (final end in ['pointer leaves', 'cancel', 'window blur', 'dragend']) {
+  for (final end in [
+    'pointer leaves',
+    'cancel',
+    'window blur',
+    'dragend',
+    'dispose',
+  ]) {
     test(
       '$end cancels speculative export without calling the native reader',
       () async {
@@ -135,6 +141,8 @@ void main() {
               hover(100);
             case 'cancel':
               bridge.cancel();
+            case 'dispose':
+              bridge.dispose();
             case 'window blur':
               web.window.dispatchEvent(web.FocusEvent('blur'));
             case 'dragend':

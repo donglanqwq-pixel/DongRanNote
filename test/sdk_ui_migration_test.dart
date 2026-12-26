@@ -71,13 +71,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      void withinSafeArea(Finder finder) {
+      void withinBounds(Finder finder, Rect bounds) {
         final rect = tester.getRect(finder);
-        expect(rect.left, greaterThanOrEqualTo(safe.left - .01));
-        expect(rect.top, greaterThanOrEqualTo(safe.top - .01));
-        expect(rect.right, lessThanOrEqualTo(safe.right + .01));
-        expect(rect.bottom, lessThanOrEqualTo(safe.bottom + .01));
+        expect(rect.left, greaterThanOrEqualTo(bounds.left - .01));
+        expect(rect.top, greaterThanOrEqualTo(bounds.top - .01));
+        expect(rect.right, lessThanOrEqualTo(bounds.right + .01));
+        expect(rect.bottom, lessThanOrEqualTo(bounds.bottom + .01));
       }
+      void withinSafeArea(Finder finder) => withinBounds(finder, safe);
 
       Future<void> capture(String name) => tester.runAsync(() async {
         final image =
@@ -106,11 +107,12 @@ void main() {
       }
 
       final toolbar = find.byKey(const ValueKey('floating-toolbar'));
+      final window = Offset.zero & Size(width, height);
       final properties = find.byKey(const ValueKey('toolbar-property-bar'));
       Future<void> sampleAnimation(String phase) async {
         for (var frame = 0; frame <= 20; frame++) {
           if (frame > 0) await tester.pump(const Duration(milliseconds: 16));
-          withinSafeArea(toolbar);
+          withinBounds(toolbar, window);
           final rect = tester.getRect(toolbar);
           if (properties.evaluate().isNotEmpty) withinSafeArea(properties);
           expect(tester.takeException(), isNull);
@@ -127,7 +129,7 @@ void main() {
       await capture('library');
       await tester.tap(find.text(note.title));
       await tester.pumpAndSettle();
-      withinSafeArea(toolbar);
+      withinBounds(toolbar, window);
       await tester.ensureVisible(find.byTooltip('书写笔'));
       await tester.longPress(find.byTooltip('书写笔'));
       await tester.pump();
@@ -143,7 +145,7 @@ void main() {
       await sampleAnimation('rotation');
       await drag.up();
       await tester.pumpAndSettle();
-      withinSafeArea(toolbar);
+      withinBounds(toolbar, window);
 
       Future<void> openUtility() async {
         if (find.byTooltip('笔记与页面').evaluate().isEmpty) {
@@ -165,7 +167,7 @@ void main() {
       await capture('settings');
       await tap('关闭设置');
       await openUtility();
-      await tap('重命名笔记');
+      await tap('重命名笔记', within: find.byKey(const ValueKey('page-workspace-heading')));
       expect(find.byType(NoteDialog), findsOneWidget);
       withinSafeArea(
         find.descendant(

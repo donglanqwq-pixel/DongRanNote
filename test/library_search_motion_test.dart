@@ -84,13 +84,35 @@ void main() {
           expect(moved, lessThan(target));
         }
         await tester.enterText(find.byType(TextField), '课堂');
+        for (var i = 0; i < 40; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          if (find.byType(LinearProgressIndicator).evaluate().isEmpty) break;
+        }
         await tester.pumpAndSettle();
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        final result = find.descendant(
+          of: find.byKey(const ValueKey('note-search-results')),
+          matching: find.widgetWithText(ListTile, '课堂'),
+        );
+        expect(result, findsOneWidget);
+        expect(card, findsNothing);
+        final resultTop = tester.getTopLeft(result).dy;
         await tester.tap(find.byTooltip('搜索'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 40));
         {
           expect(tester.getSize(strip).height, inExclusiveRange(0, full));
-          expect(tester.getTopLeft(card).dy, inExclusiveRange(start, target));
+          expect(
+            tester.getTopLeft(result).dy,
+            inExclusiveRange(resultTop - full, resultTop),
+          );
+          expect(
+            resultTop - tester.getTopLeft(result).dy,
+            closeTo(full - tester.getSize(strip).height, .01),
+          );
           expect(
             tester
                 .widget<EditableText>(find.byType(EditableText))
@@ -135,9 +157,11 @@ void main() {
               ),
               quality: 80,
             );
-            await File(
+            final file = File(
               'artifacts/reports/verification/note-snapshots-ui/search-exit-$width.jpg',
-            ).writeAsBytes(encoded);
+            );
+            await file.parent.create(recursive: true);
+            await file.writeAsBytes(encoded);
             image.dispose();
           });
         }

@@ -120,7 +120,9 @@ Future<Uint8List> _rgba(WidgetTester tester, ui.Image image) async =>
 Future<void> _save(WidgetTester tester, ui.Image image, String name) async {
   await tester.runAsync(() async {
     final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    final file = File('artifacts/reports/verification/screenshot-entry/$name.png');
+    final file = File(
+      'artifacts/reports/verification/screenshot-entry/$name.png',
+    );
     await file.parent.create(recursive: true);
     await file.writeAsBytes(bytes!.buffer.asUint8List());
   });
@@ -166,10 +168,7 @@ Future<void> _openUtility(WidgetTester tester) async {
 void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
-    final systemFont = File('C:/Windows/Fonts/msyh.ttc');
-    final font = await systemFont.exists()
-        ? ByteData.sublistView(await systemFont.readAsBytes())
-        : await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
+    final font = await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
     await (FontLoader('sans-serif')..addFont(Future.value(font))).load();
     await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
           rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),

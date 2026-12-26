@@ -176,6 +176,53 @@ void main() {
     expect(reads, 1);
   });
 
+  test(
+    'unreadable ownership HTML keeps this generation image or text',
+    () async {
+      for (final image in [true, false]) {
+        final value = image ? _image(png) : _text('new system text');
+        final type = image ? 'image/png' : 'text/plain';
+        final item = _item({
+          'text/html': _text('unreadable', 'text/html'),
+          type: value,
+        });
+        _define(
+          item,
+          'getType'.toJS,
+          JSObject()
+            ..setProperty('configurable'.toJS, true.toJS)
+            ..setProperty(
+              'value'.toJS,
+              ((JSString requested) {
+                return (requested.toDart == 'text/html'
+                        ? Future<web.Blob>.error(
+                            web.DOMException(
+                              'representation unavailable',
+                              'NotFoundError',
+                            ),
+                          )
+                        : Future.value(value))
+                    .toJS;
+              }).toJS,
+            ),
+        );
+        items = [item];
+        final content = await readClipboardContent(
+          channel,
+          internalToken: 'old_copy',
+        );
+        expect(content.ownerToken, isNull);
+        if (image) {
+          expect(content.image!.bytes, png);
+        } else {
+          expect(content.text, 'new system text');
+        }
+      }
+      expect(reads, 2);
+      expect(textReads, 0);
+    },
+  );
+
   test('foreign marker never selects older internal objects', () async {
     items = [
       _item({

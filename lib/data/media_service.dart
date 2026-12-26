@@ -20,6 +20,11 @@ import 'library_repository.dart';
 import 'image_import.dart';
 import 'encoded_image_size.dart';
 
+/// Invalid input content, distinguished from repository and runtime failures.
+class MediaContentFormatException extends FormatException {
+  const MediaContentFormatException(super.message);
+}
+
 class _ObsoleteImageRequest implements Exception {}
 
 /// Rebuildable display caches. Original bytes always stay in the repository.
@@ -786,14 +791,21 @@ class MediaService extends ChangeNotifier {
   ) async {
     final suffix = RegExp(r'\.(md|markdown)$', caseSensitive: false);
     if (!suffix.hasMatch(filename)) return importPdfDocument(data, filename);
-    final (:plan, :assetId) = await markdown.importSource(data, () async {
-      final asset = await repository.putAsset(
-        data,
-        filename: filename,
-        mimeType: 'text/markdown',
-      );
-      return asset.id;
-    });
+    var storing = false;
+    final (:plan, :assetId) = await markdown
+        .importSource(data, () async {
+          storing = true;
+          final asset = await repository.putAsset(
+            data,
+            filename: filename,
+            mimeType: 'text/markdown',
+          );
+          return asset.id;
+        })
+        .onError<FormatException>((error, stack) {
+          if (storing) Error.throwWithStackTrace(error, stack);
+          throw MediaContentFormatException(error.message);
+        });
     final pages = [
       for (var i = 0; i < plan.pages.length; i++)
         NotePage(
@@ -878,13 +890,21 @@ class MediaService extends ChangeNotifier {
     required bool readOutline,
   }) async {
     if (data.length > 128 * 1024 * 1024) {
-      throw const FormatException('PDF 超过 128 MB 导入上限');
+      throw const MediaContentFormatException('PDF 超过 128 MB 导入上限');
     }
     await initializePdf();
-    final document = await PdfDocument.openData(data);
+    final document = await PdfDocument.openData(data)
+        .onError<PdfException>((error, stack) {
+          if (error is PdfPasswordException ||
+              error.errorCode == 3 ||
+              error.errorCode == 4) {
+            throw const MediaContentFormatException('PDF 文件损坏或需要密码');
+          }
+          Error.throwWithStackTrace(error, stack);
+        });
     try {
       if (document.pages.isEmpty || document.pages.length > 2000) {
-        throw const FormatException('PDF 需要包含 1–2000 页');
+        throw const MediaContentFormatException('PDF 需要包含 1–2000 页');
       }
       final asset = await repository.putAsset(
         data,
@@ -923,6 +943,7 @@ class MediaService extends ChangeNotifier {
     Uint8List data,
     String filename, {
     ui.Rect crop = const ui.Rect.fromLTWH(0, 0, 1, 1),
+    int? dropPixelLimit,
   }) async {
     final prepared = await prepareImageImport(data, filename);
     data = prepared.bytes;
@@ -941,9 +962,38 @@ class MediaService extends ChangeNotifier {
         crop.isEmpty) {
       throw const FormatException('裁剪区域必须位于原图范围内');
     }
-    final source = await encodedImageSize(data);
+    late final EncodedImageSize source;
+    try {
+      source = await encodedImageSize(data);
+      if (source.width * source.height > (dropPixelLimit ?? 160000000)) {
+        throw FormatException(
+          dropPixelLimit == null
+              ? '图片分辨率超过安全上限'
+              : '拖入图片上限为 ${dropPixelLimit ~/ 10000} 万像素',
+        );
+      }
+      if (dropPixelLimit != null) {
+        ui.Codec? codec;
+        ui.Image? image;
+        try {
+          codec = await ui.instantiateImageCodec(
+            data,
+            targetWidth: 32,
+            allowUpscaling: false,
+          );
+          image = (await codec.getNextFrame()).image;
+        } finally {
+          image?.dispose();
+          codec?.dispose();
+        }
+      }
+    } on Exception catch (error) {
+      if (dropPixelLimit == null) rethrow;
+      throw MediaContentFormatException(
+        error is FormatException ? error.message : '图片格式不受支持或文件损坏',
+      );
+    }
     final width = source.width.toDouble(), height = source.height.toDouble();
-    if (width * height > 160000000) throw const FormatException('图片分辨率超过安全上限');
     final lower = filename.toLowerCase();
     final asset = await repository.putAsset(
       data,

@@ -570,12 +570,14 @@ class _InkPaperWork {
 }
 
 class _InkWorkBudget {
-  _InkWorkBudget(this.duration, this.onWorkSlice);
+  _InkWorkBudget(this.duration, this.onWorkSlice, [this.checkShouldContinue]);
   final Duration duration;
   final void Function(int elapsedMicroseconds)? onWorkSlice;
+  final void Function()? checkShouldContinue;
   final Stopwatch watch = Stopwatch()..start();
   bool get exhausted => watch.elapsed >= duration;
   void finish() {
+    checkShouldContinue?.call();
     watch.stop();
     onWorkSlice?.call(watch.elapsedMicroseconds);
   }
@@ -583,6 +585,7 @@ class _InkWorkBudget {
   Future<void> yieldNow() async {
     finish();
     await Future<void>.delayed(Duration.zero);
+    checkShouldContinue?.call();
     watch
       ..reset()
       ..start();
@@ -835,16 +838,35 @@ Future<void> paintInkCooperatively(
   bool shareGeometry = false,
   Duration workBudget = const Duration(milliseconds: 2),
   void Function(int elapsedMicroseconds)? onWorkSlice,
+  void Function()? checkShouldContinue,
 }) async {
+  checkShouldContinue?.call();
   if (object.type != ObjectType.ink || object.points.isEmpty) return;
-  final budget = _InkWorkBudget(workBudget, onWorkSlice);
+  final budget = _InkWorkBudget(workBudget, onWorkSlice, checkShouldContinue);
   if (!usesInkTones(object.brushPreset)) {
-    paintInk(
-      canvas,
-      object,
-      viewport: viewport,
-      viewportPadding: viewportPadding,
-    );
+    if (checkShouldContinue == null) {
+      paintInk(
+        canvas,
+        object,
+        viewport: viewport,
+        viewportPadding: viewportPadding,
+      );
+    } else {
+      final outline = InkOutlineBuilder(object.brushPreset);
+      for (final point in object.points) {
+        outline.add(point);
+        if (budget.exhausted) await budget.yieldNow();
+      }
+      canvas.drawPath(
+        outline.path,
+        Paint()
+          ..isAntiAlias = true
+          ..style = PaintingStyle.fill
+          ..color = Color(object.color)
+              .withValues(alpha: inkOpacity(object.brushPreset)),
+      );
+      await _paintInkGrainDotsCooperatively(canvas, object, budget);
+    }
     budget.finish();
     return;
   }
@@ -897,7 +919,11 @@ Future<void> paintInkCooperatively(
     object.brushPreset,
     budget,
   );
-  _paintInkGrainDots(canvas, object);
+  if (checkShouldContinue == null) {
+    _paintInkGrainDots(canvas, object);
+  } else {
+    await _paintInkGrainDotsCooperatively(canvas, object, budget);
+  }
   budget.finish();
   if (capture) {
     cache!._storeGeometry(
@@ -955,6 +981,67 @@ Future<void> _paintInkOutlineCooperatively(
         ..color = Color(brush.color).withValues(
           alpha: inkToneAlpha(inkOpacity(brush), i++, inkToneLevelsFor(brush)),
         ),
+    );
+    if (budget.exhausted) await budget.yieldNow();
+  }
+}
+
+Future<void> _paintInkGrainDotsCooperatively(
+  Canvas canvas,
+  NoteObject object,
+  _InkWorkBudget budget,
+) async {
+  if (usesPaperTooth(object.brushPreset) ||
+      object.brush != BrushKind.pencil ||
+      object.strokeWidth <= 1.5) {
+    return;
+  }
+  // Match inkGrainDots' raw evaluation and anchor order, while allowing a large
+  // historical pencil stroke to stop during both evaluation and recording.
+  final raw = <InkDisplaySample>[];
+  for (var i = 0; i < object.points.length; i++) {
+    final point = inkGeometryPoint(
+      object.points[i],
+      raw.isEmpty ? null : raw.last.point,
+      object.brushPreset,
+    );
+    if (raw.isNotEmpty && sameInkGeometrySample(raw.last.point, point)) {
+      raw[raw.length - 1] = InkDisplaySample(point, raw.last.width);
+    } else {
+      raw.add(
+        InkDisplaySample(
+          point,
+          inkPointWidth(
+            point,
+            i == 0 ? null : object.points[i - 1],
+            object.brushPreset,
+          ),
+        ),
+      );
+    }
+    if (budget.exhausted) await budget.yieldNow();
+  }
+  final radius = inkSmoothingRadius(object.smoothing);
+  final paint = Paint()
+    ..isAntiAlias = true
+    ..color = Color(object.color)
+        .withValues(alpha: inkOpacity(object.brushPreset) * .2);
+  for (var i = 0; i < raw.length; i += 3) {
+    var sample = raw[i];
+    if (i > 0 && i < raw.length - 1) {
+      sample = InkBezierSegment(
+        InkDisplaySample.lerp(raw[i], raw[i - 1], radius),
+        raw[i],
+        InkDisplaySample.lerp(raw[i], raw[i + 1], radius),
+      ).at(.5);
+    }
+    final point = sample.point;
+    final angle = point.orientation + i * 2.399963;
+    canvas.drawCircle(
+      point.offset +
+          Offset(math.cos(angle), math.sin(angle)) * sample.width * .23,
+      math.max(.12, sample.width * .07),
+      paint,
     );
     if (budget.exhausted) await budget.yieldNow();
   }
@@ -1390,16 +1477,11 @@ List<(double, double)> inkSegmentContactIntervals(
 // Minkowski sum of the eraser segment and the reflected rectangular nib.
 // Constant nibs are exact; varying nibs retain the existing conservative
 // endpoint envelope, now anisotropic rather than a long-edge-radius circle.
-List<_Interval> _rectangularContactIntervals(
+List<Offset> _rectangularSweepOffsets(
   InkDisplaySample a,
   InkDisplaySample b,
   NoteObject object,
-  Offset c,
-  Offset d,
-  double radius,
 ) {
-  final pageA = objectToPage(object, a.point.offset);
-  final pageB = objectToPage(object, b.point.offset);
   final origin = objectToPage(object, Offset.zero);
   final offsets = <Offset>[];
   final centeredA = InkDisplaySample(a.point.copyWith(x: 0, y: 0), a.width);
@@ -1413,6 +1495,17 @@ List<_Interval> _rectangularContactIntervals(
       offsets.add(objectToPage(object, point) - origin);
     }
   }
+  return offsets;
+}
+
+List<_Interval> _rectangularContactIntervals(
+  Offset pageA,
+  Offset pageB,
+  List<Offset> offsets,
+  Offset c,
+  Offset d,
+  double radius,
+) {
   final points =
       [
         for (final offset in offsets) ...[c - offset, d - offset],
@@ -1581,19 +1674,22 @@ InkEraseResult eraseInkObjects(
     final display = inkDisplaySamples(object);
     final samplePoints = display.map((sample) => sample.point).toList();
     final scale = math.max(object.scaleX.abs(), object.scaleY.abs());
+    final rectangular = usesRectangularInkNib(object.brushPreset);
     // Width changes continuously; using the larger segment endpoint is a
     // conservative envelope that also removes the visible edge of a brush.
     if (samplePoints.length == 1) {
       final p = objectToPage(object, samplePoints.first.offset);
-      final rectangular = usesRectangularInkNib(object.brushPreset);
+      final offsets = rectangular
+          ? _rectangularSweepOffsets(display.first, display.first, object)
+          : const <Offset>[];
       final r = radius + display.first.width * scale / 2;
       var hit = false;
       for (var j = 0; j < eraserPath.length; j++) {
         if (rectangular
             ? _rectangularContactIntervals(
-                display.first,
-                display.first,
-                object,
+                p,
+                p,
+                offsets,
                 eraserPath[j],
                 eraserPath[math.min(j + 1, eraserPath.length - 1)],
                 radius,
@@ -1631,9 +1727,7 @@ InkEraseResult eraseInkObjects(
           radius +
           math.max(display[i - 1].width, display[i].width) *
               scale *
-              (usesRectangularInkNib(object.brushPreset)
-                  ? math.sqrt(10) / 6
-                  : .5);
+              (rectangular ? math.sqrt(10) / 6 : .5);
       final cuts = <_Interval>[];
       final segmentBox = Rect.fromPoints(pageA, pageB).inflate(r);
       // Build only if clipping is needed; empty pages and full-coverage fast
@@ -1641,21 +1735,25 @@ InkEraseResult eraseInkObjects(
       final nearby = (eraserSegments ??= EraserSegmentIndex(
         eraserPath,
       )).query(segmentBox);
+      // Nib geometry depends on this display edge, not the eraser segment.
+      // Prepare it lazily once, even when many candidate sweeps overlap.
+      List<Offset>? rectangularOffsets;
       for (final j in nearby) {
         // The final point already belongs to the preceding sweep. Testing it
         // again as a circular tap would overcut a wide elliptical side nib.
         if (eraserPath.length > 1 && j == eraserPath.length - 1) continue;
         final c = eraserPath[j],
             d = eraserPath[math.min(j + 1, eraserPath.length - 1)];
-        if (!segmentBox.overlaps(Rect.fromPoints(c, d).inflate(0.0001))) {
-          continue;
-        }
         cuts.addAll(
-          usesRectangularInkNib(object.brushPreset)
+          rectangular
               ? _rectangularContactIntervals(
-                  display[i - 1],
-                  display[i],
-                  object,
+                  pageA,
+                  pageB,
+                  rectangularOffsets ??= _rectangularSweepOffsets(
+                    display[i - 1],
+                    display[i],
+                    object,
+                  ),
                   c,
                   d,
                   radius,
@@ -1676,10 +1774,18 @@ InkEraseResult eraseInkObjects(
                 )
               : _capsuleIntervals(pageA, pageB, c, d, r),
         );
+        if (wholeStroke && cuts.isNotEmpty) break;
+      }
+      // Whole-stroke mode only needs one contact, not sorted cuts or fragments.
+      if (wholeStroke) {
+        if (cuts.isNotEmpty) {
+          changed = true;
+          break;
+        }
+        continue;
       }
       final merged = _mergeIntervals(cuts);
       if (merged.isNotEmpty) changed = true;
-      if (wholeStroke && changed) break;
       var from = 0.0;
       for (final cut in merged) {
         if (cut.start > from + 1e-8) {

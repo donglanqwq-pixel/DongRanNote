@@ -3,7 +3,9 @@ import UIKit
 
 /// Owns only OS execution assertions. SDK objects remain on the original Dart
 /// actor, including when the app changes state or an assertion expires.
-@MainActor final class NotesTransferExecutionBridge: NSObject, FlutterPlugin {
+// Flutter's default platform channel calls this delegate on the main thread.
+// Its Objective-C protocol does not declare that isolation.
+@MainActor final class NotesTransferExecutionBridge: NSObject, @preconcurrency FlutterPlugin {
   private static var execution: GlobalSendTransferExecution?
   private static var setupFailed = false
   private static var leases: [String: GlobalSendTransferExecution.Lease] = [:]

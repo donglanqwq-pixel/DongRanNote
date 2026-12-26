@@ -9,18 +9,19 @@ class CommittedNoteSyncRead {
     required List<NoteFolder> folders,
     required Map<String, AssetRecord> assets,
     required this.catalogRevision,
+    required int syncSourceRevision,
     required this.restoreEpoch,
-    required LibraryRepository owner,
-    required NotebookCatalogEntry entry,
-  }) : folders = List.unmodifiable(folders),
-       assets = Map.unmodifiable(assets),
-       _owner = owner,
-       _entry = entry;
+    required this._owner,
+    required this._entry,
+  }) : _syncSourceRevision = syncSourceRevision,
+       folders = List.unmodifiable(folders),
+       assets = Map.unmodifiable(assets);
 
   final Notebook notebook;
   final List<NoteFolder> folders;
   final Map<String, AssetRecord> assets;
   final int catalogRevision, restoreEpoch;
+  final int _syncSourceRevision;
   final LibraryRepository _owner;
   final NotebookCatalogEntry _entry;
 }
@@ -51,9 +52,13 @@ extension LibrarySyncSource on LibraryRepository {
       attachments[assetId] = bytes.asUnmodifiableView();
     }
     return _ordered(() async {
-      if (!_syncReadCurrent(read) || !shouldContinue()) return null;
+      if (!_syncReadCurrent(read, sourceOnly: true) || !shouldContinue()) {
+        return null;
+      }
       await _validateRead();
-      if (!_syncReadCurrent(read) || !shouldContinue()) return null;
+      if (!_syncReadCurrent(read, sourceOnly: true) || !shouldContinue()) {
+        return null;
+      }
       return LibrarySnapshot(
         notebooks: List.unmodifiable([read.notebook]),
         folders: read.folders,
@@ -64,11 +69,18 @@ extension LibrarySyncSource on LibraryRepository {
     });
   }
 
-  bool _syncReadCurrent(CommittedNoteSyncRead read) =>
+  // Source-only custody excludes preferences/recent navigation. Application,
+  // merge and single-note revision writes keep the full catalog guard by default.
+  bool _syncReadCurrent(
+    CommittedNoteSyncRead read, {
+    bool sourceOnly = false,
+  }) =>
       identical(read._owner, this) &&
       !_closed &&
       !_idle.stopping &&
-      _catalogRevision == read.catalogRevision &&
+      (sourceOnly
+          ? _syncSourceRevision == read._syncSourceRevision
+          : _catalogRevision == read.catalogRevision) &&
       _restoreEpoch == read.restoreEpoch &&
       identical(_entries[read.notebook.id], read._entry);
 
@@ -84,12 +96,17 @@ extension LibrarySyncSource on LibraryRepository {
       await _validateRead();
       final entry = _entries[id];
       if (entry == null) throw const FormatException('笔记不存在');
-      return (entry: entry, revision: _catalogRevision, epoch: _restoreEpoch);
+      return (
+        entry: entry,
+        revision: _catalogRevision,
+        sourceRevision: _syncSourceRevision,
+        epoch: _restoreEpoch,
+      );
     });
     bool current() =>
         !_closed &&
         !_idle.stopping &&
-        _catalogRevision == baseline.revision &&
+        _syncSourceRevision == baseline.sourceRevision &&
         _restoreEpoch == baseline.epoch &&
         identical(_entries[id], baseline.entry) &&
         shouldContinue();
@@ -135,6 +152,7 @@ extension LibrarySyncSource on LibraryRepository {
       folders: ancestors.reversed.toList(),
       assets: assets,
       catalogRevision: baseline.revision,
+      syncSourceRevision: baseline.sourceRevision,
       restoreEpoch: baseline.epoch,
       owner: this,
       entry: baseline.entry,
@@ -158,7 +176,8 @@ extension LibrarySyncSource on LibraryRepository {
     }
     final asset = read.assets[assetId];
     if (asset == null) throw ArgumentError('附件不属于本次笔记读取');
-    bool current() => _syncReadCurrent(read) && shouldContinue();
+    bool current() =>
+        _syncReadCurrent(read, sourceOnly: true) && shouldContinue();
     if (!current()) return null;
     final bytes = await store.read('asset/$assetId');
     if (!current()) return null;

@@ -519,7 +519,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(BackdropFilter), findsOneWidget);
     final glass = tester.widget<BackdropFilter>(find.byType(BackdropFilter));
-    expect(glass.filter.toString(), contains('30.0'));
+    expect(
+      glass.filter,
+      NoteGlassSurface.filterFor(
+        1,
+        brightness: Theme.of(tester.element(find.byType(BackdropFilter)))
+            .brightness,
+      ),
+    );
     expect(
       find.byWidgetPredicate(
         (w) =>

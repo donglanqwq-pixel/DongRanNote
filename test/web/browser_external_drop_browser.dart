@@ -9,6 +9,7 @@ import 'package:web/web.dart' as web;
 
 void main() {
   final drops = <List<ExternalDropPayload>>[];
+  final rejections = <List<String>>[];
   final errors = <String>[];
   var begins = 0;
   var acceptAll = true;
@@ -17,6 +18,7 @@ void main() {
 
   setUp(() {
     drops.clear();
+    rejections.clear();
     errors.clear();
     begins = 0;
     acceptAll = true;
@@ -27,7 +29,10 @@ void main() {
         begins++;
         return beginOk;
       },
-      onDrop: (values) async => drops.add(values),
+      onDrop: (values, rejected) async {
+        drops.add(values);
+        rejections.add(rejected);
+      },
       onError: errors.add,
     );
   });
@@ -152,7 +157,10 @@ void main() {
           begins++;
           return true;
         },
-        onDrop: (values) async => drops.add(values),
+        onDrop: (values, rejected) async {
+          drops.add(values);
+          rejections.add(rejected);
+        },
         onError: errors.add,
       );
       web.File file(String name, String value) => web.File(
@@ -210,6 +218,7 @@ void main() {
         ('text/uri-list', 'https://example.test/image.png'),
       ]) {
         drops.clear();
+        rejections.clear();
         final transfer = web.DataTransfer()
           ..setData(type, value)
           ..setData('text/plain', 'https://example.test/image.png');
@@ -445,6 +454,7 @@ void main() {
   test('header rejection aborts and releases each request', () async {
     for (final scenario in ['length', 'mime', 'http']) {
       drops.clear();
+      rejections.clear();
       errors.clear();
       final harness = installFetch((url, init) {
         final stream = ControlledStream();
@@ -526,6 +536,7 @@ void main() {
     expect(harness.requests, hasLength(2));
     await Future<void>.delayed(const Duration(milliseconds: 50));
     drops.clear();
+    rejections.clear();
     errors.clear();
     final before = harness.requests.length;
     transfer = web.DataTransfer()
@@ -571,14 +582,77 @@ void main() {
     expect(drops, isEmpty);
   });
 
-  test('invalid image signatures fail the whole batch', () async {
-    final transfer = web.DataTransfer();
-    transfer.items.add(pngFile('bad.png', Uint8List.fromList([1, 2, 3])));
-    fire('drop', transfer);
-    await waitFor(() => errors.isNotEmpty);
-    expect(errors.single, '仅支持 PNG、JPEG、WebP 和 BMP 图片');
-    expect(drops, isEmpty);
-  });
+  test(
+    'a lone invalid image reports failure without an empty import',
+    () async {
+      final transfer = web.DataTransfer();
+      transfer.items.add(pngFile('bad.png', Uint8List.fromList([1, 2, 3])));
+      fire('drop', transfer);
+      await waitFor(() => errors.isNotEmpty);
+      expect(errors.single, '仅支持 PNG、JPEG、WebP 和 BMP 图片');
+      expect(drops, isEmpty);
+    },
+  );
+
+  test(
+    'mixed bad files preserve valid bytes, text, order and one delivery',
+    () async {
+      final transfer = web.DataTransfer();
+      transfer.items.add(pngFile('first.png'));
+      transfer.items.add(pngFile('bad.png', Uint8List.fromList([1, 2, 3])));
+      transfer.items.add(
+        web.File(
+          <JSAny>[
+            Uint8List.fromList([255]).toJS,
+          ].toJS,
+          'bad.txt',
+        ),
+      );
+      transfer.items.add(pngFile('empty.png', Uint8List(0)));
+      transfer.items.add(pngFile('last.png'));
+      transfer.setData('text/plain', 'valid accompanying text');
+      fire('drop', transfer);
+      await waitFor(() => drops.isNotEmpty);
+      expect(drops, hasLength(1));
+      expect(drops.single.map((item) => item.name), [
+        'first.png',
+        'last.png',
+        null,
+      ]);
+      expect(drops.single[0].bytes, png());
+      expect(drops.single[1].bytes, png());
+      expect(drops.single[2].text, 'valid accompanying text');
+      expect(errors, isEmpty);
+      expect(rejections.single.join('\n'), contains('仅支持 PNG'));
+      expect(rejections.single.join('\n'), contains('拖入图片为空'));
+    },
+  );
+
+  test(
+    'a failed remote image releases its request and preserves the next image',
+    () async {
+      final harness = installFetch((url, init) {
+        final stream = ControlledStream();
+        if (url.endsWith('bad.png')) return imageResponse(stream, status: 500);
+        stream.enqueue(png());
+        stream.close();
+        return imageResponse(stream);
+      });
+      final transfer = web.DataTransfer()
+        ..setData(
+          'text/html',
+          '<img src="https://example.test/bad.png"><img src="https://example.test/good.png">',
+        );
+      fire('drop', transfer);
+      await waitFor(() => drops.isNotEmpty);
+      expect(harness.requests, hasLength(2));
+      expect(harness.signals.first.aborted, true);
+      expect(drops, hasLength(1));
+      expect(drops.single.single.bytes, png());
+      expect(errors, isEmpty);
+      expect(rejections.single.single, '图片请求失败（HTTP 500）');
+    },
+  );
 
   test('dispose removes listeners and suppresses callbacks', () async {
     receiver.dispose();

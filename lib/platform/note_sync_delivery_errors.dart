@@ -5,6 +5,20 @@ import 'note_sync_windows_receiver.dart';
 
 typedef NoteDispatchStep = (String, String, NativeBatchStage);
 
+/// A failed NWListener keeps returning networkError on every accept, even
+/// after the interface recovers. A normal idle accept resets the streak.
+class AppleListenerHealth {
+  int _failedAccepts = 0;
+
+  bool needsRebind(NativeCallStatus status) {
+    if (status != NativeCallStatus.networkError) {
+      _failedAccepts = 0;
+      return false;
+    }
+    return ++_failedAccepts >= 3;
+  }
+}
+
 String noteSyncConnectionFailure(NativeCallStatus status) =>
     status == NativeCallStatus.tlsError
     ? '收件安全连接失败，正在等待重新连接'

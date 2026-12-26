@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import stat
 import struct
 import tempfile
@@ -174,12 +175,38 @@ def bundle_entries(app: Path) -> list[Path]:
     return entries
 
 
+def snapshot_origin(path: Path, version: str) -> dict[str, str]:
+    """A working-tree ZIP can contain changes beyond its base commit."""
+    if not path.is_file():
+        return {}
+    try:
+        source = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise PackageError('Cannot read source MANIFEST.json') from error
+    if not isinstance(source, dict) or source.get('application') != '冬冉Note':
+        return {}
+    if source.get('version') != version:
+        raise PackageError('Source MANIFEST.json version differs from Runner.app')
+    result = {}
+    head = source.get('head')
+    if isinstance(head, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head):
+        result['source_base_commit'] = head
+    archive = source.get('archive')
+    if isinstance(archive, str) and re.fullmatch(r'DongRanNote-\d{8}-\d{9}-source\.zip', archive):
+        result['source_archive'] = archive
+    return result
+
+
 def package_app(app: Path, output: Path, commit: str = 'unknown', *,
                 expected_bundle_id: str | None = None,
                 expected_version: str | None = None) -> dict:
     app = app.absolute()
     output = output.absolute()
     info = validate_app(app, expected_bundle_id, expected_version)
+    origin = {}
+    if commit == 'unknown':
+        version = f"{info.get('CFBundleShortVersionString')}+{info.get('CFBundleVersion')}"
+        origin = snapshot_origin(Path(__file__).resolve().parents[1] / 'MANIFEST.json', version)
     entries = bundle_entries(app)
     if output.suffix != '.ipa':
         raise PackageError('Output must have .ipa extension')
@@ -232,7 +259,7 @@ def package_app(app: Path, output: Path, commit: str = 'unknown', *,
             'kind': 'unsigned-ios-manual-signing-input', 'signed_by_this_tool': False,
             'installable_without_signing': False, 'device_tested': False,
             'native_test_status': 'not-run-by-packager',
-            'source_commit': commit, 'bundle_id': info['CFBundleIdentifier'],
+            'source_commit': commit, **origin, 'bundle_id': info['CFBundleIdentifier'],
             'version': info.get('CFBundleShortVersionString'), 'build': info.get('CFBundleVersion'),
             'archive': output.name, 'sha256': digest, 'bytes': temporary_path.stat().st_size,
             'entries': len(entries),

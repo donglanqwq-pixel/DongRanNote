@@ -39,6 +39,13 @@ const _last = NoteSyncDevice(
 );
 
 class _FlowSync extends FakeSyncController {
+  @override
+  String? aliasFor(NoteSyncDevice device) => switch (device.deviceId) {
+    'desktop-a10001' => '书桌电脑 · 家里',
+    'desktop-b20002' => '书桌电脑 · 学校',
+    _ => null,
+  };
+
   _FlowSync(String notebookId) {
     registered = true;
     devices = [_first, _second, _last];
@@ -209,7 +216,10 @@ void main() {
           // Same-name devices must remain distinguishable at the task itself.
           expect(
             find
-                .descendant(of: group, matching: find.textContaining('b20002'))
+                .descendant(
+                  of: group,
+                  matching: find.textContaining('书桌电脑 · 学校'),
+                )
                 .hitTestable(),
             findsWidgets,
           );
@@ -244,9 +254,14 @@ void main() {
         final earlier = find.byKey(const ValueKey('conflict-0'));
         expect(earlier, findsOneWidget);
         expect(
-          find.descendant(of: earlier, matching: find.textContaining('a10001')),
+          find.descendant(
+            of: earlier,
+            matching: find.textContaining('书桌电脑 · 家里'),
+          ),
           findsOneWidget,
         );
+        expect(find.textContaining('a10001'), findsNothing);
+        expect(find.textContaining('b20002'), findsNothing);
 
         await tester.ensureVisible(manage);
         await tester.pumpAndSettle();

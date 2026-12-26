@@ -124,7 +124,9 @@ void main() {
     );
     expect(lowHeavy, greaterThan(lowLight * 1.6));
     expect(lowHeavy, greaterThan(side * 2));
-    await File('artifacts/reports/legacy-build-root/physical-tilt.png').writeAsBytes(
+    final output = File('artifacts/reports/legacy-build-root/physical-tilt.png');
+    await output.parent.create(recursive: true);
+    await output.writeAsBytes(
       (await im.toByteData(format: ImageByteFormat.png))!.buffer.asUint8List(),
     );
     im.dispose();

@@ -16,6 +16,9 @@ import 'package:lightweight_notes/data/pdf_search_text.dart';
 
 class _Cache implements DerivedCache {
   final entries = <String, (String, Uint8List)>{};
+  Completer<void>? pauseSearchWrite;
+  final searchWriteStarted = Completer<void>();
+  bool failSearchWrite = false;
   @override
   Future<Uint8List?> get(String key, String version) async =>
       entries[key]?.$1 == version ? entries[key]?.$2 : null;
@@ -23,8 +26,14 @@ class _Cache implements DerivedCache {
   Future<bool> containsVersion(String key, String version) async =>
       entries[key]?.$1 == version;
   @override
-  Future<void> put(String key, String version, Uint8List data) async =>
-      entries[key] = (version, data);
+  Future<void> put(String key, String version, Uint8List data) async {
+    if (key.startsWith('s/')) {
+      if (!searchWriteStarted.isCompleted) searchWriteStarted.complete();
+      await pauseSearchWrite?.future;
+      if (failSearchWrite) throw StateError('Cache unavailable');
+    }
+    entries[key] = (version, data);
+  }
   @override
   Future<void> remove(String key) async => entries.remove(key);
   @override
@@ -269,6 +278,107 @@ void main() {
       media.pause!.complete();
       expect(await pending, isEmpty);
       expect(raw.derivedCache.entries, isEmpty);
+    },
+  );
+
+  test(
+    'matches precede slow cache admission and writes retain backpressure',
+    () async {
+      final raw = _Store();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(raw),
+      );
+      addTearDown(repo.close);
+      await repo.saveNotebook(
+        _note(
+          'one',
+          pages: [
+            NotePage(id: 'p1', objects: [_text('t1', 'needle')]),
+            NotePage(id: 'p2', objects: [_text('t2', 'needle')]),
+          ],
+        ),
+      );
+      final media = _Media(repo);
+      addTearDown(media.dispose);
+      final gate = raw.derivedCache.pauseSearchWrite = Completer<void>();
+      final iterator = StreamIterator(
+        NoteSearch(repo, media).library('needle', shouldContinue: () => true),
+      );
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.hits.single.pageId, 'p1');
+      expect(raw.derivedCache.searchWriteStarted.isCompleted, isFalse);
+      final next = iterator.moveNext();
+      await raw.derivedCache.searchWriteStarted.future;
+      expect(media.reads, 1);
+      gate.complete();
+      expect(await next, isTrue);
+      expect(iterator.current.hits.single.pageId, 'p2');
+      await iterator.cancel();
+    },
+  );
+
+  test(
+    'cancellation after publishing skips optional cache admission',
+    () async {
+      final raw = _Store();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(raw),
+      );
+      addTearDown(repo.close);
+      await repo.saveNotebook(_note('one'));
+      final media = _Media(repo);
+      addTearDown(media.dispose);
+      var active = true;
+      final iterator = StreamIterator(
+        NoteSearch(repo, media).library('needle', shouldContinue: () => active),
+      );
+      expect(await iterator.moveNext(), isTrue);
+      active = false;
+      expect(await iterator.moveNext(), isFalse);
+      expect(raw.derivedCache.searchWriteStarted.isCompleted, isFalse);
+    },
+  );
+
+  test(
+    'cache failure preserves published results without a search issue',
+    () async {
+      final raw = _Store();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(raw),
+      );
+      addTearDown(repo.close);
+      await repo.saveNotebook(_note('one'));
+      final media = _Media(repo);
+      addTearDown(media.dispose);
+      raw.derivedCache.failSearchWrite = true;
+      final updates = await NoteSearch(
+        repo,
+        media,
+      ).library('needle', shouldContinue: () => true).toList();
+      expect(updates.expand((update) => update.hits), hasLength(2));
+      expect(updates.where((update) => update.issue != null), isEmpty);
+    },
+  );
+
+  test(
+    'replacement after publishing prevents cache writes for the old generation',
+    () async {
+      final raw = _Store();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(raw),
+      );
+      addTearDown(repo.close);
+      await repo.saveNotebook(_note('one'));
+      final backup = await repo.exportBackup();
+      final media = _Media(repo);
+      addTearDown(media.dispose);
+      final iterator = StreamIterator(
+        NoteSearch(repo, media).library('needle', shouldContinue: () => true),
+      );
+      expect(await iterator.moveNext(), isTrue);
+      await repo.restoreBackup(backup, replace: true);
+      expect(await iterator.moveNext(), isFalse);
+      expect(raw.derivedCache.searchWriteStarted.isCompleted, isFalse);
     },
   );
 }

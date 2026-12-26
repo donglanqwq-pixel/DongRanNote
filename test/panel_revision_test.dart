@@ -15,6 +15,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
+import 'package:lightweight_notes/ui/note_color_controls.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 
 void main() {
@@ -156,7 +157,14 @@ void main() {
             NoteGlassSurface.foregroundOf(chipContext),
           );
           expect(palette.height, closeTo(palette.width * 3 / 8, .01));
-          expect(find.text('100%'), findsOneWidget);
+          final opacityControl = find.ancestor(
+            of: find.byKey(const ValueKey('brush-opacity')),
+            matching: find.byType(NoteColorSlider),
+          );
+          expect(
+            find.descendant(of: opacityControl, matching: find.text('100%')),
+            findsOneWidget,
+          );
           expect(find.text('2.6'), findsOneWidget);
           final surface = tester.widget<NoteGlassSurface>(panel);
           expect(surface.borderColor, Colors.transparent);
@@ -217,6 +225,7 @@ void main() {
             '插入文字',
             '插入媒体',
             '文件',
+            '框选截图',
             '笔记与页面',
             '收起工具栏',
             '设置',

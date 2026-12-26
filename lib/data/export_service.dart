@@ -22,6 +22,11 @@ import 'pdf_ink_form.dart';
 
 enum ExportFormat { pdf, png, jpg }
 
+/// The thumbnail is no longer needed; no partial raster is published.
+class ThumbnailRenderCancelled implements Exception {
+  const ThumbnailRenderCancelled();
+}
+
 class ExportOptions {
   const ExportOptions({
     this.format = ExportFormat.pdf,
@@ -207,7 +212,28 @@ class ExportService {
         4096,
       );
 
-  Future<Uint8List> renderImage(NotePage page, ExportOptions options) async {
+  Future<Uint8List> renderImage(
+    NotePage page,
+    ExportOptions options, {
+    bool Function()? shouldContinue,
+  }) async {
+    void checkShouldContinue() {
+      if (shouldContinue != null && !shouldContinue()) {
+        throw const ThumbnailRenderCancelled();
+      }
+    }
+
+    checkShouldContinue();
+    final workSlice = Stopwatch()..start();
+    Future<void> checkpoint() async {
+      checkShouldContinue();
+      if (shouldContinue != null && workSlice.elapsedMicroseconds >= 2000) {
+        await Future<void>.delayed(Duration.zero);
+        checkShouldContinue();
+        workSlice.reset();
+      }
+    }
+
     final width = (page.width * options.scale).ceil();
     final height = (page.height * options.scale).ceil();
     if (width < 1 ||
@@ -241,6 +267,7 @@ class ExportService {
       }
       flattened?.dispose();
       flattened = next;
+      checkShouldContinue();
       recorder = ui.PictureRecorder();
       canvas = Canvas(recorder)..drawImage(next, Offset.zero, Paint());
       documentCoordinates();
@@ -249,6 +276,7 @@ class ExportService {
     }
 
     try {
+      if (shouldContinue != null) await checkpoint();
       if (options.format == ExportFormat.jpg) {
         canvas.drawRect(
           Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
@@ -266,6 +294,7 @@ class ExportService {
       if (options.includeBackground) {
         if (page.background.kind == BackgroundKind.markdown) {
           await media.loadMarkdown(page);
+          if (shouldContinue != null) await checkpoint();
         } else if (page.background.assetId != null) {
           final image = await media.loadBackground(
             page,
@@ -274,18 +303,29 @@ class ExportService {
           );
           recordedImageBytes += image.width * image.height * 4;
           recordedImages++;
+          if (shouldContinue != null) await checkpoint();
         }
         painter.paintBackground(canvas);
       }
       for (var index = 0; index < page.objects.length; index++) {
+        if (shouldContinue != null) await checkpoint();
         final object = page.objects[index];
         if (object.type == ObjectType.image) {
           if (object.assetId == null) throw const FormatException('图片缺少原始资源');
           final image = await media.loadImage(object.assetId!);
           recordedImageBytes += image.width * image.height * 4;
           recordedImages++;
+          if (shouldContinue != null) await checkpoint();
         }
-        painter.paintObject(canvas, object);
+        if (shouldContinue == null) {
+          painter.paintObject(canvas, object);
+        } else {
+          await painter.paintObjectCooperatively(
+            canvas,
+            object,
+            checkShouldContinue: checkShouldContinue,
+          );
+        }
         // A recorded picture retains every source image, independently of the
         // LRU. Flatten batches so a long page does not retain all decoded originals.
         if (index < page.objects.length - 1 &&
@@ -293,6 +333,7 @@ class ExportService {
           await flattenBatch();
         }
       }
+      if (shouldContinue != null) await checkpoint();
       canvas.restore();
       NotePainter(
         page: page.copyWith(objects: []),
@@ -306,8 +347,10 @@ class ExportService {
       ).paint(canvas, Size(width.toDouble(), height.toDouble()));
       finalPicture = recorder.endRecording();
       output = await finalPicture.toImage(width, height);
+      checkShouldContinue();
       if (options.format != ExportFormat.jpg) {
         final bytes = await output.toByteData(format: ui.ImageByteFormat.png);
+        checkShouldContinue();
         if (bytes == null) throw StateError('PNG 编码失败');
         return bytes.buffer.asUint8List(
           bytes.offsetInBytes,
@@ -315,8 +358,9 @@ class ExportService {
         );
       }
       final raw = await output.toByteData(format: ui.ImageByteFormat.rawRgba);
+      checkShouldContinue();
       if (raw == null) throw StateError('图像读取失败');
-      return await compute(
+      final encoded = await compute(
         _encodeJpeg,
         _JpegTask(
           width,
@@ -326,6 +370,8 @@ class ExportService {
         ),
         debugLabel: 'notes.export.jpeg',
       );
+      checkShouldContinue();
+      return encoded;
     } finally {
       if (recorder.isRecording) recorder.endRecording().dispose();
       finalPicture?.dispose();
@@ -483,11 +529,10 @@ class ExportService {
             _shape(canvas, object);
           case ObjectType.image:
             if (object.assetId == null) throw const FormatException('导出图片资源缺失');
-            final image = await media.loadImage(object.assetId!);
             await _image(
               canvas,
               document,
-              image,
+              () => media.loadImage(object.assetId!),
               object.crop,
               object.width,
               object.height,
@@ -682,7 +727,7 @@ class ExportService {
           await _image(
             canvas,
             document,
-            image,
+            () async => image,
             page.background.crop,
             page.width,
             page.height,
@@ -698,15 +743,10 @@ class ExportService {
     }
     if (kind == BackgroundKind.pdf || kind == BackgroundKind.image) {
       final tone = appearance.pdfLightness(page.background);
-      final image = await media.loadBackground(
-        page,
-        pixels: pixels,
-        pdfLightness: tone,
-      );
       await _image(
         canvas,
         document,
-        image,
+        () => media.loadBackground(page, pixels: pixels, pdfLightness: tone),
         page.background.crop,
         page.width,
         page.height,
@@ -747,7 +787,7 @@ class ExportService {
   Future<void> _image(
     pdf.PdfGraphics canvas,
     pdf.PdfDocument document,
-    ui.Image image,
+    Future<ui.Image> Function() loadImage,
     Rect crop,
     double width,
     double height, {
@@ -757,6 +797,9 @@ class ExportService {
     final key = cacheKey;
     var embedded = key == null ? null : cache?[key];
     if (embedded == null) {
+      // The PDF owns its embedded pixels independently of the display LRU.
+      // Do not read/decode an evicted original just to reuse that same stream.
+      final image = await loadImage();
       final byteCost = image.width * image.height * 4;
       if (_pdfRasterBytes + byteCost > 96 * 1024 * 1024) {
         throw const FormatException('PDF 原图展开预算超过 96 MiB，请按页码分批导出或调整原图尺寸');
@@ -832,7 +875,7 @@ class ExportService {
       await _image(
         canvas,
         document,
-        image,
+        () async => image!,
         const Rect.fromLTWH(0, 0, 1, 1),
         object.width,
         object.height,

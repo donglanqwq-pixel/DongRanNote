@@ -129,8 +129,8 @@ class AppleSyncPreparation(unittest.TestCase):
     def test_bundle_abi_accepts_upper_and_lowercase_hex_and_rejects_previous_abi(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         header_name = 'packages/globalsend_core/include/globalsend/gs.h'
-        for value, accepted in (('0x0001007E', True), ('0x0001007e', True),
-                                ('0x0001007d', False)):
+        for value, accepted in (('0X00010080', True), ('0x00010080', True),
+                                ('0x0001007f', False)):
             with self.subTest(value=value), ZipFile(bundle) as archive:
                 original_read = archive.read
 
@@ -144,7 +144,7 @@ class AppleSyncPreparation(unittest.TestCase):
                     if accepted:
                         prepare.validate_bundle(bundle)
                     else:
-                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.126'):
+                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.128'):
                             prepare.validate_bundle(bundle)
 
     def test_source_staging_preserves_the_official_script_and_does_not_configure_runner(self):
@@ -487,6 +487,23 @@ class AppleSyncPreparation(unittest.TestCase):
         with patch.object(prepare.sys, 'platform', 'darwin'), \
                 patch.object(prepare.subprocess, 'run', side_effect=inspect), \
                 self.assertRaisesRegex(ValueError, 'arm64.*gs_batch_sync_relay_details'):
+            prepare.verify_runner(binary)
+
+    def test_missing_file_dispatch_export_fails_the_runner_check(self):
+        binary = self.root / 'Runner'
+        binary.write_bytes(b'fixture')
+
+        def inspect(command, **options):
+            if command[1] == 'lipo':
+                text = 'arm64'
+            else:
+                text = '\n'.join('_' + name for name in prepare.REQUIRED_EXPORTS
+                                 if name != 'gs_batch_dispatch_pump_file_apple')
+            return prepare.subprocess.CompletedProcess(command, 0, text)
+
+        with patch.object(prepare.sys, 'platform', 'darwin'), \
+                patch.object(prepare.subprocess, 'run', side_effect=inspect), \
+                self.assertRaisesRegex(ValueError, 'arm64.*gs_batch_dispatch_pump_file_apple'):
             prepare.verify_runner(binary)
 
 

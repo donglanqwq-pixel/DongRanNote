@@ -19,6 +19,7 @@ import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
 import 'support/font_fixtures.dart';
+import 'support/host_pdfium.dart';
 
 Future<void> _settle(WidgetTester tester) async {
   // Native PDF rasterisation and repository saves need real async turns;
@@ -63,9 +64,7 @@ void main() {
     final folder = Directory('build/test_pdf_cache');
     await folder.create(recursive: true);
     Pdfrx.cacheDirectoryPath = folder.absolute.path;
-    Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-        .absolute
-        .path;
+    useHostPdfium();
     await pdfrxFlutterInitialize();
     final doc = pdf.PdfDocument();
     for (var i = 0; i < 3; i++) {

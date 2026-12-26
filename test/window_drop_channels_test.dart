@@ -85,7 +85,8 @@ void main() {
         accept: (_) => true,
         onBegin: (_) => true,
         onError: (message) => fail(message),
-        onDrop: (items) async => deliveries.add('$label:${items.single.text}'),
+        onDrop: (items, _) async =>
+            deliveries.add('$label:${items.single.text}'),
       );
       addTearDown(value.dispose);
       return value;
@@ -129,7 +130,7 @@ void main() {
       accept: (_) => true,
       onBegin: (_) => true,
       onError: (message) => fail(message),
-      onDrop: (_) async {},
+      onDrop: (_, _) async {},
     );
     addTearDown(receiver.dispose);
     expect(primary.calls, ['enable']);

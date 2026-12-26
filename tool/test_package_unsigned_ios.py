@@ -160,6 +160,17 @@ class UnsignedPackagingTests(unittest.TestCase):
             self.assertTrue(archive.getinfo('Payload/Runner.app/Runner').external_attr >> 16 & 0o111)
             self.assertEqual(plistlib.loads(archive.read('Payload/Runner.app/Info.plist')), self.info)
 
+    def test_working_tree_archive_records_origin_not_a_claim_of_exact_commit(self):
+        source = {'application': '冬冉Note', 'version': '0.3.0+3', 'head': 'b' * 40,
+                  'archive': 'DongRanNote-20261224-145934182-source.zip'}
+        (self.root / 'MANIFEST.json').write_text(json.dumps(source), encoding='utf-8')
+        with mock.patch('package_unsigned_ios.__file__', str(self.root / 'tool/package_unsigned_ios.py')):
+            report = package_app(self.app, self.out)
+            self.assertEqual(report['source_commit'], 'unknown')
+            self.assertEqual(report['source_base_commit'], source['head'])
+            self.assertEqual(report['source_archive'], source['archive'])
+            self.assertNotIn('source_base_commit', self.package())
+
     def test_preserves_internal_symlink(self):
         (self.app / 'asset').write_text('fixture')
         self.symlink(self.app / 'linked', 'asset')

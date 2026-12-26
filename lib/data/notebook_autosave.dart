@@ -13,6 +13,9 @@ class NotebookAutosave {
   Notebook? _pending;
   Future<void>? _running;
   Timer? _timer;
+  Timer? _syncTimer;
+  bool _syncPending = false;
+  bool _touching = false;
   int _operations = 0;
   bool _due = false;
   Object? _error;
@@ -21,8 +24,10 @@ class NotebookAutosave {
   bool get hasPendingChanges =>
       _running != null || _pending != null || _error != null;
 
-  void schedule(Notebook note) {
+  void schedule(Notebook note, {bool syncing = false}) {
     _pending = note;
+    _syncPending = syncing;
+    _scheduleSync();
     _operations++;
     if (_operations == operationLimit) {
       _timer?.cancel();
@@ -33,7 +38,26 @@ class NotebookAutosave {
     }
   }
 
+  // Preserve the ordinary operation and age limits. A connected editor can
+  // publish sooner, but shouldn't start encoding in the middle of the next pen
+  // gesture just because the previous one ended 800 ms ago.
+  void setTouching(bool value) {
+    if (_touching == value) return;
+    _touching = value;
+    if (_syncPending) _scheduleSync();
+  }
+
+  void _scheduleSync() {
+    _syncTimer?.cancel();
+    if (_syncPending && !_touching) {
+      _syncTimer = Timer(const Duration(milliseconds: 800), _checkpoint);
+    }
+  }
+
   void _checkpoint() {
+    _syncPending = false;
+    _syncTimer?.cancel();
+    _syncTimer = null;
     _timer?.cancel();
     _timer = null;
     if (_running != null) {
@@ -52,6 +76,19 @@ class NotebookAutosave {
         await save(note);
         _error = null;
         _errorStack = null;
+        // Re-admitting the exact immutable snapshot during its write does not
+        // create another revision. Coalesce only after success so a failed
+        // attempt still leaves that pending snapshot available for retry.
+        if (identical(_pending, note)) {
+          _pending = null;
+          _operations = 0;
+          _due = false;
+          _syncPending = false;
+          _syncTimer?.cancel();
+          _syncTimer = null;
+          _timer?.cancel();
+          _timer = null;
+        }
         onErrorChanged(null);
       } catch (error, stack) {
         _error = error;

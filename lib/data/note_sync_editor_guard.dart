@@ -19,6 +19,7 @@ class NoteSyncEditorGuard {
 
   final _editors = <String, Map<Object, NoteSyncEditorBarrier>>{};
   final _opening = <String, Set<Object>>{};
+  final _publicationWatchers = <String, Map<Object, void Function()>>{};
   final _availabilityListeners = <void Function()>{};
   Future<void>? _tail;
 
@@ -66,6 +67,31 @@ class NoteSyncEditorGuard {
       if (entries?.isEmpty ?? false) _editors.remove(noteId);
       if (changed) _notifyAvailability();
     };
+  }
+
+  /// Installed only inside an admitted editor barrier. The editor owns both
+  /// its final write protection and its release when that barrier completes.
+  void Function() watchPublication(
+    String noteId,
+    void Function() beforePublish,
+  ) {
+    final token = Object();
+    (_publicationWatchers[noteId] ??= {})[token] = beforePublish;
+    return () {
+      final entries = _publicationWatchers[noteId];
+      entries?.remove(token);
+      if (entries?.isEmpty ?? false) _publicationWatchers.remove(noteId);
+    };
+  }
+
+  /// Synchronous admission immediately before the durable content write. Any
+  /// rejection unwinds the existing save barriers, including earlier owners.
+  void beforePublish(Iterable<String> noteIds) {
+    for (final id in noteIds.toSet().toList()..sort()) {
+      for (final callback in _publicationWatchers[id]?.values.toList() ?? []) {
+        callback();
+      }
+    }
   }
 
   Future<T> withSavedEditor<T>(String noteId, Future<T> Function() apply) =>

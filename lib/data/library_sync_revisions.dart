@@ -34,6 +34,146 @@ Map<String, int> _syncCanonicalVersion(Map input) {
   return {for (final key in keys) key: result[key]!};
 }
 
+const _syncRevisionComputeMinBytes = 512 * 1024;
+
+/// Keep admitted entries stable during scans, even when the working set
+/// exceeds the budget. A hit still rereads and compares all custody bytes.
+class _SyncRevisionDecodeCache {
+  static const _maxBytes = 24 * 1024 * 1024;
+  static const _maxEntries = 32;
+  final _entries =
+      <String, ({Uint8List body, NoteSyncRevision revision, int size})>{};
+  int _bytes = 0;
+
+  ({Uint8List body, NoteSyncRevision revision, int size})? operator [](
+    String contentId,
+  ) => _entries[contentId];
+
+  void remove(String contentId) {
+    final entry = _entries.remove(contentId);
+    if (entry != null) _bytes -= entry.size;
+  }
+
+  // Prune only after a full, validated source capture. A partial scan (or
+  // reading conflict history) cannot tell which other heads are still hot.
+  void retainWorkingSet(Set<String> revisions) {
+    for (final id in _entries.keys.toList()) {
+      if (!revisions.contains(id)) remove(id);
+    }
+  }
+
+  void clear() {
+    _entries.clear();
+    _bytes = 0;
+  }
+
+  void restore(
+    String contentId,
+    ({Uint8List body, NoteSyncRevision revision, int size}) entry,
+  ) {
+    _entries[contentId] = entry;
+    _bytes += entry.size;
+  }
+
+  Future<void> remember(
+    String contentId,
+    Uint8List body,
+    NoteSyncRevision revision,
+  ) async {
+    if (_entries.length >= _maxEntries) return;
+    // Count all retained payloads plus an allowance for map/address/version
+    // objects. The snapshot message shares the projection's owned byte lists.
+    var size =
+        body.length +
+        1024 +
+        (contentId.length +
+                revision.noteId.length +
+                revision.message.revisionId.length) *
+            2;
+    final slice = Stopwatch()..start();
+    for (final entry in revision.message.upserts.entries) {
+      size +=
+          entry.value.length +
+          256 +
+          (entry.key.id.length + entry.key.parentId.length) * 2;
+      if (size > _maxBytes - _bytes) return;
+      if (slice.elapsedMicroseconds >= 2000) {
+        await yieldPageWork();
+        slice.reset();
+      }
+    }
+    for (final entry in revision.message.outgoingAttachments.entries) {
+      size += entry.value.length + 128 + entry.key.length * 2;
+    }
+    for (final version in [
+      revision.message.version,
+      ...revision.message.parents,
+    ]) {
+      for (final key in version.keys) {
+        size += 128 + key.length * 2;
+      }
+    }
+    if (size > _maxBytes - _bytes) return;
+    // Storage readers may return mutable buffers. Own the exact verified body
+    // so later in-place damage cannot also change our comparison baseline.
+    final ownedBody = Uint8List(body.length);
+    slice.reset();
+    for (var start = 0; start < body.length; start += 256 * 1024) {
+      final end = (start + 256 * 1024).clamp(start, body.length);
+      ownedBody.setRange(start, end, body, start);
+      if (slice.elapsedMicroseconds >= 2000) {
+        await yieldPageWork();
+        slice.reset();
+      }
+    }
+    _entries[contentId] = (
+      body: ownedBody.asUnmodifiableView(),
+      revision: revision,
+      size: size,
+    );
+    _bytes += size;
+  }
+}
+
+NoteSyncRevision _materializeSyncRevision(
+  (NoteSyncMessage, Map<String, Uint8List>) input,
+) {
+  final (message, attachments) = input;
+  return NoteSyncRevision.fromMessage(
+    message,
+    projection: message.kind == NoteSyncMessageKind.delete
+        ? null
+        : message.materialize(receivedAttachments: attachments),
+  );
+}
+
+// Finish attachment-free bodies in the decoding isolate, avoiding a second
+// transfer of their decoded records. Store access remains with the caller.
+(NoteSyncMessage, NoteSyncRevision?) _decodeSyncRevision(Uint8List body) {
+  final message = NoteSyncMessage.decode(body);
+  if (message.kind == NoteSyncMessageKind.delta) {
+    throw const FormatException('保管的修订必须是完整快照或删除');
+  }
+  if (message.upserts.keys.any(
+    (address) => address.kind == NoteSyncRecordKind.asset,
+  )) {
+    return (message, null);
+  }
+  final revision = _materializeSyncRevision((message, const {}));
+  return (revision.message, revision);
+}
+
+Uint8List _encodeSyncRevision(NoteSyncMessage message) => message.encode();
+
+bool _largeSyncRevisionMessage(NoteSyncMessage message) {
+  var encodedRecordBytes = 0;
+  for (final bytes in message.upserts.values) {
+    encodedRecordBytes += ((bytes.length + 2) ~/ 3) * 4;
+    if (encodedRecordBytes >= _syncRevisionComputeMinBytes) return true;
+  }
+  return false;
+}
+
 extension LibrarySyncRevisions on LibraryRepository {
   Future<String> _syncRevisionVersionKey(
     String noteId,
@@ -83,7 +223,10 @@ extension LibrarySyncRevisions on LibraryRepository {
     });
   }
 
-  Future<NoteSyncEpochLease> acquireSyncEpochLease() => _ordered(() async {
+  // An idle receive poll takes this lease even when no peer connects.
+  // Preserve its place in the writer queue and its restore barrier, but
+  // don't cancel the in-progress cache build on every accept timeout.
+  Future<NoteSyncEpochLease> acquireSyncEpochLease() => _serialized(() async {
     await _validateRead();
     final epoch = await _readSyncEpoch();
     if (_syncEpochLeaseCount++ == 0) {
@@ -130,32 +273,93 @@ extension LibrarySyncRevisions on LibraryRepository {
         return _readSyncRevision(contentId);
       });
 
-  Future<NoteSyncRevision?> _readSyncRevision(String contentId) async {
+  /// A cold outbox can compare the original snapshot envelope without
+  /// materializing the notebook or loading any of its attachments. This
+  /// message is only for matching an existing task, never for a new send.
+  Future<NoteSyncMessage?> readSyncSnapshotForMatch(
+    String contentId,
+    int remainingBytes,
+  ) => _ordered(() async {
+    await _validateRead();
+    final body = await store.read('${_syncRevisionRoot(contentId)}/body');
+    if (body == null || body.length > remainingBytes) return null;
+    final message = body.length >= _syncRevisionComputeMinBytes
+        ? await compute(NoteSyncMessage.decode, body)
+        : NoteSyncMessage.decode(body);
+    if (message.kind == NoteSyncMessageKind.delta ||
+        NoteSyncRevision.contentIdFor(message.noteId, message.revisionId) !=
+            contentId) {
+      return null;
+    }
+    return message;
+  });
+
+  Future<NoteSyncRevision?> _readSyncRevision(
+    String contentId, {
+    Future<Uint8List?> Function(String key)? readBytes,
+  }) async {
+    final read = readBytes ?? store.read;
     final root = _syncRevisionRoot(contentId);
-    final body = await store.read('$root/body');
-    if (body == null) return null;
-    final message = NoteSyncMessage.decode(body);
-    if (message.kind == NoteSyncMessageKind.delta) {
-      throw const FormatException('保管的修订必须是完整快照或删除');
+    final body = await read('$root/body');
+    if (body == null) {
+      _syncRevisionDecodeCache.remove(contentId);
+      return null;
     }
     final attachments = <String, Uint8List>{};
+    final cached = _syncRevisionDecodeCache[contentId];
+    if (cached != null) {
+      // Invalidate before any awaited validation, including failed reads.
+      _syncRevisionDecodeCache.remove(contentId);
+      if (await sameSyncBytes(body, cached.body)) {
+        var sameAttachments = true;
+        for (final entry
+            in cached.revision.message.outgoingAttachments.entries) {
+          final bytes = await read(
+            await _syncRevisionAssetKey(root, entry.key),
+          );
+          if (bytes == null) throw const FormatException('保管的修订附件缺失');
+          attachments[entry.key] = bytes;
+          if (!await sameSyncBytes(bytes, entry.value)) {
+            sameAttachments = false;
+          }
+        }
+        if (sameAttachments) {
+          // Retain the same owned baseline without another body copy.
+          _syncRevisionDecodeCache.restore(contentId, cached);
+          return cached.revision;
+        }
+      }
+    }
+    final largeBody = body.length >= _syncRevisionComputeMinBytes;
+    final (message, preparedRevision) = largeBody
+        ? await compute(
+            _decodeSyncRevision,
+            body,
+            debugLabel: 'notes.sync.revision.decode',
+          )
+        : _decodeSyncRevision(body);
+    var attachmentBytes = 0;
     for (final address in message.upserts.keys) {
       if (address.kind != NoteSyncRecordKind.asset) continue;
-      final bytes = await store.read(
-        await _syncRevisionAssetKey(root, address.id),
-      );
+      final bytes =
+          attachments[address.id] ??
+          await read(await _syncRevisionAssetKey(root, address.id));
       if (bytes == null) throw const FormatException('保管的修订附件缺失');
       attachments[address.id] = bytes;
+      attachmentBytes += bytes.length;
     }
-    final revision = NoteSyncRevision.fromMessage(
-      message,
-      projection: message.kind == NoteSyncMessageKind.delete
-          ? null
-          : message.materialize(receivedAttachments: attachments),
-    );
+    final NoteSyncRevision revision =
+        preparedRevision ??
+        (largeBody || attachmentBytes >= _syncRevisionComputeMinBytes
+            ? await compute(_materializeSyncRevision, (
+                message,
+                attachments,
+              ), debugLabel: 'notes.sync.revision.materialize')
+            : _materializeSyncRevision((message, attachments)));
     if (revision.contentId != contentId) {
       throw const FormatException('保管的修订身份不符');
     }
+    await _syncRevisionDecodeCache.remember(contentId, body, revision);
     return revision;
   }
 
@@ -195,9 +399,19 @@ extension LibrarySyncRevisions on LibraryRepository {
     }
     final root = _syncRevisionRoot(revision.contentId);
     final writes = <String, Uint8List>{};
-    final existingBody = await store.read('$root/body');
+    // Share the same bytes between damage validation and immutable comparison,
+    // including absent keys. This snapshot belongs only to this queued write.
+    final existingBytes = <String, Uint8List?>{};
+    Future<Uint8List?> readOnce(String key) async {
+      if (!existingBytes.containsKey(key)) {
+        existingBytes[key] = await store.read(key);
+      }
+      return existingBytes[key];
+    }
+
+    final existingBody = await readOnce('$root/body');
     Future<void> immutable(String key, Uint8List bytes) async {
-      final existing = await store.read(key);
+      final existing = await readOnce(key);
       if (existing != null && !listEquals(existing, bytes)) {
         throw const StoreConflictException(message: '不可变同步修订身份已被其他内容占用');
       }
@@ -206,8 +420,17 @@ extension LibrarySyncRevisions on LibraryRepository {
 
     // A published body with missing/corrupt attachments is damage, not an
     // invitation to silently reconstruct the original custody record.
-    if (existingBody != null) await _readSyncRevision(revision.contentId);
-    await immutable('$root/body', revision.message.encode());
+    if (existingBody != null) {
+      await _readSyncRevision(revision.contentId, readBytes: readOnce);
+    }
+    final encodedBody = _largeSyncRevisionMessage(revision.message)
+        ? await compute(
+            _encodeSyncRevision,
+            revision.message,
+            debugLabel: 'notes.sync.revision.encode',
+          )
+        : _encodeSyncRevision(revision.message);
+    await immutable('$root/body', encodedBody);
     final canonicalVersion = _syncCanonicalVersion(revision.message.version);
     await immutable(
       await _syncRevisionVersionKey(revision.noteId, canonicalVersion),

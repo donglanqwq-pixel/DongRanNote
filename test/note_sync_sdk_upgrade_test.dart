@@ -38,9 +38,16 @@ void main() {
           .path,
       0x1007d,
     ),
+    (
+      '1.126',
+      File(
+        'artifacts/reports/verification/gs-metadata/legacy-sdk126/globalsend_sdk.dll',
+      ).absolute.path,
+      0x1007e,
+    ),
   ]) {
     test(
-      '1.126 reopens real ${legacy.$1} tasks and holds without retargeting or reenqueuing',
+      '1.127 reopens real ${legacy.$1} tasks and holds without retargeting or reenqueuing',
       () async {
         final root = await (await Directory(
           'build/tool-temp',
@@ -85,7 +92,7 @@ void main() {
           ).absolute.path,
         );
         expect(old.abiVersion, legacy.$3);
-        expect(current.abiVersion, 0x1007e);
+        expect(current.abiVersion, 0x1007f);
         var store = old.openBatchStore(options);
         try {
           store.submit(

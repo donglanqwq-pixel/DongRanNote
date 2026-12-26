@@ -88,7 +88,7 @@ void main() {
     final reference = await imageOf(t, paint(12, view, direct: true));
     double mse(img.Image im) {
       var sum = 0.0;
-      for (var y = 0; y < 384; y++)
+      for (var y = 0; y < 384; y++) {
         for (var x = 0; x < 384; x++) {
           final a = im.getPixel(x, y), b = reference.getPixel(x, y);
           sum +=
@@ -96,6 +96,7 @@ void main() {
               math.pow(a.g - b.g, 2) +
               math.pow(a.b - b.b, 2);
         }
+      }
       return sum / (384 * 384 * 3);
     }
 

@@ -19,7 +19,6 @@ class NoteSyncRevision {
     if (projection == null || projection.noteId != message.noteId) {
       throw ArgumentError('修订需要同一本笔记的完整投影');
     }
-    projection.toSnapshot();
     return NoteSyncRevision._(
       NoteSyncMessage.snapshot(
         projection: projection,

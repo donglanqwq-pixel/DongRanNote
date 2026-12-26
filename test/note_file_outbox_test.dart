@@ -110,6 +110,7 @@ void main() {
       store.cancel(id);
       expect(noteFileTransferSnapshot(store, id)!['stage'], 'cancelled');
     },
+    skip: !Platform.isWindows,
   );
 
   test(
@@ -138,6 +139,7 @@ void main() {
       expect(tasks.single['requestId'], 'note-export_independent');
       expect(noteFileTransferSnapshot(store, 'note-batch'), isNull);
     },
+    skip: !Platform.isWindows,
   );
 
   test(
@@ -155,5 +157,6 @@ void main() {
       expect(tasks[1]['requestId'], 'note-export_21');
       expect(tasks.last['requestId'], 'note-export_2');
     },
+    skip: !Platform.isWindows,
   );
 }

@@ -25,12 +25,15 @@ class NoteSyncMessage {
     List<Map<String, int>> parents,
     Map<NoteSyncAddress, Uint8List> upserts,
     Set<NoteSyncAddress> removed,
-    Map<String, Uint8List> outgoingAttachments,
-  ) : version = ownSyncVersion(version),
-      parents = ownSyncParents(parents),
-      upserts = _own(upserts),
-      removed = Set.unmodifiable(removed),
-      outgoingAttachments = _own(outgoingAttachments) {
+    Map<String, Uint8List> outgoingAttachments, {
+    bool projectionOwned = false,
+  }) : version = ownSyncVersion(version),
+       parents = ownSyncParents(parents),
+       upserts = projectionOwned ? upserts : _own(upserts),
+       removed = Set.unmodifiable(removed),
+       outgoingAttachments = projectionOwned
+           ? outgoingAttachments
+           : _own(outgoingAttachments) {
     _string(noteId);
     _string(revisionId);
     if (kind == NoteSyncMessageKind.delta) {
@@ -64,6 +67,7 @@ class NoteSyncMessage {
     projection.records,
     {},
     projection.attachments,
+    projectionOwned: true,
   );
 
   factory NoteSyncMessage.delta({

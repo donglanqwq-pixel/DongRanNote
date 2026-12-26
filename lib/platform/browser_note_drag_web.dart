@@ -218,6 +218,7 @@ class BrowserNoteDragImplementation {
   void _warm(DragFileOffer? offer) {
     if (_warming?.revision == offer?.revision) return;
     _warmTimer?.cancel();
+    _warmTimer = null;
     _warmFile = null;
     _queuedFile = null;
     _warming = offer;
@@ -356,7 +357,7 @@ class BrowserNoteDragImplementation {
 
   void dispose() {
     _disposed = true;
-    _warmTimer?.cancel();
+    _warm(null);
     _finish();
     _fallback?.remove();
     for (final (target, name, listener) in _listeners) {

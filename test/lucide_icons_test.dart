@@ -116,7 +116,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    check('brush selected chip');
+    final selected = tester.widgetList<ChoiceChip>(find.byType(ChoiceChip)).singleWhere((chip) => chip.selected);
+    expect(selected.showCheckmark, isFalse);
+    check('brush selected chip', requireIcon: false);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(

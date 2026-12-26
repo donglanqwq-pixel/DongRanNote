@@ -41,7 +41,7 @@ Future<void> main() async {
         repository: repository,
         child: IdleLibraryMaintenance(
           repository: repository,
-          child: !kIsWeb && defaultTargetPlatform == TargetPlatform.windows
+          child: NoteWindows.supported
               ? NoteWindows(
                   editorApp: (editor) =>
                       NotesApp(repository: repository, home: editor),

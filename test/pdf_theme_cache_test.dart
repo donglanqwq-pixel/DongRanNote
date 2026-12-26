@@ -11,6 +11,7 @@ import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/data/pdf_lightness.dart';
 import 'package:pdf/pdf.dart' as pdf;
 import 'package:pdfrx/pdfrx.dart';
+import 'support/host_pdfium.dart';
 
 class _CountingMedia extends MediaService {
   _CountingMedia(super.repository, {super.beforeCacheCommitForTesting})
@@ -49,16 +50,7 @@ void main() {
   setUpAll(() async {
     await Directory('build/test_pdf_cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    for (final path in [
-      'build/native_assets/linux/libpdfium.so',
-      'build/native_assets/macos/libpdfium.dylib',
-      'build/native_assets/windows/pdfium.dll',
-    ]) {
-      if (File(path).existsSync()) {
-        Pdfrx.pdfiumModulePath = File(path).absolute.path;
-        break;
-      }
-    }
+    useHostPdfium();
   });
   test('theme switch isolates exact and upgrade fallback; source PDF remains reusable', () async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());

@@ -15,8 +15,10 @@ import 'package:pdfrx/pdfrx.dart';
 import 'package:lightweight_notes/platform/third_party_licenses.dart';
 
 import 'support/font_fixtures.dart';
+import 'support/host_pdfium.dart';
 
-const evidence = 'artifacts/reports/verification/vector-watermark-20261117/software-icon';
+const evidence =
+    'artifacts/reports/verification/vector-watermark-20261117/software-icon';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -52,9 +54,7 @@ void main() {
     await Directory(evidence).create(recursive: true);
     await Directory('build/test_pdf_cache').create(recursive: true);
     Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache').absolute.path;
-    Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-        .absolute
-        .path;
+    useHostPdfium();
   });
   tearDown(() => media.dispose());
 
@@ -148,10 +148,20 @@ void main() {
               ),
             )).bytes,
           )!;
-          final iconPixel = pdfImage.getPixel((214 * scale), (168 * scale));
-          expect(iconPixel.r, closeTo(179, 3));
-          expect(iconPixel.g, closeTo(185, 3));
-          expect(iconPixel.b, closeTo(188, 3));
+          // The paper-and-pen artwork has a transparent surround, not a tile.
+          for (final image in [pdfImage, canvasImage]) {
+            final surround = image.getPixel(214 * scale, 168 * scale);
+            expect(surround.r, closeTo(255, 3));
+            expect(surround.g, closeTo(254, 3));
+            expect(surround.b, closeTo(250, 3));
+            final paper = image.getPixel(
+              (218.904 * scale).floor(),
+              (172.304 * scale).floor(),
+            );
+            expect(paper.r, closeTo(255, 3));
+            expect(paper.g, closeTo(251, 3));
+            expect(paper.b, closeTo(246, 3));
+          }
           var iconDifference = 0.0;
           for (var y = 167 * scale; y < 178 * scale; y++) {
             for (var x = 214 * scale; x < 225 * scale; x++) {
@@ -257,8 +267,17 @@ void main() {
         expect(originalImage.r, closeTo(210, 2));
         expect(originalImage.g, closeTo(45, 2));
         expect(originalImage.b, closeTo(65, 2));
-        final iconBackground = output.getPixel(214 * 4, 168 * 4);
-        expect(iconBackground.r, closeTo(179, 3));
+        final iconSurround = output.getPixel(214 * 4, 168 * 4);
+        expect(iconSurround.r, closeTo(255, 3));
+        expect(iconSurround.g, closeTo(254, 3));
+        expect(iconSurround.b, closeTo(250, 3));
+        final iconPaper = output.getPixel(
+          (218.904 * 4).floor(),
+          (172.304 * 4).floor(),
+        );
+        expect(iconPaper.r, closeTo(255, 3));
+        expect(iconPaper.g, closeTo(251, 3));
+        expect(iconPaper.b, closeTo(246, 3));
         await File('$evidence/image-and-icon-pdf-4x.jpg')
             .writeAsBytes(img.encodeJpg(output, quality: 95));
         rendered.dispose();
@@ -362,10 +381,19 @@ void main() {
         }
       }
       if (format == ExportFormat.png) {
-        final iconBackground = image.getPixel(310, 330);
-        expect(iconBackground.r, closeTo((255 + 37) / 2, 2));
-        expect(iconBackground.g, closeTo((254 + 56) / 2, 2));
-        expect(iconBackground.b, closeTo((250 + 73) / 2, 2));
+        final iconSurround = image.getPixel(310, 330);
+        expect(iconSurround.r, closeTo(255, 2));
+        expect(iconSurround.g, closeTo(254, 2));
+        expect(iconSurround.b, closeTo(250, 2));
+        // Interior samples avoid the paper edge and the thin blue ruling.
+        final iconPaper = image.getPixel(329, 343);
+        expect(iconPaper.r, closeTo(255, 2));
+        expect(iconPaper.g, closeTo((254 + 248) / 2, 2));
+        expect(iconPaper.b, closeTo((250 + 239) / 2, 2));
+        final orangePen = image.getPixel(339, 339);
+        expect(orangePen.r, closeTo((255 + 232) / 2, 2));
+        expect(orangePen.g, closeTo((254 + 161) / 2, 2));
+        expect(orangePen.b, closeTo((250 + 90) / 2, 2));
         expect(minimum, closeTo((255 + 83) / 2, 2));
       } else {
         // JPEG's ringing can overshoot the darkest edge; compare the full

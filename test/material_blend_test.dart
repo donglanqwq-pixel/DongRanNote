@@ -16,6 +16,8 @@ import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/menu_motion.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'glass_tone_pair_test.dart' show expectedGlassBlur;
+
 import 'text_font_menu_visual_test.dart' show loadMenuFonts, cardGeometry;
 
 const output = 'artifacts/reports/verification/glass-transparency-20261126';
@@ -242,78 +244,86 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
-  testWidgets('glass pairs dark and light tints with their theme', (
-    tester,
-  ) async {
-    late Color light, dark;
-    void expectThemeTokens(BuildContext context, Brightness brightness) {
-      final theme = Theme.of(context);
-      final base = brightness == Brightness.dark
-          ? const Color(0x0f151820)
-          : const Color(0x0ffff9f0);
-      final accent = theme.extension<NoteAccentTheme>()!.accent!;
-      final surface = NoteGlassSurface.backgroundOf(context);
-      expect(
-        surface,
-        Color.lerp(base, accent, .045)!.withValues(alpha: base.a),
-      );
-      final foreground = brightness == Brightness.dark
-          ? const Color(0xfff4f6fa)
-          : const Color(0xff171b23);
-      expect(NoteGlassSurface.foregroundOf(context), foreground);
-      expect(
-        NoteGlassSurface.secondaryForegroundOf(context),
-        foreground.withValues(alpha: .95),
-      );
-      expect(NoteGlassSurface.accentOf(context), accent);
-      final background = Color.alphaBlend(
-        surface,
-        NoteGlassSurface.toneMappedColor(
-          theme.scaffoldBackgroundColor,
-          brightness: brightness,
-        ),
-      );
-      final ink = NoteGlassSurface.accentForegroundOf(context);
-      final a = ink.computeLuminance(), b = background.computeLuminance();
-      expect(
-        ((a > b ? a : b) + .05) / ((a > b ? b : a) + .05),
-        greaterThanOrEqualTo(4.5),
-      );
-    }
+  testWidgets(
+    'neutral glass pairs mapped brightness and foreground with their theme',
+    (tester) async {
+      late Color light, dark;
+      late Color lightMapped, darkMapped;
+      void expectThemeTokens(BuildContext context, Brightness brightness) {
+        final theme = Theme.of(context);
+        final accent = theme.extension<NoteAccentTheme>()!.accent!;
+        final surface = NoteGlassSurface.backgroundOf(context);
+        expect(surface, Colors.transparent);
+        final foreground = brightness == Brightness.dark
+            ? const Color(0xfff4f6fa)
+            : const Color(0xff171b23);
+        expect(NoteGlassSurface.foregroundOf(context), foreground);
+        expect(
+          NoteGlassSurface.secondaryForegroundOf(context),
+          foreground.withValues(alpha: .95),
+        );
+        expect(NoteGlassSurface.accentOf(context), accent);
+        final background = Color.alphaBlend(
+          surface,
+          NoteGlassSurface.toneMappedColor(
+            theme.scaffoldBackgroundColor,
+            brightness: brightness,
+          ),
+        );
+        final ink = NoteGlassSurface.accentForegroundOf(context);
+        final a = ink.computeLuminance(), b = background.computeLuminance();
+        expect(
+          ((a > b ? a : b) + .05) / ((a > b ? b : a) + .05),
+          greaterThanOrEqualTo(4.5),
+        );
+      }
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Row(
-          children: [
-            Theme(
-              data: buildNoteTheme(Brightness.light, seed: '3b82f6'),
-              child: Builder(
-                builder: (context) {
-                  light = NoteGlassSurface.backgroundOf(context);
-                  expectThemeTokens(context, Brightness.light);
-                  return const SizedBox.shrink();
-                },
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Row(
+            children: [
+              Theme(
+                data: buildNoteTheme(Brightness.light, seed: '3b82f6'),
+                child: Builder(
+                  builder: (context) {
+                    light = NoteGlassSurface.backgroundOf(context);
+                    lightMapped = NoteGlassSurface.toneMappedColor(
+                      const Color(0xff808080),
+                      brightness: Brightness.light,
+                    );
+                    expectThemeTokens(context, Brightness.light);
+                    return const SizedBox.shrink();
+                  },
+                ),
               ),
-            ),
-            Theme(
-              data: buildNoteTheme(Brightness.dark, seed: '3b82f6'),
-              child: Builder(
-                builder: (context) {
-                  dark = NoteGlassSurface.backgroundOf(context);
-                  expectThemeTokens(context, Brightness.dark);
-                  return const SizedBox.shrink();
-                },
+              Theme(
+                data: buildNoteTheme(Brightness.dark, seed: '3b82f6'),
+                child: Builder(
+                  builder: (context) {
+                    dark = NoteGlassSurface.backgroundOf(context);
+                    darkMapped = NoteGlassSurface.toneMappedColor(
+                      const Color(0xff808080),
+                      brightness: Brightness.dark,
+                    );
+                    expectThemeTokens(context, Brightness.dark);
+                    return const SizedBox.shrink();
+                  },
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
-      ),
-    );
-    expect(light, isNot(dark));
-    expect(light.computeLuminance(), greaterThan(dark.computeLuminance()));
-    expect(light.a, closeTo(0x0f / 255, .00001));
-    expect(dark.a, closeTo(0x0f / 255, .00001));
-  });
+      );
+      expect(light, Colors.transparent);
+      expect(dark, Colors.transparent);
+      expect(
+        lightMapped.computeLuminance(),
+        greaterThan(darkMapped.computeLuminance()),
+      );
+      expect(light.a, 0);
+      expect(dark.a, 0);
+    },
+  );
   testWidgets(
     'explicit presence and popup glass ramp sigma with actual motion',
     (tester) async {
@@ -474,11 +484,11 @@ void main() {
       final newWarm = rgb(raster, const Offset(572, 130));
       final oldSpread = difference(oldBlue, oldWarm);
       final newSpread = difference(newBlue, newWarm);
-      expect(current.a, closeTo(0x0f / 255, .00001));
+      expect(current.a, 0);
       expect(
         newSpread,
         greaterThan(oldSpread),
-        reason: 'the thin theme tint retains more backdrop color than the legacy thick tint',
+        reason: 'neutral mapped glass retains more backdrop color than the legacy thick tint',
       );
       await record(tester, '${dark ? 'dark' : 'light'}-controlled-rgba', {
         'oldBlue': oldBlue,
@@ -492,7 +502,7 @@ void main() {
       for (final progress in [0.0, .25, .5, 1.0]) {
         expect(
           NoteGlassSurface.blurFor(progress),
-          ui.ImageFilter.blur(sigmaX: 30 * progress, sigmaY: 30 * progress),
+          expectedGlassBlur(30 * progress),
         );
       }
       expect(tester.takeException(), isNull);
@@ -566,13 +576,32 @@ void main() {
       );
       final menu = cardGeometry(tester).menu as Rect;
       final after = await frame(tester, root, 'library-${scene.$1}-sampled');
-      // Left interior avoids centered row text, dividers and the rounded edge.
+      // Sample actual command-row interiors: adding export commands changes the
+      // menu height, so fixed fractions no longer identify the same backdrop.
       final points = [
-        for (final fraction in [.2, .4, .6, .8])
-          Offset(menu.left + 18, menu.top + menu.height * fraction + 5),
+        for (final label in [
+          '重命名',
+          '复制',
+          '移动',
+          '收藏',
+          '置顶',
+          '导出 PDF / 图片',
+          '导出可编辑笔记',
+          '删除',
+        ])
+          Offset(
+            menu.left + 18,
+            tester.getRect(find.widgetWithText(TextButton, label)).center.dy,
+          ),
       ];
+      final colors = [for (final point in points) rgb(after, point)];
+      final spatialSpread = [
+        for (var i = 0; i < colors.length; i++)
+          for (var j = i + 1; j < colors.length; j++)
+            difference(colors[i], colors[j]),
+      ].reduce((a, b) => a > b ? a : b);
       expect(
-        difference(rgb(after, points.first), rgb(after, points[2])),
+        spatialSpread,
         greaterThan(1),
         reason: 'the actual winter backdrop must retain spatial color variation through the menu',
       );
@@ -710,10 +739,7 @@ void main() {
         expectedForeground,
       );
       final fieldContext = tester.element(field);
-      expect(
-        NoteGlassSurface.backgroundOf(fieldContext).a,
-        closeTo(0x0f / 255, .00001),
-      );
+      expect(NoteGlassSurface.backgroundOf(fieldContext).a, 0);
       await frame(tester, root, '$name-properties-stable');
       await tester.tap(find.byTooltip('字体'));
       await menuFrames(tester, root, '$name-font');
@@ -772,6 +798,7 @@ void main() {
         tester.widget<BackdropFilter>(drawerFilter).filter,
         NoteGlassSurface.filterFor(
           drawerMotion.value,
+          sigma: 60,
           brightness: Theme.of(tester.element(drawerGlass)).brightness,
         ),
       );

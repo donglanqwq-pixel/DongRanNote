@@ -97,7 +97,9 @@ void main() {
   });
 
   for (final dark in [true, false]) {
-    testWidgets('phone swipe drawer and drag to trash, dark=$dark', (tester) async {
+    testWidgets('phone swipe drawer and drag to trash, dark=$dark', (
+      tester,
+    ) async {
       await tester.runAsync(() async {
         await (FontLoader('NotoSansSC')
               ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
@@ -114,20 +116,35 @@ void main() {
       final folder = await repo.createFolder('课程资料');
       final note = await repo.createNotebook('课堂笔记');
       final boundary = GlobalKey();
-      await mount(tester,repo,size: const Size(390,844),platform:TargetPlatform.android,
-        brightness:dark?Brightness.dark:Brightness.light, boundary:boundary);
+      await mount(
+        tester,
+        repo,
+        size: const Size(390, 844),
+        platform: TargetPlatform.android,
+        brightness: dark ? Brightness.dark : Brightness.light,
+        boundary: boundary,
+      );
       final card = noteCard(note.id);
       expect(tester.getSize(card).width, greaterThan(155));
-      expect(tester.getTopLeft(card).dy, tester.getTopLeft(folderCard(folder.id)).dy);
-      await capture(tester,boundary,'phone-grid-$dark');
-      await tester.drag(card, const Offset(-80,0));
+      expect(
+        tester.getTopLeft(card).dy,
+        tester.getTopLeft(folderCard(folder.id)).dy,
+      );
+      await capture(tester, boundary, 'phone-grid-$dark');
+      await tester.drag(card, const Offset(-80, 0));
       await tester.pumpAndSettle();
-      expect(tester.state<ScaffoldState>(find.byType(Scaffold).first).isDrawerOpen, isTrue);
+      expect(
+        tester.state<ScaffoldState>(find.byType(Scaffold).first).isDrawerOpen,
+        isTrue,
+      );
       expect(find.text('重命名'), findsNothing);
-      await capture(tester,boundary,'phone-drawer-$dark');
+      await capture(tester, boundary, 'phone-drawer-$dark');
       await tester.drag(find.byType(Drawer), const Offset(-280, 0));
       await tester.pumpAndSettle();
-      expect(tester.state<ScaffoldState>(find.byType(Scaffold).first).isDrawerOpen, isFalse);
+      expect(
+        tester.state<ScaffoldState>(find.byType(Scaffold).first).isDrawerOpen,
+        isFalse,
+      );
       if (dark) {
         await tester.tap(find.byKey(const ValueKey('library-select')));
         await tester.pumpAndSettle();
@@ -136,20 +153,23 @@ void main() {
         await tester.pumpAndSettle();
       }
       final pointer = await tester.startGesture(tester.getCenter(card));
-      await tester.pump(const Duration(milliseconds:510));
-      await pointer.moveBy(const Offset(0,40));
+      await tester.pump(const Duration(milliseconds: 510));
+      await pointer.moveBy(const Offset(0, 40));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds:300));
+      await tester.pump(const Duration(milliseconds: 300));
       final target = find.byKey(const ValueKey('library-drop-trash'));
-      expect(target,findsOneWidget);
+      expect(target, findsOneWidget);
       await pointer.moveTo(tester.getCenter(target));
       await tester.pumpAndSettle();
-      await capture(tester,boundary,'phone-trash-$dark');
+      await capture(tester, boundary, 'phone-trash-$dark');
       await pointer.up();
       await tester.pumpAndSettle();
-      expect(repo.catalogEntry(note.id)?.deletedAt,isNotNull);
-      expect(repo.folders.firstWhere((f)=>f.id==folder.id).deletedAt, dark?isNotNull:isNull);
-      expect(tester.takeException(),isNull);
+      expect(repo.catalogEntry(note.id)?.deletedAt, isNotNull);
+      expect(
+        repo.folders.firstWhere((f) => f.id == folder.id).deletedAt,
+        dark ? isNotNull : isNull,
+      );
+      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       await repo.close();
     });
@@ -157,18 +177,57 @@ void main() {
 
   for (final dark in [false, true]) {
     for (final scale in [1.0, 1.6]) {
-      testWidgets('phone drawer blank and list swipe dark=$dark scale=$scale', (tester) async {
+      testWidgets('phone drawer blank and list swipe dark=$dark scale=$scale', (
+        tester,
+      ) async {
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final note = await repo.createNotebook('手机侧栏手势');
         final boundary = GlobalKey();
-        await mount(tester, repo,
+        await mount(
+          tester,
+          repo,
           size: const Size(390, 844),
           platform: TargetPlatform.android,
           brightness: dark ? Brightness.dark : Brightness.light,
           scale: scale,
           boundary: boundary,
         );
-        final scaffold = tester.state<ScaffoldState>(find.byType(Scaffold).first);
+        final scaffold = tester.state<ScaffoldState>(
+          find.byType(Scaffold).first,
+        );
+        // Start well clear of the system back edge. Opening must track the
+        // drag before release, and reverse without a second swipe.
+        final finger = await tester.startGesture(const Offset(92, 600));
+        await finger.moveBy(const Offset(72, 1));
+        await tester.pump();
+        final partial = tester.getRect(find.byType(Drawer));
+        expect(partial.left, lessThan(0));
+        expect(partial.right, inInclusiveRange(40, 85));
+        await finger.moveBy(const Offset(-48, 0));
+        await tester.pump(const Duration(milliseconds: 32));
+        expect(
+          tester.getRect(find.byType(Drawer)).right,
+          lessThan(partial.right - 32),
+        );
+        await finger.moveBy(const Offset(48, 0));
+        await tester.pump(const Duration(milliseconds: 32));
+        await finger.moveBy(const Offset(160, 0));
+        await tester.pump(const Duration(milliseconds: 70));
+        expect(
+          tester.getRect(find.byType(Drawer)).right,
+          greaterThan(partial.right + 120),
+        );
+        await finger.up();
+        await tester.pumpAndSettle();
+        expect(scaffold.isDrawerOpen, isTrue);
+        await tester.drag(find.byType(Drawer), const Offset(-300, 0));
+        await tester.pumpAndSettle();
+        expect(scaffold.isDrawerOpen, isFalse);
+        await tester.drag(noteCard(note.id), const Offset(235, 0));
+        await tester.pumpAndSettle();
+        expect(scaffold.isDrawerOpen, isTrue);
+        scaffold.closeDrawer();
+        await tester.pumpAndSettle();
         await tester.dragFrom(const Offset(280, 600), const Offset(-130, 0));
         await tester.pumpAndSettle();
         expect(scaffold.isDrawerOpen, isTrue);
@@ -186,7 +245,10 @@ void main() {
 
         await tester.tap(find.byTooltip('列表视图'));
         await tester.pumpAndSettle();
-        await tester.drag(find.byKey(ValueKey('note-row-${note.id}')), const Offset(-100, 0));
+        await tester.drag(
+          find.byKey(ValueKey('note-row-${note.id}')),
+          const Offset(-100, 0),
+        );
         await tester.pumpAndSettle();
         expect(scaffold.isDrawerOpen, isTrue);
         scaffold.closeDrawer();
@@ -198,7 +260,9 @@ void main() {
     }
   }
 
-  testWidgets('wide card swipe keeps command menu and phone hold keeps menu', (tester) async {
+  testWidgets('wide card swipe keeps command menu and phone hold keeps menu', (
+    tester,
+  ) async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final note = await repo.createNotebook('原命令菜单');
     await mount(tester, repo);
@@ -213,30 +277,36 @@ void main() {
     await hold.up();
     await tester.pumpAndSettle();
     expect(find.text('重命名'), findsOneWidget);
-    expect(tester.state<ScaffoldState>(find.byType(Scaffold).first).isDrawerOpen, isFalse);
+    expect(
+      tester.state<ScaffoldState>(find.byType(Scaffold).first).isDrawerOpen,
+      isFalse,
+    );
     await tester.pumpWidget(const SizedBox());
     await repo.close();
   });
 
-  testWidgets('phone empty area opens drawer but vertical-first motion does not', (tester) async {
-    final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
-    await mount(tester, repo, size: const Size(360, 780));
-    final scaffold = tester.state<ScaffoldState>(find.byType(Scaffold).first);
-    final vertical = await tester.startGesture(const Offset(280, 600));
-    await vertical.moveBy(const Offset(-3, -25));
-    await vertical.moveBy(const Offset(-100, -5));
-    await vertical.up();
-    await tester.pumpAndSettle();
-    expect(scaffold.isDrawerOpen, isFalse);
-    await tester.dragFrom(const Offset(280, 600), const Offset(-120, 0));
-    await tester.pumpAndSettle();
-    expect(scaffold.isDrawerOpen, isTrue);
-    scaffold.closeDrawer();
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox());
-    await repo.close();
-  });
+  testWidgets(
+    'phone empty area opens drawer but vertical-first motion does not',
+    (tester) async {
+      final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+      await mount(tester, repo, size: const Size(360, 780));
+      final scaffold = tester.state<ScaffoldState>(find.byType(Scaffold).first);
+      final vertical = await tester.startGesture(const Offset(280, 600));
+      await vertical.moveBy(const Offset(-3, -25));
+      await vertical.moveBy(const Offset(-100, -5));
+      await vertical.up();
+      await tester.pumpAndSettle();
+      expect(scaffold.isDrawerOpen, isFalse);
+      await tester.dragFrom(const Offset(280, 600), const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      expect(scaffold.isDrawerOpen, isTrue);
+      scaffold.closeDrawer();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await repo.close();
+    },
+  );
 
   testWidgets('trash folder back follows the previously visited trash view', (
     tester,
@@ -497,7 +567,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('笔记操作'), findsNothing);
       expect(
-        find.byKey(const ValueKey('library-item-menu-face')),
+        find.byKey(const ValueKey('library-item-menu-button')),
         findsNothing,
       );
       await capture(tester, boundary, '$width-card-hover-no-overflow');
@@ -743,9 +813,11 @@ void main() {
       await tester.enterText(find.byType(TextField), '数学');
       await tester.pump(const Duration(milliseconds: 250));
       // Committed-page reads can use real workers outside the fake test clock.
-      for (var i = 0;
-          i < 100 && find.byType(LinearProgressIndicator).evaluate().isNotEmpty;
-          i++) {
+      for (
+        var i = 0;
+        i < 100 && find.byType(LinearProgressIndicator).evaluate().isNotEmpty;
+        i++
+      ) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
@@ -926,9 +998,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '跨目录');
       await tester.pump(const Duration(milliseconds: 250));
-      for (var i = 0;
-          i < 100 && find.byType(LinearProgressIndicator).evaluate().isNotEmpty;
-          i++) {
+      for (
+        var i = 0;
+        i < 100 && find.byType(LinearProgressIndicator).evaluate().isNotEmpty;
+        i++
+      ) {
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
@@ -940,7 +1014,10 @@ void main() {
       expect(find.widgetWithText(ListTile, child.name), findsOneWidget);
       final result = find.byKey(const ValueKey('search-hit-0'));
       expect(result, findsOneWidget);
-      expect((tester.widget<ListTile>(result).title! as Text).data, nestedNote.title);
+      expect(
+        (tester.widget<ListTile>(result).title! as Text).data,
+        nestedNote.title,
+      );
       expect(find.text('1 处匹配'), findsOneWidget);
       expect(noteCard(rootNote.id), findsNothing);
       await tester.enterText(find.byType(TextField), '');
@@ -1045,7 +1122,6 @@ void main() {
       await mount(tester, repo);
       final sidebar = find.byKey(ValueKey('sidebar-folder-${folder.id}'));
 
-
       final cancel = await native.begin(noteCard(note.id));
       final target = tester.getCenter(sidebar);
       await cancel.moveTo(target);
@@ -1115,7 +1191,10 @@ void main() {
           expect(start.dy, greaterThan(target.dy));
           final TestGesture pointer;
           if (native != null) {
-            pointer = await native.begin(noteCard(note.id), delta: initialDelta);
+            pointer = await native.begin(
+              noteCard(note.id),
+              delta: initialDelta,
+            );
           } else {
             pointer = await tester.startGesture(start, kind: kind);
             await pointer.moveBy(initialDelta);
@@ -1232,7 +1311,9 @@ class _NativeMouseDrag {
     final previousPlatform = debugDefaultTargetPlatformOverride;
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(NativeDragRegistry.channel, (call) async {
+    messenger.setMockMethodCallHandler(NativeDragRegistry.channel, (
+      call,
+    ) async {
       if (call.method == 'armDrag') {
         offer = Map<Object?, Object?>.from(call.arguments as Map);
       } else if (call.method == 'beginArmDrag') {
@@ -1263,9 +1344,11 @@ class _NativeMouseDrag {
       find.ancestor(of: source, matching: find.byType(NativeDragSource)).first,
     );
     // PNG encoding uses real asynchronous image work outside the fake clock.
-    for (var attempt = 0;
-        attempt < 50 && nativeSource.preview?.call(point) == null;
-        attempt++) {
+    for (
+      var attempt = 0;
+      attempt < 50 && nativeSource.preview?.call(point) == null;
+      attempt++
+    ) {
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
       );
@@ -1286,8 +1369,14 @@ class _NativeMouseDrag {
     expect(image, isNotNull);
     expect(offer?['previewWidth'], greaterThan(0));
     expect(offer?['previewHeight'], greaterThan(0));
-    expect(offer?['hotspotX'], inInclusiveRange(0, offer!['previewWidth'] as num));
-    expect(offer?['hotspotY'], inInclusiveRange(0, offer!['previewHeight'] as num));
+    expect(
+      offer?['hotspotX'],
+      inInclusiveRange(0, offer!['previewWidth'] as num),
+    );
+    expect(
+      offer?['hotspotY'],
+      inInclusiveRange(0, offer!['previewHeight'] as num),
+    );
     expect(find.byKey(const ValueKey('library-drag-preview')), findsNothing);
     return pointer;
   }

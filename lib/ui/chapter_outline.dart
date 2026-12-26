@@ -169,8 +169,9 @@ class _ChapterOutlineState extends State<ChapterOutline> {
                         height: 44,
                       ),
                       onPressed: () => setState(() {
-                        if (!_collapsed.remove(chapter.id))
+                        if (!_collapsed.remove(chapter.id)) {
                           _collapsed.add(chapter.id);
+                        }
                       }),
                       icon: Icon(
                         _collapsed.contains(chapter.id)

@@ -82,8 +82,9 @@ void main() {
               final committedGenerations = runRasterGenerations(tester);
               expect(committed.keys, previous.keys);
               for (final key in previous.keys) {
-                if (committedGenerations[key] != previousGenerations[key])
+                if (committedGenerations[key] != previousGenerations[key]) {
                   continue;
+                }
                 expect(committed[key], same(previous[key]));
               }
               expect(
@@ -96,8 +97,9 @@ void main() {
               final settled = runPictures(tester);
               final settledGenerations = runRasterGenerations(tester);
               for (final key in committed.keys) {
-                if (settledGenerations[key] != committedGenerations[key])
+                if (settledGenerations[key] != committedGenerations[key]) {
                   continue;
+                }
                 expect(settled[key], same(committed[key]));
               }
               h.editor.undo();

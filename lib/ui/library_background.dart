@@ -280,8 +280,14 @@ class LibraryBackground extends StatefulWidget {
   State<LibraryBackground> createState() => _LibraryBackgroundState();
 }
 
+typedef _WallpaperKey = (String?, bool, int);
+
 class _LibraryBackgroundState extends State<LibraryBackground> {
-  (String?, bool, int)? _requested;
+  // Library and settings are separate routes. Share the live library image
+  // so Flutter can reuse its decoded frame instead of fading in a second copy.
+  static final _libraryImage =
+      Expando<(_WallpaperKey, WeakReference<_BackgroundImage>)>();
+  _WallpaperKey? _requested;
   int _generation = 0;
   _BackgroundImage? _image;
 
@@ -320,8 +326,17 @@ class _LibraryBackgroundState extends State<LibraryBackground> {
     _requested = key;
     final generation = ++_generation;
     if (key.$1 == null && !key.$2) {
+      if (!widget.editorWindow) _libraryImage[repo] = null;
       if (_image != null) setState(() => _image = null);
       return;
+    }
+    final cached = widget.editorWindow ? null : _libraryImage[repo];
+    if (cached != null && cached.$1 == key) {
+      final image = cached.$2.target;
+      if (image != null) {
+        setState(() => _image = image);
+        return;
+      }
     }
     unawaited(_load(repo, key.$1, generation));
   }
@@ -355,7 +370,11 @@ class _LibraryBackgroundState extends State<LibraryBackground> {
         onError: (error, _) => failure = error,
       );
       if (!mounted || generation != _generation || failure != null) return;
-      setState(() => _image = _BackgroundImage(bytes, size, Object()));
+      final image = _BackgroundImage(bytes, size, Object());
+      if (!widget.editorWindow) {
+        _libraryImage[repo] = (_requested!, WeakReference(image));
+      }
+      setState(() => _image = image);
     } catch (_) {
       // Keep the previous raster and the library usable; settings can reselect.
     }

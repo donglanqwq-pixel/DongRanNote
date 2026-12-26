@@ -153,10 +153,14 @@ class IndexedDbDerivedCache implements DerivedCache {
       // Only transaction requests are awaited while active. Read/write scope
       // serializes cross-tab writers; eviction and replacement commit together.
       final keys = await meta.getAllKeys();
+      // Both scans use IndexedDB key order and the same serialized transaction.
+      // Read only small metadata, not the cached payloads, in two requests.
+      final metadata = await meta.getAll();
       final entries = <({Object key, Map info})>[];
       var total = 0;
-      for (final other in keys) {
-        final value = await meta.getObject(other);
+      for (var i = 0; i < keys.length; i++) {
+        final other = keys[i];
+        final value = metadata[i];
         if (other == key ||
             value is! Map ||
             value['size'] is! int ||
@@ -168,9 +172,11 @@ class IndexedDbDerivedCache implements DerivedCache {
         total += value['size'] as int;
         entries.add((key: other, info: value));
       }
-      entries.sort(
-        (a, b) => (a.info['stamp'] as int).compareTo(b.info['stamp'] as int),
-      );
+      if (total + (info['size'] as int) > derivedCacheMaxBytes) {
+        entries.sort(
+          (a, b) => (a.info['stamp'] as int).compareTo(b.info['stamp'] as int),
+        );
+      }
       for (final entry in entries) {
         if (total + (info['size'] as int) <= derivedCacheMaxBytes) break;
         await meta.delete(entry.key);

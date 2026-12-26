@@ -3,8 +3,13 @@ part of 'editor_screen.dart';
 /// Owns window-wide controls. Each keyed editor keeps its own document,
 /// input transactions, viewport, sync guard and autosave for its lifetime.
 class EditorWorkspace extends StatefulWidget {
-  const EditorWorkspace({super.key, required this.initial});
+  const EditorWorkspace({
+    super.key,
+    required this.initial,
+    this.snapshotEntrance = false,
+  });
   final EditorScreen initial;
+  final bool snapshotEntrance;
 
   @override
   State<EditorWorkspace> createState() => _EditorWorkspaceState();
@@ -159,7 +164,9 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   final geometry = FloatingToolbarGeometry();
   final pencil = PencilBridge();
   final liveTools = <String, dynamic>{};
-  bool _closing = false, _opening = false;
+  final _closingState = ValueNotifier(false);
+  bool get _closing => _closingState.value;
+  bool _opening = false;
   late final NoteWindowsState? host;
   late final int viewId;
   late String _caption = widget.initial.notebook.title;
@@ -250,6 +257,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     transition.dispose();
     swap.dispose();
     splitRatio.dispose();
+    _closingState.dispose();
     scroll.dispose();
     pencil.dispose();
     geometry.dispose();
@@ -357,7 +365,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   }
 
   void setClosing(bool value) {
-    if (mounted && _closing != value) setState(() => _closing = value);
+    if (mounted) _closingState.value = value;
   }
 
   Future<void> closePane(String id) async {
@@ -432,12 +440,85 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     }
   }
 
-  Widget _title(BuildContext context, String id) {
-    final state = _keys[id]?.currentState;
-    final name = state?.editor.notebook.title ?? _windows[id]!.notebook.title;
+  String _visiblePaneName(
+    BuildContext context,
+    String name,
+    String other,
+    TextStyle style,
+    double width,
+  ) {
+    final painter = TextPainter(
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+      maxLines: 2,
+    );
+    bool fits(String text) {
+      painter.text = TextSpan(text: text, style: style);
+      painter.layout(maxWidth: math.max(0, width));
+      return !painter.didExceedMaxLines;
+    }
+
+    try {
+      if (fits(name)) return name;
+      // Keep the part that distinguishes the two names, even after renaming
+      // both with the same suffix (e.g. 题目·复核 and 解析·复核).
+      final characters = name.characters.toList();
+      final peer = other.characters.toList();
+      final limit = math.min(characters.length, peer.length);
+      var prefix = 0, suffix = 0;
+      while (prefix < limit && characters[prefix] == peer[prefix]) {
+        prefix++;
+      }
+      while (suffix < limit - prefix &&
+          characters[characters.length - suffix - 1] ==
+              peer[peer.length - suffix - 1]) {
+        suffix++;
+      }
+      String abbreviated(int count) => suffix > prefix
+          ? '${characters.take(count).join()}…'
+          : '…${characters.skip(characters.length - count).join()}';
+      var low = 0;
+      var high = characters.length;
+      while (low < high) {
+        final count = (low + high + 1) ~/ 2;
+        if (fits(abbreviated(count))) {
+          low = count;
+        } else {
+          high = count - 1;
+        }
+      }
+      if (low <= math.min(prefix, suffix) && prefix < limit) {
+        final distinct = characters.sublist(prefix, characters.length - suffix);
+        for (var n = math.min(low, distinct.length); n > 0; n--) {
+          final label = '…${distinct.take(n).join()}…';
+          if (fits(label)) return label;
+        }
+      }
+      return abbreviated(low);
+    } finally {
+      painter.dispose();
+    }
+  }
+
+  String _paneName(String id) =>
+      _keys[id]?.currentState?.editor.notebook.title ??
+      _windows[id]!.notebook.title;
+
+  Widget _title(BuildContext context, String id, double nameWidth) {
+    final name = _paneName(id);
+    final other = _paneName(
+      id == _windows.keys.first ? _windows.keys.last : _windows.keys.first,
+    );
     final selected = id == active;
     final foreground = NoteGlassSurface.foregroundOf(context);
     final accent = NoteGlassSurface.accentOf(context);
+    final style = DefaultTextStyle.of(context).style.merge(
+      Theme.of(context).textTheme.bodyMedium?.copyWith(
+        color: foreground,
+        fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+      ),
+    );
     return Expanded(
       key: ValueKey(id),
       child: AnimatedContainer(
@@ -463,19 +544,25 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
                     final target = _keys[id]?.currentState;
                     if (target != null) focusPane(target);
                   },
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    alignment: Alignment.centerLeft,
-                    padding: const EdgeInsets.fromLTRB(8, 4, 0, 4),
-                    child: Text(
-                      name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: foreground,
-                        fontWeight: selected
-                            ? FontWeight.w600
-                            : FontWeight.normal,
+                  child: Tooltip(
+                    message: name,
+                    excludeFromSemantics: true,
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      alignment: Alignment.centerLeft,
+                      padding: const EdgeInsets.fromLTRB(8, 4, 0, 4),
+                      child: Text(
+                        _visiblePaneName(
+                          context,
+                          name,
+                          other,
+                          style,
+                          nameWidth,
+                        ),
+                        semanticsLabel: name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: style,
                       ),
                     ),
                   ),
@@ -507,34 +594,39 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
             ? FadeTransition(
                 key: const ValueKey('split-notes'),
                 opacity: swapOpacity,
-                child: IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _title(context, _windows.keys.first),
-                      Center(
-                        child: IconButton(
-                          key: const ValueKey('swap-panes'),
-                          tooltip: '交换位置',
-                          style: IconButton.styleFrom(
-                            fixedSize: const Size.square(44),
-                            minimumSize: const Size.square(44),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                child: LayoutBuilder(
+                  builder: (context, bounds) {
+                    final nameWidth = (bounds.maxWidth - 44) / 2 - 44 - 8;
+                    return IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _title(context, _windows.keys.first, nameWidth),
+                          Center(
+                            child: IconButton(
+                              key: const ValueKey('swap-panes'),
+                              tooltip: '交换位置',
+                              style: IconButton.styleFrom(
+                                fixedSize: const Size.square(44),
+                                minimumSize: const Size.square(44),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              icon: Icon(
+                                MediaQuery.orientationOf(context) ==
+                                        Orientation.landscape
+                                    ? LucideIcons.arrowLeftRight
+                                    : LucideIcons.arrowUpDown,
+                                size: 18,
+                                color: NoteGlassSurface.foregroundOf(context),
+                              ),
+                              onPressed: swapPanes,
+                            ),
                           ),
-                          icon: Icon(
-                            MediaQuery.orientationOf(context) ==
-                                    Orientation.landscape
-                                ? LucideIcons.arrowLeftRight
-                                : LucideIcons.arrowUpDown,
-                            size: 18,
-                            color: NoteGlassSurface.foregroundOf(context),
-                          ),
-                          onPressed: swapPanes,
-                        ),
+                          _title(context, _windows.keys.last, nameWidth),
+                        ],
                       ),
-                      _title(context, _windows.keys.last),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               )
             : _UtilityAction(
@@ -551,7 +643,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
       key: captureBoundary,
       child: _EditorScaffold(
         body: AnimatedBuilder(
-          animation: Listenable.merge([controls, swap]),
+          animation: Listenable.merge([controls, swap, _closingState]),
           builder: (_, child) => NoteMotionInteraction(
             motion: swap,
             enabled: swap.isCompleted,
@@ -562,29 +654,106 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
           ),
           child: EditorWindowBackground(
             repository: widget.initial.repository,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                for (final id in order)
-                  EditorScreen(
-                    key: _keys.putIfAbsent(
-                      id,
-                      () => GlobalKey<_EditorScreenState>(),
+            child: _EditorEntranceSnapshot(
+              enabled:
+                  widget.snapshotEntrance &&
+                  !kIsWeb &&
+                  defaultTargetPlatform == TargetPlatform.android,
+              animation: ModalRoute.of(context)?.animation,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  for (final id in order)
+                    EditorScreen(
+                      key: _keys.putIfAbsent(
+                        id,
+                        () => GlobalKey<_EditorScreenState>(),
+                      ),
+                      repository: _windows[id]!.repository,
+                      notebook: _windows[id]!.notebook,
+                      opening: _windows[id]!.opening,
+                      openingMedia: _windows[id]!.openingMedia,
+                      initialSearchHit: _windows[id]!.initialSearchHit,
+                      initialSearchQuery: _windows[id]!.initialSearchQuery,
                     ),
-                    repository: _windows[id]!.repository,
-                    notebook: _windows[id]!.notebook,
-                    opening: _windows[id]!.opening,
-                    openingMedia: _windows[id]!.openingMedia,
-                    initialSearchHit: _windows[id]!.initialSearchHit,
-                    initialSearchQuery: _windows[id]!.initialSearchQuery,
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
       ),
     );
   }
+}
+
+class _EditorEntranceSnapshot extends StatefulWidget {
+  const _EditorEntranceSnapshot({
+    required this.enabled,
+    required this.animation,
+    required this.child,
+  });
+
+  final bool enabled;
+  final Animation<double>? animation;
+  final Widget child;
+
+  @override
+  State<_EditorEntranceSnapshot> createState() =>
+      _EditorEntranceSnapshotState();
+}
+
+class _EditorEntranceSnapshotState extends State<_EditorEntranceSnapshot> {
+  final _snapshot = SnapshotController();
+  bool _interrupted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.enabled || widget.animation == null) return;
+    widget.animation!.addStatusListener(_statusChanged);
+    // The canvas fits its initial page in a post-frame callback. Paint that
+    // updated layout live once before permitting a snapshot on the next frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            !_interrupted &&
+            widget.animation?.status == AnimationStatus.forward) {
+          _snapshot.allowSnapshotting = true;
+        }
+      });
+    });
+  }
+
+  void _stopSnapshot() {
+    _interrupted = true;
+    _snapshot.allowSnapshotting = false;
+  }
+
+  void _statusChanged(AnimationStatus status) {
+    if (status != AnimationStatus.forward) _stopSnapshot();
+  }
+
+  @override
+  void dispose() {
+    if (widget.enabled) widget.animation?.removeStatusListener(_statusChanged);
+    _snapshot.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => !widget.enabled
+      ? widget.child
+      : Listener(
+          onPointerDown: (_) => _stopSnapshot(),
+          onPointerSignal: (_) => _stopSnapshot(),
+          child: SnapshotWidget(
+            controller: _snapshot,
+            mode: SnapshotMode.permissive,
+            autoresize: true,
+            child: widget.child,
+          ),
+        );
 }
 
 /// A narrow line remains draggable end-to-end; only the central grip needs a

@@ -259,6 +259,9 @@ struct DesktopBridge::Impl {
   bool documents = false, pdf = false, receiving = false, closing = false,
        allowClose = false, ready = false;
   uint64_t closeGeneration = 0;
+  bool drainingSync = false;
+  std::vector<HWND> closingWindows;
+  std::wstring previousTitle;
   int providerDepth = 0;
   int receiver = 0;
   std::shared_ptr<Lifetime> alive;
@@ -795,11 +798,30 @@ struct DesktopBridge::Impl {
     if (!activeDrag.empty() || providerDepth)
       return;
     closing = true;
-    const auto generation = ++closeGeneration;
+    previousTitle.resize(GetWindowTextLengthW(window) + 1);
+    previousTitle.resize(GetWindowTextW(window, previousTitle.data(),
+                                        static_cast<int>(previousTitle.size())));
+    SetWindowTextW(window, L"冬冉Note · 正在保存");
+    // The primary view and detached editors share one repository. Do not
+    // accept new edits between the save barrier and actual process exit.
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+      auto* self = reinterpret_cast<Impl*>(param);
+      if (GetClassLongPtrW(hwnd, GCW_ATOM) ==
+              GetClassLongPtrW(self->window, GCW_ATOM) &&
+          IsWindowEnabled(hwnd)) {
+        self->closingWindows.push_back(hwnd);
+        EnableWindow(hwnd, FALSE);
+      }
+      return TRUE;
+    }, reinterpret_cast<LPARAM>(this));
     SetTimer(window, 812, 10000, nullptr);
+    RequestClosePhase("prepareToClose");
+  }
+  void RequestClosePhase(const char* method) {
+    const auto generation = ++closeGeneration;
     const auto life = alive;
     lifecycle->InvokeMethod(
-        "prepareToClose", nullptr,
+        method, nullptr,
         std::make_unique<MethodResultFunctions<Value>>(
             [life, generation](const Value *value) {
               auto *self = life->load();
@@ -807,11 +829,20 @@ struct DesktopBridge::Impl {
                   self->closeGeneration != generation)
                 return;
               KillTimer(self->window, 812);
-              if (value && std::get_if<bool>(value) && std::get<bool>(*value)) {
-                self->allowClose = true;
-                PostMessage(self->window, WM_CLOSE, 0, 0);
-              } else
+              if (!value || !std::get_if<bool>(value) || !std::get<bool>(*value)) {
                 self->CloseFailed();
+                return;
+              }
+              if (!self->drainingSync) {
+                // The save succeeded. Outstanding network operations can take
+                // longer than the save deadline and cannot be rolled back.
+                self->drainingSync = true;
+                SetWindowTextW(self->window, L"冬冉Note · 正在退出");
+                self->RequestClosePhase("closeSync");
+                return;
+              }
+              self->allowClose = true;
+              PostMessage(self->window, WM_CLOSE, 0, 0);
             },
             [life, generation](const std::string &, const std::string &,
                                const Value *) {
@@ -825,12 +856,21 @@ struct DesktopBridge::Impl {
                 self->CloseFailed();
             }));
   }
-  void CloseFailed() {
+  void CloseFailed(bool timedOut = false) {
     ++closeGeneration;
     KillTimer(window, 812);
+    const auto* message = drainingSync
+        ? L"笔记已保存。同步服务未能关闭，请重试退出。"
+        : timedOut ? L"保存仍在进行，请稍后重试退出。"
+                   : L"保存未完成。请检查打开的笔记，保存后再退出。";
+    SetWindowTextW(window, previousTitle.c_str());
+    drainingSync = false;
+    for (const HWND hwnd : closingWindows) {
+      if (IsWindow(hwnd)) EnableWindow(hwnd, TRUE);
+    }
+    closingWindows.clear();
+    MessageBoxW(window, message, L"冬冉Note", MB_OK | MB_ICONWARNING);
     closing = false;
-    MessageBoxW(window, L"保存未完成。请检查打开的笔记，保存后再退出。",
-                L"冬冉Note", MB_OK | MB_ICONWARNING);
   }
 };
 DesktopBridge::DesktopBridge(flutter::BinaryMessenger *messenger, HWND window,
@@ -896,8 +936,8 @@ std::optional<LRESULT> DesktopBridge::Handle(UINT message, WPARAM wparam,
     return 0;
   }
   if (message == WM_TIMER && wparam == 812) {
-    if (impl_->closing)
-      impl_->CloseFailed();
+    if (impl_->closing && !impl_->drainingSync)
+      impl_->CloseFailed(true);
     return 0;
   }
   return std::nullopt;

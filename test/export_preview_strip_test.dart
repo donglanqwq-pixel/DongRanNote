@@ -21,6 +21,7 @@ import 'package:lightweight_notes/ui/editor_dialogs.dart';
 import 'package:lightweight_notes/ui/export_preview.dart';
 
 import 'support/font_fixtures.dart';
+import 'support/host_pdfium.dart';
 
 final _png = Uint8List.fromList(
   img.encodePng(img.Image(width: 12, height: 16)),
@@ -269,9 +270,7 @@ void main() {
         Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache')
             .absolute
             .path;
-        Pdfrx.pdfiumModulePath = File('build/native_assets/windows/pdfium.dll')
-            .absolute
-            .path;
+        useHostPdfium();
         final repo = await tester.runAsync(
           () => LibraryRepository.open(store: MemoryKeyValueStore()),
         );

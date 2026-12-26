@@ -187,10 +187,13 @@ extension LibrarySyncApplication on LibraryRepository {
           additive: true,
           syncRecords: retained,
           syncDeletes: removed,
+          beforePublish: () =>
+              NoteSyncEditorGuard.forRepository(this).beforePublish([noteId]),
         );
       } else if (deleteNote) {
         final next = <String, Object>{..._entries}..remove(noteId);
         final recent = Map<String, String>.of(_recent)..remove(noteId);
+        NoteSyncEditorGuard.forRepository(this).beforePublish([noteId]);
         await _commit(
           {
             ...retained,

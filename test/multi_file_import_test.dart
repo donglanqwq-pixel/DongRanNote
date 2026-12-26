@@ -24,6 +24,7 @@ import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_busy_overlay.dart';
 import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'support/host_pdfium.dart';
 
 class _Picker extends FilePicker {
   _Picker(this.files);
@@ -159,11 +160,12 @@ void main() {
     img.encodePng(img.Image(width: 24, height: 16)),
   );
   setUp(() {
-    final cache = Directory('artifacts/reports/verification/multi-import/pdf-cache');
+    final cache = Directory(
+      'artifacts/reports/verification/multi-import/pdf-cache',
+    );
     cache.createSync(recursive: true);
     Pdfrx.cacheDirectoryPath = cache.absolute.path;
-    final engine = File('build/native_assets/windows/pdfium.dll');
-    if (engine.existsSync()) Pdfrx.pdfiumModulePath = engine.absolute.path;
+    useHostPdfium();
   });
 
   Future<LibraryRepository> mount(WidgetTester tester, String screen) async {
@@ -676,7 +678,7 @@ void main() {
         var done = false;
         state.restore().then((_) => done = true);
         await _wait(tester, () => find.text('备份校验通过').evaluate().isNotEmpty);
-        expect(find.text('2 本笔记，2 页，0 个文件夹，0 个资源。'), findsOneWidget);
+        expect(find.text('2 份内容，2 页，0 个文件夹，0 个资源。'), findsOneWidget);
         expect(repo.notebooks, isEmpty);
         await tester.tap(find.text(cancel ? '取消' : '开始恢复'));
         await _wait(tester, () => done);

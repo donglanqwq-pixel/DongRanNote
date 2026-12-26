@@ -643,6 +643,7 @@ class _FloatingToolbarState extends State<FloatingToolbar>
           Curves.easeInOutCubic.transform(_propertySwitchAnimation.value),
         );
   Offset? _position, _dragStartPosition;
+  double _defaultTopFraction = 0;
   late String _dock;
   late bool _horizontalBefore, _verticalBefore;
   bool? _pendingRowBefore;
@@ -693,14 +694,18 @@ class _FloatingToolbarState extends State<FloatingToolbar>
     _scaleFrom = _scaleTo = widget.scale;
     _primaryLayoutAnimation =
         AnimationController(
-          animationBehavior: AnimationBehavior.preserve,
-          vsync: this,
-          duration: const Duration(milliseconds: 220),
-          value: 1,
-        )..addListener(() {
-          if (mounted) setState(() {});
-          _trackGeometry();
-        });
+            animationBehavior: AnimationBehavior.preserve,
+            vsync: this,
+            duration: const Duration(milliseconds: 220),
+            value: 1,
+          )
+          ..addListener(() {
+            if (mounted) setState(() {});
+            _trackGeometry();
+          })
+          ..addStatusListener((status) {
+            if (status == AnimationStatus.completed) _syncCollapse();
+          });
     _geometryPulse = AnimationController(
       animationBehavior: AnimationBehavior.preserve,
       vsync: this,
@@ -959,6 +964,8 @@ class _FloatingToolbarState extends State<FloatingToolbar>
       }
     } else if (_propertiesAnimation.value == 0 &&
         _secondaryAnimation.value == 0 &&
+        // Finish slot/length changes before the intact-shell glyph fade.
+        !_primaryLayoutAnimation.isAnimating &&
         !_orientation.isAnimating &&
         _pendingDock == null &&
         _pendingOrientation == null &&
@@ -1097,11 +1104,11 @@ class _FloatingToolbarState extends State<FloatingToolbar>
 
   Offset get _defaultPosition => _positionForDock(_dock);
 
-  static Offset _positionForDock(String dock) => switch (dock) {
+  Offset _positionForDock(String dock) => switch (dock) {
     'bottom' => const Offset(.5, 1),
     'left' => const Offset(0, .45),
     'right' => const Offset(1, .45),
-    _ => const Offset(.5, 0),
+    _ => Offset(.5, _defaultTopFraction),
   };
 
   Offset get _renderedRelative {
@@ -1632,11 +1639,21 @@ class _FloatingToolbarState extends State<FloatingToolbar>
           math.max(0, available.width - size.width),
           math.max(0, available.height - size.height),
         );
-        final relative = _renderedRelative;
         final expandedTravel = Offset(
           math.max(0, available.width - expandedSize.width),
           math.max(0, available.height - expandedSize.height),
         );
+        // Only the unsaved Android default starts below the status bar.
+        // Saved coordinates and every drag still use the full window bounds.
+        _defaultTopFraction =
+            Theme.of(context).platform == TargetPlatform.android &&
+                expandedTravel.dy > 0
+            ? (MediaQuery.paddingOf(context).top / expandedTravel.dy).clamp(
+                0.0,
+                1.0,
+              )
+            : 0;
+        final relative = _renderedRelative;
         final handleInset = _handleInset(buttonExtent);
         final Offset expandedOrigin;
         if (_lastDragPoint != null &&

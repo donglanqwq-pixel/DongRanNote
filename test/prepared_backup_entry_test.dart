@@ -55,6 +55,51 @@ Future<Uint8List> assemble(
 );
 
 void main() {
+  test('ink budget follows pages across live and cached backup paths', () async {
+    const samples = [InkPoint(1, 2), InkPoint(3, 4, pressure: .7)];
+    final first = note('first', pageId: 'first-page', points: samples);
+    final second = note('second', pageId: 'second-page', points: samples);
+    final book = first.copyWith(pages: [...first.pages, ...second.pages]);
+    final other = note('other', pageId: 'other-page', points: samples);
+    LibrarySnapshot library(Notebook n) => LibrarySnapshot(
+      notebooks: [n, other],
+      folders: [],
+      assets: {},
+      assetBytes: {},
+      settings: {},
+    );
+    const limits = ArchiveLimits(maxInkPoints: 2);
+    const codec = SafeArchiveCodec(limits: limits);
+    final snapshot = library(book);
+    final cached = await prepared(book);
+    final live = await prepareLiveNotebookExportEntry(other);
+    expect(cached.pointCount, 4);
+    for (final bytes in [
+      codec.encode(snapshot, backup: true),
+      await assemble([cached, live], limits: limits),
+    ]) {
+      final restored = codec.decode(bytes, expectBackup: true).snapshot;
+      expect(restored.notebooks.map((n) => n.toJson()),
+          snapshot.notebooks.map((n) => n.toJson()));
+    }
+
+    // Same samples, but now both strokes are on one page.
+    final crowded = first.copyWith(pages: [
+      first.pages.single.copyWith(objects: [
+        ...first.pages.single.objects,
+        ...second.pages.single.objects,
+      ]),
+    ]);
+    final tooDense = library(crowded);
+    expect(() => codec.encode(tooDense, backup: true), throwsFormatException);
+    final bytes = const SafeArchiveCodec().encode(tooDense, backup: true);
+    expect(() => codec.decode(bytes), throwsFormatException);
+    await expectLater(
+      assemble([await prepared(crowded), live], limits: limits),
+      throwsFormatException,
+    );
+  });
+
   test('cached and live backup preserve detached cross-page view IDs', () async {
     Notebook sample(String id) => Notebook(id: 'book', title: 'test', pages: [
       NotePage(id: 'page', objects: [NoteObject(id: id, type: ObjectType.ink)]),

@@ -23,8 +23,22 @@ class ScribbleRepeatPage {
 /// Fixed repeated-body intent inference. It never edits ink.
 /// Prepared geometry is bounded and keyed by immutable object identity, not ID.
 class ScribbleRepeatIntent {
-  ScribbleRepeatIntent.fromJson(String source, {this.resolveIntrinsic = false})
-    : forest = ScribbleRepeatForest(jsonDecode(source) as Map<String, dynamic>);
+  ScribbleRepeatIntent.fromJson(String source, {bool resolveIntrinsic = false})
+    : this.fromMap(
+        jsonDecode(source) as Map<String, dynamic>,
+        resolveIntrinsic: resolveIntrinsic,
+      );
+
+  ScribbleRepeatIntent.fromMap(
+    Map<String, dynamic> model, {
+    this.resolveIntrinsic = false,
+  }) : forest = ScribbleRepeatForest(model);
+
+  ScribbleRepeatIntent._session(this.forest, this.resolveIntrinsic);
+
+  /// Reuse the read-only forest without sharing document geometry or identities.
+  ScribbleRepeatIntent newSession() =>
+      ScribbleRepeatIntent._session(forest, resolveIntrinsic);
 
   final ScribbleRepeatForest forest;
   final bool resolveIntrinsic;

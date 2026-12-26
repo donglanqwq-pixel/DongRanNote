@@ -191,6 +191,27 @@ typedef _DispatchPumpDart = int Function(
   Pointer<NativeFunction<_KnownRevokedC>>,
   Pointer<_DispatchReport>,
 );
+typedef _FileDispatchWindowsC = Int32 Function(
+  Uint64,
+  Uint64,
+  _IdentityView,
+  Pointer<_DispatchOptions>,
+  Int32,
+  Pointer<Void>,
+  Pointer<NativeFunction<_KnownRevokedC>>,
+  Pointer<_DispatchReport>,
+);
+typedef _FileDispatchWindowsDart = int Function(
+  int,
+  int,
+  _IdentityView,
+  Pointer<_DispatchOptions>,
+  int,
+  Pointer<Void>,
+  Pointer<NativeFunction<_KnownRevokedC>>,
+  Pointer<_DispatchReport>,
+);
+
 bool _supportsDispatch(DynamicLibrary library) {
   final v = library.lookupFunction<Uint32 Function(), int Function()>(
     'gs_sdk_abi_version',
@@ -211,6 +232,10 @@ bool _supportsRestrictedRelayPreflight(DynamicLibrary library) =>
 
 extension GlobalSendBatchDispatch on GlobalSendNative {
   bool get supportsBatchDispatch => _supportsDispatch(_library);
+  bool get supportsWindowsFileDispatch =>
+      supportsBatchDispatch &&
+      supportsWindowsDirectoryBatch &&
+      _library.providesSymbol('gs_batch_dispatch_pump_file_windows');
   bool get supportsRestrictedRelayPreflight =>
       _supportsRestrictedRelayPreflight(_library);
   bool get supportsWindowsRestrictedRelay =>
@@ -221,6 +246,51 @@ extension GlobalSendBatchDispatch on GlobalSendNative {
         'gs_batch_dispatch_pump_windows_restricted_relay',
       ) &&
       _library.providesSymbol('gs_center_poll_relay_files_windows');
+
+  /// ABI 1.128. Dispatch only this admitted ordinary file request, alongside
+  /// an in-flight sync worker on the same store. Keep both owners alive until
+  /// both workers return. A competing file worker reports BUSY; sync selection
+  /// and approval are unchanged. No fallback to the general pump is used.
+  NativeDispatchReport pumpFileDispatchWindowsWork(
+    NativeDispatchWork work, {
+    required String requestId,
+    required NativeDispatchOptions options,
+    required NativeKnownRevoked knownRevoked,
+    bool restrictedRelay = false,
+  }) {
+    if (!supportsWindowsFileDispatch ||
+        (restrictedRelay && !supportsWindowsRestrictedRelay)) {
+      throw const GlobalSendNativeException(4);
+    }
+    _unsigned(work.centerId, 'centerId');
+    _unsigned(work.storeId, 'storeId');
+    if (requestId.isEmpty) throw ArgumentError.value(requestId, 'requestId');
+    final call = _library
+        .lookupFunction<_FileDispatchWindowsC, _FileDispatchWindowsDart>(
+          'gs_batch_dispatch_pump_file_windows',
+        );
+    return using((arena) {
+      final request = _linkString(requestId, 128, arena);
+      return _pumpDispatch(
+        _library,
+        work,
+        options,
+        knownRevoked,
+        restrictedRelay: false,
+        pumpOverride: (store, center, options, context, revoked, report) =>
+            call(
+              store,
+              center,
+              request,
+              options,
+              restrictedRelay ? 1 : 0,
+              context,
+              revoked,
+              report,
+            ),
+      );
+    });
+  }
 
   /// One bounded C scheduler step on a host-owned background executor.
   /// Native pins protect borrowed handles; no Dart queue or retry loop is used.
@@ -428,8 +498,10 @@ extension NativeBatchDispatch on NativeBatchStore {
     if (!_api.library.providesSymbol(name)) {
       throw const GlobalSendNativeException(4);
     }
-    final call = _api.library.lookupFunction<
-        Int32 Function(Uint64, Int32), int Function(int, int)>(name);
+    final call = _api.library
+        .lookupFunction<Int32 Function(Uint64, Int32), int Function(int, int)>(
+          name,
+        );
     _textCheck(call(_handle, mode.index));
   }
 
@@ -447,10 +519,19 @@ extension NativeBatchDispatch on NativeBatchStore {
     if (!_api.library.providesSymbol(name)) {
       throw const GlobalSendNativeException(4);
     }
-    final call = _api.library.lookupFunction<
-      Int32 Function(Uint64, Pointer<Void>, Pointer<NativeFunction<_SyncRelayDetailsC>>),
-      int Function(int, Pointer<Void>, Pointer<NativeFunction<_SyncRelayDetailsC>>)
-    >(name);
+    final call = _api.library
+        .lookupFunction<
+          Int32 Function(
+            Uint64,
+            Pointer<Void>,
+            Pointer<NativeFunction<_SyncRelayDetailsC>>,
+          ),
+          int Function(
+            int,
+            Pointer<Void>,
+            Pointer<NativeFunction<_SyncRelayDetailsC>>,
+          )
+        >(name);
     late ({int token, String batchId, String targetDeviceId}) result;
     final sink = NativeCallable<_SyncRelayDetailsC>.isolateLocal((
       Pointer<Void> _,
@@ -488,9 +569,11 @@ extension NativeBatchDispatch on NativeBatchStore {
     if (!_api.library.providesSymbol(name)) {
       throw const GlobalSendNativeException(4);
     }
-    final call = _api.library.lookupFunction<
-        Int32 Function(Uint64, Uint64, Pointer<Uint64>),
-        int Function(int, int, Pointer<Uint64>)>(name);
+    final call = _api.library
+        .lookupFunction<
+          Int32 Function(Uint64, Uint64, Pointer<Uint64>),
+          int Function(int, int, Pointer<Uint64>)
+        >(name);
     return using((arena) {
       final token = arena<Uint64>();
       final status = call(_handle, approve, token);

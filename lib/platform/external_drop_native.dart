@@ -97,54 +97,84 @@ class ExternalDropReceiver {
         throw const FormatException('拖入数量超限');
       }
       var total = 0, documentBytes = 0;
-      final payloads = <ExternalDropPayload>[];
-      for (final raw in values) {
-        final value = Map<Object?, Object?>.from(raw as Map);
-        final point = Offset(
-          (value['x'] as num).toDouble(),
-          (value['y'] as num).toDouble(),
-        );
+      // Enforce whole-batch budgets before preparing any independent item.
+      for (final value in values.whereType<Map>()) {
         final bytes = value['bytes'];
-        if (bytes is Uint8List) {
-          final name = value['name'] as String?;
-          if (value['document'] == true) {
-            if (name == null ||
-                (!documents &&
-                    !(pdf &&
-                        const {'pdf', 'md', 'markdown'}.contains(
-                          ExternalDropPayload.documentExtension(name),
-                        )))) {
-              continue;
-            }
-            documentBytes += bytes.length;
-            if (documentBytes > ExternalDropPayload.maxDocumentBytes) {
-              throw const FormatException('拖入文档合计不能超过 128 MiB');
-            }
-            payloads.add(
-              ExternalDropPayload.prepareDocument(bytes, name, point),
-            );
+        if (bytes is! Uint8List) continue;
+        if (value['document'] == true) {
+          final name = value['name'];
+          if (name is! String ||
+              (!documents &&
+                  !(pdf &&
+                      const {'pdf', 'md', 'markdown'}.contains(
+                        ExternalDropPayload.documentExtension(name),
+                      )))) {
             continue;
           }
-          total += bytes.length;
-          if (total > 32 * 1024 * 1024) {
-            throw const FormatException('每批拖入内容不能超过 32 MiB');
-          }
-          payloads.add(
-            await ExternalDropPayload.prepareImage(bytes, point, name: name),
-          );
+          documentBytes += bytes.length;
         } else {
-          payloads.add(
-            ExternalDropPayload(
-              position: point,
-              text: ExternalDropPayload.validateText(value['text'] as String),
-            ),
+          total += bytes.length;
+        }
+      }
+      if (documentBytes > ExternalDropPayload.maxDocumentBytes) {
+        throw const FormatException('拖入文档合计不能超过 128 MiB');
+      }
+      if (total > 32 * 1024 * 1024) {
+        throw const FormatException('每批拖入内容不能超过 32 MiB');
+      }
+      final payloads = <ExternalDropPayload>[];
+      final failures = <Object>[];
+      for (final raw in values) {
+        if (_disposed || !identical(_receivers.lastOrNull, this)) return false;
+        try {
+          final value = Map<Object?, Object?>.from(raw as Map);
+          final point = Offset(
+            (value['x'] as num).toDouble(),
+            (value['y'] as num).toDouble(),
           );
+          final bytes = value['bytes'];
+          if (bytes is Uint8List) {
+            final name = value['name'] as String?;
+            if (value['document'] == true) {
+              if (name == null ||
+                  (!documents &&
+                      !(pdf &&
+                          const {'pdf', 'md', 'markdown'}.contains(
+                            ExternalDropPayload.documentExtension(name),
+                          )))) {
+                continue;
+              }
+              payloads.add(
+                ExternalDropPayload.prepareDocument(bytes, name, point),
+              );
+              continue;
+            }
+            payloads.add(
+              await ExternalDropPayload.prepareImage(bytes, point, name: name),
+            );
+          } else {
+            payloads.add(
+              ExternalDropPayload(
+                position: point,
+                text: ExternalDropPayload.validateText(value['text'] as String),
+              ),
+            );
+          }
+        } catch (error) {
+          failures.add(error);
         }
       }
       if (!_disposed && identical(_receivers.lastOrNull, this)) {
-        await onDrop(payloads);
+        if (payloads.isNotEmpty) {
+          await onDrop(payloads, [
+            for (final error in failures)
+              error is FormatException ? error.message : error.toString(),
+          ]);
+        } else if (failures.isNotEmpty) {
+          onError('拖入失败：${failures.join('\n')}');
+        }
       }
-      return true;
+      return payloads.isNotEmpty || failures.isEmpty;
     } catch (e) {
       if (!_disposed && identical(_receivers.lastOrNull, this)) {
         onError('拖入失败：$e');
@@ -162,7 +192,7 @@ class ExternalDropReceiver {
   static int _lastId = 0;
   final int _id = ++_lastId;
   final bool Function(Offset) accept;
-  final Future<void> Function(List<ExternalDropPayload>) onDrop;
+  final Future<void> Function(List<ExternalDropPayload>, List<String>) onDrop;
   final bool Function(Offset) onBegin;
   final void Function(String) onError;
   final bool documents, pdf;

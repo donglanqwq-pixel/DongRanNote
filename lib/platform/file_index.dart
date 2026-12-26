@@ -177,7 +177,9 @@ Future<FileIndexState> _decode(_ReadIndex input) async {
       );
       if (bytes == null) throw const FormatException('两份索引基表均缺失或损坏');
     }
-    index = Map<String, String>.from(jsonDecode(utf8.decode(bytes)) as Map);
+    index = Map<String, String>.from(
+      utf8.decoder.fuse(json.decoder).convert(bytes) as Map,
+    );
     var operations = 0;
     final history = <List<Object>>[];
     for (final raw in steps) {

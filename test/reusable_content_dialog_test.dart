@@ -1,11 +1,18 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/reusable_content_dialog.dart';
 import 'package:lightweight_notes/ui/library_screen.dart' show PageThumbnail;
+import 'package:lightweight_notes/ui/note_menu.dart' show NoteGlassSurface;
+
+import 'support/font_fixtures.dart';
 
 /// Keep real storage/catalog behavior; control only the asynchronous full read.
 class _ReadGateRepository extends ChangeNotifier implements LibraryRepository {
@@ -68,6 +75,17 @@ class _ReadGateRepository extends ChangeNotifier implements LibraryRepository {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    await (FontLoader(
+      'sans-serif',
+    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
+    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
+          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
+        ))
+        .load();
+  });
+
   Future<LibraryRepository> fixture() async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     for (final (id, title, kind) in [
@@ -93,30 +111,38 @@ void main() {
     bool picking = true,
     ValueChanged<Notebook?>? onResult,
     double textScale = 1,
+    bool dark = false,
+    GlobalKey? boundary,
   }) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context)
-              .copyWith(textScaler: TextScaler.linear(textScale)),
-          child: child!,
-        ),
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => TextButton(
-              onPressed: () async {
-                final result = await showReusableContentLibrary(
-                  context,
-                  repository: repo,
-                  picking: picking,
-                );
-                onResult?.call(result);
-              },
-              child: const Text('打开'),
-            ),
+    final app = MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        brightness: dark ? Brightness.dark : Brightness.light,
+        fontFamily: 'sans-serif',
+      ),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(textScaler: TextScaler.linear(textScale)),
+        child: child!,
+      ),
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async {
+              final result = await showReusableContentLibrary(
+                context,
+                repository: repo,
+                picking: picking,
+              );
+              onResult?.call(result);
+            },
+            child: const Text('打开'),
           ),
         ),
       ),
+    );
+    await tester.pumpWidget(
+      boundary == null ? app : RepaintBoundary(key: boundary, child: app),
     );
     await tester.tap(find.text('打开'));
     await tester.pumpAndSettle();
@@ -179,6 +205,177 @@ void main() {
     expect(insertEnabled(tester, '插入模板'), isFalse);
     expect(find.text('康奈尔笔记'), findsOneWidget);
   });
+
+  for (final variant in [
+    (const Size(1180, 900), false, 1.0),
+    (const Size(1180, 900), true, 1.0),
+    (const Size(390, 844), false, 1.6),
+    (const Size(390, 844), true, 1.6),
+  ]) {
+    testWidgets('category crossfade keeps outgoing previews and rapid return has no blank frame '
+        '${variant.$1.width.toInt()} ${variant.$2 ? "dark" : "light"}', (tester) async {
+      tester.view.physicalSize = variant.$1;
+      tester.view.devicePixelRatio = 1;
+      tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
+      addTearDown(tester.view.reset);
+      final source = await fixture();
+      final repo = _ReadGateRepository(source);
+      final boundary = GlobalKey();
+      await open(
+        tester,
+        repo,
+        boundary: boundary,
+        dark: variant.$2,
+        textScale: variant.$3,
+      );
+      Future<void> shot(String name) async {
+        // Capture the current painted frame without advancing animation time.
+        await tester.runAsync(() async {
+          final image =
+              await (boundary.currentContext!.findRenderObject()
+                      as RenderRepaintBoundary)
+                  .toImage();
+          final bytes = (await image.toByteData(
+            format: ui.ImageByteFormat.png,
+          ))!.buffer.asUint8List();
+          final file = File(
+            'artifacts/reports/ux-66/templates/'
+            '${variant.$1.width.toInt()}-${variant.$2 ? "dark" : "light"}-$name.png',
+          );
+          await file.parent.create(recursive: true);
+          await file.writeAsBytes(bytes);
+          image.dispose();
+        });
+      }
+
+      await shot('stable-template');
+      final before = repo.coverReads;
+      final originalPreview = tester.element(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is PageThumbnail && widget.page.id == 'template-page',
+        ),
+      );
+
+      double opacityOf(String title) {
+        var opacity = 0.0;
+        for (final element in find.text(title).evaluate()) {
+          var value = 1.0;
+          element.visitAncestorElements((ancestor) {
+            if (ancestor.widget case FadeTransition(:final opacity)) {
+              value *= opacity.value;
+            }
+            return true;
+          });
+          opacity += value;
+        }
+        return opacity;
+      }
+
+      await tester.tap(find.text('素材'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 55));
+      // The exiting grid must not pick up the incoming category's key and
+      // restart its FutureBuilder while its last preview is still visible.
+      expect(originalPreview.mounted, isTrue);
+      expect(repo.coverReads, before + 1);
+      expect(opacityOf('方格模板') + opacityOf('箭头素材'), greaterThan(.5));
+      await tester.pump(const Duration(milliseconds: 55));
+      expect(opacityOf('方格模板') + opacityOf('箭头素材'), greaterThan(.5));
+      await shot('midpoint-110ms');
+
+      await tester.tap(find.text('模板'));
+      await tester.pump();
+      for (var frame = 0; frame < 14; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(opacityOf('方格模板') + opacityOf('箭头素材'), greaterThan(.1));
+        expect(tester.takeException(), isNull);
+        if (frame == 5) await shot('rapid-return-96ms');
+      }
+      await tester.pumpAndSettle();
+      await shot('stable-return');
+      expect(find.text('箭头素材'), findsNothing);
+      expect(find.text('方格模板'), findsOneWidget);
+      await tester.tap(find.text('素材'));
+      await tester.pumpAndSettle();
+      await shot('stable-material');
+      await tester.tap(find.text('模板'));
+      await tester.pumpAndSettle();
+      // Reproduce the real empty-material path rather than a filtered list.
+      await source.trashNotebooks(['material']);
+      await tester.pumpAndSettle();
+      expect(
+        source.queryCatalog(kind: NotebookKind.material, allFolders: true),
+        isEmpty,
+      );
+      final materialTab = tester.getCenter(find.text('素材'));
+      double dialogHeight() =>
+          tester.getSize(find.byType(NoteGlassSurface).first).height;
+      void expectCenteredDialog() {
+        final rect = tester.getRect(find.byType(NoteGlassSurface).first);
+        // The route keeps the existing 24/20 safe areas and symmetric dialog
+        // margins. Both edges move equally around this available-area center.
+        final center = Offset(
+          variant.$1.width / 2,
+          (variant.$1.height + 24 - 20) / 2,
+        );
+        expect(rect.center.dx, closeTo(center.dx, .01));
+        expect(rect.center.dy, closeTo(center.dy, .01));
+        expect(find.text('模板与素材'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+
+      final fullHeight = dialogHeight();
+      expectCenteredDialog();
+      await shot('empty-path-full');
+      await tester.tapAt(materialTab);
+      await tester.pump();
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 55));
+        expectCenteredDialog();
+        if (frame == 1) await shot('empty-path-shrinking-110ms');
+      }
+      await tester.pumpAndSettle();
+      expectCenteredDialog();
+      expect(find.text('还没有素材'), findsOneWidget);
+      expect(dialogHeight(), lessThan(fullHeight));
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '素材'))
+            .selected,
+        isTrue,
+      );
+      await shot('empty-path-stable');
+      // The centered dialog moves its tabs as its height changes. Hit the
+      // actual visible tab after shrink, then verify the route stays open.
+      await tester.tapAt(tester.getCenter(find.text('模板')));
+      await tester.pump();
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump(const Duration(milliseconds: 55));
+        expectCenteredDialog();
+        if (frame == 1) await shot('empty-path-growing-110ms');
+      }
+      await tester.pumpAndSettle();
+      expectCenteredDialog();
+      expect(find.text('康奈尔笔记'), findsOneWidget);
+      expect(dialogHeight(), closeTo(fullHeight, .01));
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '模板'))
+            .selected,
+        isTrue,
+      );
+      await shot('empty-path-restored');
+      await tester.enterText(find.byType(TextField), '方格');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('方格模板'));
+      await tester.pumpAndSettle();
+      expect(insertEnabled(tester, '插入模板'), isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+      repo.dispose();
+      await source.close();
+    });
+  }
 
   testWidgets(
     'failed full read can retry; switching category rejects a late read',
@@ -332,4 +529,3 @@ void main() {
     },
   );
 }
-

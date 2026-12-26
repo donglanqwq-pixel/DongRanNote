@@ -7,16 +7,15 @@ import 'package:lightweight_notes/platform/storage_io.dart';
 
 void main() {
   late Directory dir;
+  final parent = Directory(
+    'build/tool-temp/verification/ipad-inking-20261117/index-tests',
+  );
   setUp(() async {
-    final parent = await Directory(
-      'build/tool-temp/verification/ipad-inking-20261117/index-tests',
-    ).create(recursive: true);
+    await parent.create(recursive: true);
     dir = await parent.createTemp('synthetic-');
   });
   tearDown(() async {
-    final expected = await Directory(
-      'artifacts/reports/verification/ipad-inking-20261117/index-tests',
-    ).resolveSymbolicLinks();
+    final expected = await parent.resolveSymbolicLinks();
     if (!(await dir.resolveSymbolicLinks()).startsWith(
       '$expected${Platform.pathSeparator}synthetic-',
     )) {
@@ -141,49 +140,46 @@ void main() {
       }
     },
   );
-  test(
-    'large index fences both generations and missing bases cannot publish a new root',
-    () async {
-      final w = await FileKeyValueStore.open(dir);
-      try {
-        await w.commit({
-          'catalog': Uint8List.fromList([1]),
-        });
-        await w.commit(seed);
-        Future<Map> root(String name) async =>
-            jsonDecode(await File('${dir.path}/$name').readAsString()) as Map;
-        expect((await root('index.json'))['version'], 3);
-        expect((await root('index.previous.json'))['version'], 3);
-        final digest = (await body())['base'];
-        final primary = File('${dir.path}/index-bases/$digest.primary');
-        final previous = File('${dir.path}/index-bases/$digest.previous');
-        final good = await primary.readAsBytes();
-        final head = File('${dir.path}/index.json'),
-            before = await head.readAsBytes();
-        await primary.delete();
-        await previous.delete();
-        await expectLater(
-          w.commit({
-            'extra': Uint8List.fromList([9]),
-          }),
-          throwsFormatException,
-        );
-        expect(await head.readAsBytes(), before);
-        expect(await w.read('extra'), isNull);
-        await previous.writeAsBytes(good);
-        await w.commit({
+  test('large index fences both generations and missing bases cannot publish a new root', () async {
+    final w = await FileKeyValueStore.open(dir);
+    try {
+      await w.commit({
+        'catalog': Uint8List.fromList([1]),
+      });
+      await w.commit(seed);
+      Future<Map> root(String name) async =>
+          jsonDecode(await File('${dir.path}/$name').readAsString()) as Map;
+      expect((await root('index.json'))['version'], 3);
+      expect((await root('index.previous.json'))['version'], 3);
+      final digest = (await body())['base'];
+      final primary = File('${dir.path}/index-bases/$digest.primary');
+      final previous = File('${dir.path}/index-bases/$digest.previous');
+      final good = await primary.readAsBytes();
+      final head = File('${dir.path}/index.json'),
+          before = await head.readAsBytes();
+      await primary.delete();
+      await previous.delete();
+      await expectLater(
+        w.commit({
           'extra': Uint8List.fromList([9]),
-        });
-        expect(await primary.readAsBytes(), good);
-        final cold = await FileKeyValueStore.open(dir);
-        try {
-          expect(await cold.read('extra'), [9]);
-        } finally {
-          await cold.close();
-        }
+        }),
+        throwsFormatException,
+      );
+      expect(await head.readAsBytes(), before);
+      expect(await w.read('extra'), isNull);
+      await previous.writeAsBytes(good);
+      await w.commit({
+        'extra': Uint8List.fromList([9]),
+      });
+      expect(await primary.readAsBytes(), good);
+      final cold = await FileKeyValueStore.open(dir);
+      try {
+        expect(await cold.read('extra'), [9]);
       } finally {
-        await w.close();
+        await cold.close();
       }
-    },
-  );
+    } finally {
+      await w.close();
+    }
+  });
 }

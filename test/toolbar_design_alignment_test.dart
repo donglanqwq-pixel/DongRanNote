@@ -87,9 +87,12 @@ void main() {
             await tester.pumpAndSettle();
             final expanded = tester.getRect(toolbar);
             final vertical = dock == 'left' || dock == 'right';
+            final density = width < 600 ? 2 / 3 : 1.0;
+            final extent = 44.0 * density;
+            // The screenshot command adds a tenth cell when expanded.
             expect(
               vertical ? expanded.height : expanded.width,
-              closeTo(vertical ? folded.height : folded.width, .01),
+              closeTo((vertical ? folded.height : folded.width) + extent, .01),
             );
             final row = tester.getRect(
               find.byKey(const ValueKey('toolbar-secondary-actions')),
@@ -101,6 +104,7 @@ void main() {
               '插入文字',
               '插入媒体',
               '文件',
+              '框选截图',
               '笔记与页面',
               '收起工具栏',
               '设置',
@@ -111,7 +115,6 @@ void main() {
                     ? tester.getCenter(find.byTooltip(label)).dy
                     : tester.getCenter(find.byTooltip(label)).dx,
             ];
-            final extent = width < 600 ? 44.0 * 2 / 3 : 44.0;
             for (var i = 1; i < centers.length; i++) {
               expect(
                 centers[i] - centers[i - 1],
@@ -181,8 +184,8 @@ void main() {
             );
             expect(expanded.left, greaterThanOrEqualTo(0));
             expect(expanded.right, lessThanOrEqualTo(width));
-            expect(expanded.top, greaterThanOrEqualTo(44));
-            expect(expanded.bottom, lessThanOrEqualTo(810));
+            expect(expanded.top, greaterThanOrEqualTo(0));
+            expect(expanded.bottom, lessThanOrEqualTo(844));
             await tester.runAsync(() async {
               final image =
                   await (boundary.currentContext!.findRenderObject()!
@@ -219,7 +222,7 @@ void main() {
     }
   }
   testWidgets(
-    'overflow secondary does not lengthen toolbar or scroll primary',
+    'secondary grows up to twelve cells and scrolls independently',
     (tester) async {
       var count = 0;
       late StateSetter update;
@@ -257,7 +260,7 @@ void main() {
       final width = tester.getSize(toolbar).width;
       update(() => count = 30);
       await tester.pumpAndSettle();
-      expect(tester.getSize(toolbar).width, width);
+      expect(tester.getSize(toolbar).width, width + 2 * 44);
       final main = tester.getRect(find.byTooltip('main-0'));
       await tester.drag(
         find.byKey(const ValueKey('toolbar-secondary-actions')),

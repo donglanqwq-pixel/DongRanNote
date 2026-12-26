@@ -45,9 +45,11 @@ void main() {
       final image = await picture.toImage(480, 280);
       try {
         final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        await File(
+        final outputFile = File(
           'artifacts/reports/verification/toolbar-capture-fixes/compact-two-row-connection.png',
-        ).writeAsBytes(bytes!.buffer.asUint8List());
+        );
+        await outputFile.parent.create(recursive: true);
+        await outputFile.writeAsBytes(bytes!.buffer.asUint8List());
       } finally {
         image.dispose();
         picture.dispose();

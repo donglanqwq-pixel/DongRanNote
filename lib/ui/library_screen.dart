@@ -47,6 +47,7 @@ import 'note_search_results.dart';
 import 'reusable_content_dialog.dart';
 import 'note_busy_overlay.dart';
 import 'file_delivery_actions.dart';
+import 'notebook_export.dart';
 import 'note_snapshots_dialog.dart';
 import 'menu_motion.dart';
 import 'app_theme.dart';
@@ -61,7 +62,6 @@ import 'settings_screen.dart';
 
 const _gridActionEdge = 2.0;
 const _gridCheckboxVisualOffset = Offset(0, -2);
-const _listMenuFaceSize = 32.0;
 const _itemActionTarget = 44.0;
 
 typedef SplitNoteChoice = ({String id, NoteSearchHit? hit, String? query});
@@ -152,11 +152,42 @@ class _LibraryScreenState extends State<LibraryScreen> {
   LibrarySort _trashSort = LibrarySort.deleted;
   LibrarySort get _currentSort => mode == 'trash' ? _trashSort : sort;
   bool grid = true, busy = false;
+  bool _settingsOpen = false;
   bool _selectionMode = false, _searchVisible = false;
   (int, int) _leavingSelectionCounts = (0, 0);
   final _scaffold = GlobalKey<ScaffoldState>();
+  final _navigationDrawer = GlobalKey();
   final _libraryFocus = FocusNode(debugLabel: 'Library keyboard');
   final _searchText = TextEditingController();
+
+  Future<void> _openSettings() async {
+    if (busy || _currentEditorOpen || _picking || _settingsOpen) return;
+    _settingsOpen = true;
+    try {
+      final scaffold = _scaffold.currentState;
+      if (scaffold?.isDrawerOpen ?? false) scaffold!.closeDrawer();
+      // onDrawerChanged(false) fires when closing starts, not when the drawer
+      // is offscreen. Wait for its real unmount rather than guessing a delay.
+      while (mounted && _navigationDrawer.currentContext != null) {
+        await SchedulerBinding.instance.endOfFrame;
+        if (_scaffold.currentState?.isDrawerOpen ?? false) return;
+      }
+      if (!mounted ||
+          busy ||
+          _currentEditorOpen ||
+          ModalRoute.isCurrentOf(context) == false) {
+        return;
+      }
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => SettingsScreen(repository: repo, fromLibrary: true),
+        ),
+      );
+    } finally {
+      _settingsOpen = false;
+    }
+  }
+
   _LibraryDrag? _draggedItems;
   Object? _nativeHover;
   late final _noteDrags = LibraryNoteDragCoordinator(
@@ -195,6 +226,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
   bool _disposing = false;
   final selected = <String>{};
   final selectedFolders = <String>{};
+  Set<String>? _selectionSearchIds;
+  Future<Set<String>?>? _searchMatches;
   late final nativeFiles = NativeFiles();
   bool get _moving => widget._destination != null;
   bool get _picking => _moving || widget._excludedId != null;
@@ -241,6 +274,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       _leavingSelectionCounts = (selected.length, selectedFolders.length);
     }
     _selectionMode = false;
+    _selectionSearchIds = null;
     selected.clear();
     selectedFolders.clear();
   }
@@ -326,7 +360,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       ModalRoute.isCurrentOf(context) == true &&
       (Offset.zero & MediaQuery.sizeOf(context)).contains(point);
 
-  Future<void> _importDrop(List<ExternalDropPayload> items) async {
+  Future<void> _importDrop(
+    List<ExternalDropPayload> items,
+    List<String> rejectedItems,
+  ) async {
     final destination = _dropDestination;
     _dropDestination = null;
     if (items.isEmpty ||
@@ -340,6 +377,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
     await _runFileImport(foreground: true, () async {
       final notes = <Notebook>[];
       Object? firstError;
+      final failures = List<String>.of(rejectedItems);
+      final warnings = <String>[];
       for (final item in items) {
         if (!mounted || destination.restoreEpoch != repo.restoreEpoch) {
           return null;
@@ -420,19 +459,28 @@ class _LibraryScreenState extends State<LibraryScreen> {
           );
           notes.add(note);
           if (mounted && outlineWarning != null) {
-            showNotice(context, '${item.name}：$outlineWarning');
+            warnings.add('${item.name}：$outlineWarning');
           }
         } catch (error) {
           firstError ??= error;
+          failures.add('${item.name ?? '拖入内容'}：$error');
         }
       }
-      if (notes.isEmpty && firstError != null) throw firstError;
+      if (notes.isEmpty && firstError != null) {
+        if (firstError is! FormatException) throw firstError;
+        throw FormatException(failures.join('\n'));
+      }
+      final notices = [
+        if (notes.length > 1 || firstError != null) '已导入 ${notes.length} 本笔记。',
+        if (failures.isNotEmpty) '部分内容未导入：${failures.join('\n')}',
+        ...warnings,
+      ];
+      if (mounted && notices.isNotEmpty) {
+        showNotice(context, notices.join('\n'));
+      }
       if (notes.length == 1 && firstError == null) return notes.single;
-      if (mounted) {
-        showNotice(
-          context,
-          '已导入 ${notes.length} 本笔记。${firstError == null ? '' : '部分文件未导入：$firstError'}',
-        );
+      if (mounted && notices.isEmpty) {
+        showNotice(context, '已导入 ${notes.length} 本笔记。');
       }
       return null;
     });
@@ -591,7 +639,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (!mounted || _disposing || (origin != null && !origin.isCurrent)) {
         return;
       }
+      var snapshotEntrance = false;
       EditorWorkspace workspace(MediaService? media) => EditorWorkspace(
+        snapshotEntrance: snapshotEntrance,
         initial: EditorScreen(
           repository: repo,
           notebook: current,
@@ -656,6 +706,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
         }
       }
       final handedOff = openingMedia;
+      // Late media and search positioning remain live throughout the entrance.
+      snapshotEntrance =
+          searchHit == null &&
+          !page.background.kind.isDocument &&
+          !page.objects.any((object) => object.type == ObjectType.image);
       route = _LibraryEditorRoute(
         builder: (_) => workspace(handedOff),
         openingMedia: handedOff,
@@ -752,6 +807,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> createNote() async {
+    final favorite = mode == 'favorite';
     final name = await showNewNoteDialog(
       context,
       repo.catalogEntries.map((n) => n.title),
@@ -760,10 +816,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _reconcileLocation();
     if (_picking) setState(() => busy = true);
     try {
-      final note = await guarded(
-        context,
-        () => repo.createNotebook(name, folderId: folderId),
-      );
+      final note = await guarded(context, () async {
+        if (!favorite) return repo.createNotebook(name, folderId: folderId);
+        final note = repo
+            .blankNotebook(name, folderId: folderId)
+            .copyWith(favorite: true);
+        await repo.saveNotebook(note, expectedRestoreEpoch: repo.restoreEpoch);
+        return note;
+      });
       if (note != null && mounted) await open(note);
     } finally {
       if (mounted && _picking) setState(() => busy = false);
@@ -771,6 +831,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> createFolder() async {
+    final fromDrawer = _scaffold.currentState?.isDrawerOpen ?? false;
     final name = await requestText(context, '新建文件夹', hint: '文件夹名称');
     if (name != null && mounted) {
       _reconcileLocation();
@@ -778,7 +839,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
         context,
         () => repo.createFolder(name, parentId: folderId),
       );
-      if (_moving && mounted && created != null) _openFolder(created);
+      if (mounted && created != null && (_moving || fromDrawer)) {
+        _openFolder(created);
+      }
     }
   }
 
@@ -954,7 +1017,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   String _noteFolder(String id) {
     final parent = repo.catalogEntry(id)?.folderId;
-    final folder = repo.folders.where((f) => f.id == parent).firstOrNull;
+    final folder = parent == null ? null : repo.folder(parent);
     return folder == null ? '主文件夹' : folderPath(folder);
   }
 
@@ -967,12 +1030,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
     var current = f.parentId;
     final visited = <String>{f.id};
     while (current != null && visited.add(current)) {
-      final p = repo.folders.where((x) => x.id == current).firstOrNull;
+      final p = repo.folder(current);
       if (p == null) break;
-      parts.insert(0, p.name);
+      parts.add(p.name);
       current = p.parentId;
     }
-    return parts.join(' / ');
+    return parts.reversed.join(' / ');
   }
 
   Future<T> _withEditors<T>(
@@ -1008,9 +1071,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     Iterable<String> folders = const [],
   }) async {
     final noteIds = ids.toList(), folderIds = folders.toList();
-    final excluded = <String>{
-      for (final id in folderIds) ...repo.descendantFolderIds(id),
-    };
+    final excluded = repo.folderSubtreeIds(folderIds);
     final target = await pickFolder(
       exclude: excluded,
       parents: {
@@ -1121,6 +1182,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
         await guarded(context, () => _restoreItems(noteIds: [note.id]));
       case 'purge':
         await _confirmPermanentDeletion(noteIds: [note.id]);
+      case 'exportDocument':
+        if (busy) return;
+        final epoch = repo.restoreEpoch;
+        setState(() => busy = true);
+        final Notebook? snapshot;
+        try {
+          snapshot = await guarded(
+            context,
+            () => _withEditors([note.id], () => repo.loadNotebook(note.id)),
+          );
+        } finally {
+          if (mounted) setState(() => busy = false);
+        }
+        if (snapshot == null ||
+            !mounted ||
+            repo.restoreEpoch != epoch ||
+            ModalRoute.isCurrentOf(context) != true) {
+          return;
+        }
+        await showNotebookExport(
+          context,
+          repo: repo,
+          media: media,
+          notebook: snapshot,
+        );
       case 'export':
         await showFileDeliveryDialog(
           context,
@@ -1278,28 +1364,59 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   List<NotebookCatalogEntry> _queryVisibleNotes({bool fullText = false}) {
     if (_moving) return [];
+    final searchIds = !fullText && _selectionMode ? _selectionSearchIds : null;
     final notes = repo.queryCatalog(
       folderId: folderId,
       allFolders:
           fullText ||
           query.isNotEmpty ||
           (mode != 'all' && (mode != 'trash' || folderId == null)),
-      query: fullText ? '' : query,
+      query: fullText || searchIds != null ? '' : query,
       favoritesOnly: mode == 'favorite',
       trash: mode == 'trash',
       sort: mode == 'recent' ? LibrarySort.recent : _currentSort,
     );
     if (_picking) notes.removeWhere((n) => n.id == widget._excludedId);
+    if (searchIds != null) notes.removeWhere((n) => !searchIds.contains(n.id));
     return notes;
+  }
+
+  Future<void> _toggleSelectionMode() async {
+    HapticFeedback.selectionClick();
+    _libraryFocus.requestFocus();
+    if (_selectionMode) {
+      setState(_clearSelection);
+      return;
+    }
+    Set<String>? ids;
+    if (query.trim().isNotEmpty && mode != 'trash') {
+      // Wait for the displayed search, including late PDF and body matches.
+      final matches = _searchMatches;
+      final search = (mode, folderId, query);
+      ids = await matches;
+      if (!mounted ||
+          ids == null ||
+          matches != _searchMatches ||
+          search != (mode, folderId, query) ||
+          _currentEditorOpen ||
+          _syncOpen) {
+        return;
+      }
+    }
+    setState(() {
+      _selectionSearchIds = ids;
+      _selectionMode = true;
+    });
   }
 
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
-    // While our editor covers the library, a stroke save must not re-sort the
-    // hidden grid or refresh its thumbnails. The route dependency rebuilds
-    // with current repository contents as soon as the library is shown.
+    // Covered editors/settings must not re-sort the hidden grid or refresh
+    // thumbnails for each save. The route dependency rebuilds with current
+    // repository contents as soon as the library is shown.
     animation: Listenable.merge([
-      if (_editorRoute == null || ModalRoute.isCurrentOf(context) != false) ...[
+      if (ModalRoute.isCurrentOf(context) != false ||
+          (_editorRoute == null && !_settingsOpen)) ...[
         repo,
         repo.preferences,
       ],
@@ -1319,7 +1436,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         0.0,
         textScaler.scale(14) + textScaler.scale(12) - 26,
       );
-      final folder = repo.folders.where((f) => f.id == folderId).firstOrNull;
+      final folder = folderId == null ? null : repo.folder(folderId!);
       // At large type, keep the title and the folder count intact. The
       // readout can use the next line of the header, never the note grid.
       final titleSpace = textScaler.scale(22) * 4 + 8;
@@ -1393,9 +1510,16 @@ class _LibraryScreenState extends State<LibraryScreen> {
           child: Scaffold(
             key: _scaffold,
             backgroundColor: Colors.transparent,
+            // Use the drawer's own drag controller: track the finger from
+            // inside the library instead of waiting for a swipe to finish.
+            drawerEdgeDragWidth: _searchVisible ? null : width,
+            drawerDragStartBehavior: DragStartBehavior.down,
+            drawerEnableOpenDragGesture:
+                !busy && _openingRequest == null && _draggedItems == null,
             drawer: wide
                 ? null
                 : Drawer(
+                    key: _navigationDrawer,
                     backgroundColor: Colors.transparent,
                     elevation: 0,
                     shape: const RoundedRectangleBorder(
@@ -1643,6 +1767,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                           onPressed: () => setState(() {
                                             query = '';
                                             _searchText.clear();
+                                            _clearSelection();
                                           }),
                                         ),
                                   hintStyle: TextStyle(color: secondary),
@@ -1828,9 +1953,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                       query: query,
                                       identity: (
                                         mode,
-                                        Object.hashAll(repo.catalogEntries),
+                                        folderId,
+                                        repo.restoreEpoch,
+                                        repo.committedCatalogRevision,
                                         _currentEditorOpen,
                                       ),
+                                      onSearchStarted: (matches) =>
+                                          _searchMatches = matches,
                                       search: (active) =>
                                           NoteSearch(repo, media).library(
                                             query,
@@ -2542,21 +2671,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ? accent.withValues(alpha: .14)
             : Colors.transparent,
       ),
-      onPressed: busy
-          ? null
-          : () {
-              HapticFeedback.selectionClick();
-              if (!_libraryFocus.hasFocus) {
-                _libraryFocus.requestFocus();
-              }
-              setState(() {
-                if (_selectionMode) {
-                  _clearSelection();
-                } else {
-                  _selectionMode = true;
-                }
-              });
-            },
+      onPressed: busy ? null : _toggleSelectionMode,
       child: Text(
         _selectionMode ? '完成' : '选择',
         style: TextStyle(
@@ -2739,15 +2854,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       selected: false,
                       icon: const Icon(LucideIcons.settings, size: 21),
                       title: '设置',
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute<void>(
-                          builder: (_) => SettingsScreen(
-                            repository: repo,
-                            fromLibrary: true,
-                          ),
-                        ),
-                      ),
+                      onTap: _openSettings,
                     ),
                   ],
                 ),
@@ -2903,8 +3010,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ),
               ),
               PopupMenuItem(
+                value: 'exportDocument',
+                child: noteMenuRow(context, LucideIcons.share2, '导出 PDF / 图片'),
+              ),
+              PopupMenuItem(
                 value: 'export',
-                child: noteMenuRow(context, LucideIcons.share2, '导出'),
+                child: noteMenuRow(context, LucideIcons.download, '导出可编辑笔记'),
               ),
               if (repo.supportsAutomaticSnapshots)
                 PopupMenuItem(
@@ -3371,7 +3482,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           itemCount: folders.length + notes.length,
           itemBuilder: (context, index) => index < folders.length
               ? _folderCard(folders[index])
-              : _noteCard(notes[index - folders.length]),
+              : _noteCard(notes[index - folders.length], compact: compact),
         ),
       );
     },
@@ -3483,7 +3594,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
           builder: builder,
         );
 
-  Widget _noteCard(NotebookCatalogEntry n) => _CatalogCover(
+  Widget _noteCard(
+    NotebookCatalogEntry n, {
+    required bool compact,
+  }) => _CatalogCover(
     key: ValueKey('catalog-cover-${n.id}'),
     repository: repo,
     entry: n,
@@ -3506,61 +3620,69 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     key: ValueKey('note-cover-frame-${n.id}'),
                     padding: _gridCoverInsets,
                     child: Center(
-                      child: AspectRatio(
-                        aspectRatio: preview?.aspectRatio ?? 1,
-                        child: preview == null
-                            ? Center(
-                                child: error == null
-                                    ? const SizedBox.expand()
-                                    : LibraryDragBlocker(
-                                        child: IconButton(
-                                          tooltip: '封面加载失败，点击重试：$error',
-                                          onPressed: retry,
-                                          icon: const Icon(
-                                            LucideIcons.imageOff,
+                      child: ConstrainedBox(
+                        constraints: compact
+                            ? const BoxConstraints()
+                            : const BoxConstraints(
+                                maxWidth: 112,
+                                maxHeight: _gridCoverHeight,
+                              ),
+                        child: AspectRatio(
+                          aspectRatio: preview?.aspectRatio ?? 1,
+                          child: preview == null
+                              ? Center(
+                                  child: error == null
+                                      ? const SizedBox.expand()
+                                      : LibraryDragBlocker(
+                                          child: IconButton(
+                                            tooltip: '封面加载失败，点击重试：$error',
+                                            onPressed: retry,
+                                            icon: const Icon(
+                                              LucideIcons.imageOff,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                              )
-                            : DecoratedBox(
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(5),
-                                  border: Border.all(
-                                    color: foreground.withValues(alpha: .14),
-                                    width: 0.75,
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(
-                                        alpha: dark ? .28 : .08,
-                                      ),
-                                      blurRadius: 8,
-                                      offset: const Offset(0, 2),
+                                )
+                              : DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(5),
+                                    border: Border.all(
+                                      color: foreground.withValues(alpha: .14),
+                                      width: 0.75,
                                     ),
-                                  ],
-                                ),
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(5),
-                                  child: preview.raster != null
-                                      ? _ThumbnailPng(
-                                          pageId: n.pageIds.first,
-                                          pixels: preview.raster!.png,
-                                          placeholder: _coverPlaceholder,
-                                          previewKey: previewKey,
-                                          onPaintReady: paintReady,
-                                          onDecodeFailure: rebuildRaster,
-                                        )
-                                      : PageThumbnail(
-                                          page: preview.page!,
-                                          media: media,
-                                          libraryCover: true,
-                                          animateVector: loadedAsync,
-                                          previewKey: previewKey,
-                                          onPaintReady: paintReady,
-                                          persist: persist,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(
+                                          alpha: dark ? .28 : .08,
                                         ),
+                                        blurRadius: 8,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(5),
+                                    child: preview.raster != null
+                                        ? _ThumbnailPng(
+                                            pageId: n.pageIds.first,
+                                            pixels: preview.raster!.png,
+                                            placeholder: _coverPlaceholder,
+                                            previewKey: previewKey,
+                                            onPaintReady: paintReady,
+                                            onDecodeFailure: rebuildRaster,
+                                          )
+                                        : PageThumbnail(
+                                            page: preview.page!,
+                                            media: media,
+                                            libraryCover: true,
+                                            animateVector: loadedAsync,
+                                            previewKey: previewKey,
+                                            onPaintReady: paintReady,
+                                            persist: persist,
+                                          ),
+                                  ),
                                 ),
-                              ),
+                        ),
                       ),
                     ),
                   ),
@@ -3842,7 +3964,7 @@ class _LibraryItemActionsState extends State<_LibraryItemActions> {
     _held = false;
   }
 
-  Future<void> _open() async {
+  Future<void> _open({bool fromListButton = false}) async {
     if (_opening) return;
     final card = _cardAnchor.currentState;
     if (card == null) return;
@@ -3851,6 +3973,7 @@ class _LibraryItemActionsState extends State<_LibraryItemActions> {
       final index = await card.openMenu<String>(
         entries: widget.entries,
         label: widget.label,
+        preferBelow: fromListButton,
       );
       if (!mounted ||
           index == null ||
@@ -3897,6 +4020,7 @@ class _LibraryItemActionsState extends State<_LibraryItemActions> {
                 if (mounted) setState(() => _focused = value);
               },
               child: IconButton(
+                key: const ValueKey('library-item-menu-button'),
                 tooltip: widget.label,
                 style: ButtonStyle(
                   minimumSize: const WidgetStatePropertyAll(
@@ -3911,38 +4035,46 @@ class _LibraryItemActionsState extends State<_LibraryItemActions> {
                   overlayColor: const WidgetStatePropertyAll(
                     Colors.transparent,
                   ),
-                  foregroundBuilder: (_, states, child) => DecoratedBox(
+                  backgroundColor: const WidgetStatePropertyAll(
+                    Colors.transparent,
+                  ),
+                  foregroundColor: WidgetStateProperty.resolveWith(
+                    (states) =>
+                        states.contains(WidgetState.hovered) ||
+                            states.contains(WidgetState.pressed) ||
+                            states.contains(WidgetState.focused)
+                        ? NoteGlassSurface.accentForegroundOf(context)
+                        : NoteGlassSurface.foregroundOf(context),
+                  ),
+                  foregroundBuilder: (_, states, child) => Container(
+                    width: _itemActionTarget,
+                    height: _itemActionTarget,
+                    alignment: Alignment.center,
                     decoration: BoxDecoration(
-                      color: states.contains(WidgetState.pressed) || _opening
-                          ? const Color(0x40ffffff)
-                          : states.contains(WidgetState.hovered)
-                          ? const Color(0x28ffffff)
-                          : Colors.transparent,
-                      shape: BoxShape.circle,
-                      border: states.contains(WidgetState.focused)
-                          ? Border.all(color: const Color(0x99ffffff))
+                      borderRadius: BorderRadius.circular(8),
+                      border: states.contains(WidgetState.focused) && !_opening
+                          ? Border.all(
+                              color: NoteGlassSurface.accentForegroundOf(
+                                context,
+                              ),
+                            )
                           : null,
                     ),
-                    child: SizedBox(
-                      key: const ValueKey('library-item-menu-face'),
-                      width: _listMenuFaceSize,
-                      height: _listMenuFaceSize,
-                      child: Center(child: child),
-                    ),
+                    child: child,
                   ),
                 ),
-                icon: const Icon(
-                  LucideIcons.ellipsis,
-                  color: Colors.white,
-                  size: 18,
-                ),
-                onPressed: _open,
+                icon: const Icon(LucideIcons.ellipsis, size: 18),
+                onPressed: () => _open(fromListButton: true),
               ),
             ),
           ),
         ),
       );
-      menu = NoteCardMenuAnchor(key: _cardAnchor, child: menu);
+      menu = NoteCardMenuAnchor(
+        key: _cardAnchor,
+        radius: _itemActionTarget / 2,
+        child: menu,
+      );
     }
     final card = Focus(
       skipTraversal: true,
@@ -4254,12 +4386,29 @@ class _ThumbnailRasters {
             readOriginal: readOriginal,
           );
           try {
+            final scale = math.min(
+              1.0,
+              480 / math.max(page.width, page.height),
+            );
+            if (yieldToLibraryFrame) {
+              final demands = pageImagePixelDemands(
+                page,
+                Rect.fromLTWH(0, 0, page.width, page.height),
+                scale,
+                1,
+              );
+              if (demands.isNotEmpty) {
+                media.pinPages(
+                  [page],
+                  pixels: 480,
+                  imageDemandsByAsset: demands,
+                );
+              }
+            }
             final bytes = await ExportService(media).renderImage(
               page,
-              ExportOptions(
-                format: ExportFormat.png,
-                scale: math.min(1, 480 / math.max(page.width, page.height)),
-              ),
+              ExportOptions(format: ExportFormat.png, scale: scale),
+              shouldContinue: yieldToLibraryFrame ? needed : null,
             );
             if (repository.restoreEpoch != epoch) return null;
             if (bytes.lengthInBytes <= _maxBytes) {
@@ -4270,6 +4419,8 @@ class _ThumbnailRasters {
               }
             }
             return bytes;
+          } on ThumbnailRenderCancelled {
+            return null;
           } finally {
             media.dispose();
           }
@@ -4288,6 +4439,7 @@ class _ThumbnailRasters {
 }
 
 class _PageThumbnailState extends State<PageThumbnail> {
+  bool _visible = true;
   // Visible covers retain their own bytes independently of source/cache eviction.
   int _restoreEpoch = -1;
   Uint8List? _pixels;
@@ -4302,6 +4454,20 @@ class _PageThumbnailState extends State<PageThumbnail> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible =
+        !widget.libraryCover || ModalRoute.isCurrentOf(context) != false;
+    if (_visible == visible) return;
+    _visible = visible;
+    if (!visible) {
+      _generation++;
+    } else if (_pixels == null && _error == null) {
+      _load();
+    }
   }
 
   @override
@@ -4321,7 +4487,7 @@ class _PageThumbnailState extends State<PageThumbnail> {
     _error = null;
     final repository = widget.media.repository;
     _restoreEpoch = repository.restoreEpoch;
-    if (!_needsRaster) return;
+    if (!_visible || !_needsRaster) return;
     final key = _ThumbnailRasters.key(repository, widget.page);
     _pixels = _ThumbnailRasters.cached(key);
     if (_pixels != null) return;

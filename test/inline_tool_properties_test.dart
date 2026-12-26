@@ -48,7 +48,17 @@ void main() {
         });
         final store = MemoryKeyValueStore();
         final repo = await LibraryRepository.open(store: store);
-        await repo.saveSettings({'toolbarDock': dock, 'theme': theme});
+        // Imported values can exceed the default 2–60 slider range.
+        final radius = switch (dock) {
+          'left' => .1,
+          'right' => 200.0,
+          _ => 9.0,
+        };
+        await repo.saveSettings({
+          'toolbarDock': dock,
+          'theme': theme,
+          'eraserRadius': radius,
+        });
         await repo.createNotebook('属性栏');
         final boundary = GlobalKey();
         await tester.pumpWidget(
@@ -230,7 +240,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(canvas.coordinator.pencilTool, InputTool.pen);
-        tester.widget<Slider>(find.byType(Slider)).onChanged!(25);
+        final slider = tester.widget<Slider>(find.byType(Slider));
+        expect(slider.value, radius);
+        expect(repo.settings['eraserRadius'], radius);
+        slider.onChanged!(25);
         await tester.pump();
         expect(
           tester

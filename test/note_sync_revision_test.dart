@@ -17,8 +17,13 @@ class ObservedStore implements KeyValueStore {
   final KeyValueStore inner;
   bool fail = false;
   Set<String> lastWrites = {};
+  final readCounts = <String, int>{};
   @override
-  Future<Uint8List?> read(String key) => inner.read(key);
+  Future<Uint8List?> read(String key) {
+    readCounts.update(key, (count) => count + 1, ifAbsent: () => 1);
+    return inner.read(key);
+  }
+
   @override
   Future<List<String>> keys() => inner.keys();
   @override
@@ -106,6 +111,77 @@ void main() {
       localRead: repo.catalogEntry('note') == null ? null : await read(),
     );
   }
+
+  Future<void> expectSingleRevisionReads(NoteSyncRevision value) async {
+    final root = 'sync/revisions-v1/${value.contentId.split(':').last}/';
+    final keys = (await repo.store.keys()).where((key) => key.startsWith(root));
+    expect(keys.length, 1 + (value.projection?.attachments.length ?? 0));
+    for (final key in keys) {
+      expect(observed.readCounts[key], 1, reason: key);
+    }
+  }
+
+  test('new and existing small revisions read custody bytes once', () async {
+    final bytes = Uint8List.fromList([11, 22]);
+    final asset = await repo.putAsset(bytes, filename: 'a.png');
+    final note = fixtures
+        .note('image')
+        .copyWith(
+          pages: [
+            NotePage(
+              id: 'page',
+              objects: [
+                NoteObject(
+                  id: 'image',
+                  type: ObjectType.image,
+                  assetId: asset.id,
+                ),
+              ],
+            ),
+          ],
+        );
+    await repo.saveNotebook(note);
+    final value = revision(
+      note,
+      'r1',
+      assets: {asset.id: asset},
+      bytes: {asset.id: bytes},
+    );
+    observed.readCounts.clear();
+    await save(value);
+    await expectSingleRevisionReads(value);
+    final head = await repo.syncHead('note');
+    observed.readCounts.clear();
+    await save(value, head: head);
+    await expectSingleRevisionReads(value);
+    expect(
+      observed.lastWrites.any((key) => key.startsWith('sync/revisions-v1/')),
+      isFalse,
+    );
+  });
+
+  test('valid but byte-different stored body remains immutable', () async {
+    final note = fixtures.note('original');
+    await repo.saveNotebook(note);
+    final value = revision(note, 'first');
+    await save(value);
+    final head = await repo.syncHead('note');
+    final bodyKey = 'sync/revisions-v1/${value.contentId.split(':').last}/body';
+    final differentBytes = Uint8List.fromList([...value.message.encode(), 32]);
+    await repo.store.commit({bodyKey: differentBytes});
+    expect(
+      (await repo.readSyncRevision(value.contentId))!.contentId,
+      value.contentId,
+    );
+    observed.readCounts.clear();
+    await expectLater(
+      save(value, head: head),
+      throwsA(isA<StoreConflictException>()),
+    );
+    expect(observed.readCounts[bodyKey], 1);
+    expect(await repo.store.read(bodyKey), differentBytes);
+    expect((await repo.syncHead('note'))!.toJson(), head!.toJson());
+  });
 
   test(
     'complete ink text and attachments survive native reopen and restore',
@@ -326,6 +402,14 @@ void main() {
       final key = (await repo.store.keys()).singleWhere(
         (k) => k.startsWith('sync/revisions-v1/') && k.contains('/asset/'),
       );
+      final damagedBytes = Uint8List.fromList([11, 23]);
+      await repo.store.commit({key: damagedBytes});
+      observed.readCounts.clear();
+      await expectLater(save(value, head: head), throwsFormatException);
+      expect(observed.readCounts[key], 1);
+      expect(await repo.store.read(key), damagedBytes);
+      await repo.store.commit({key: bytes});
+      await save(value, head: head);
       await repo.store.commit({}, deletes: {key});
       await expectLater(
         repo.readSyncRevision(value.contentId),
@@ -440,4 +524,83 @@ void main() {
       throwsFormatException,
     );
   });
+
+  for (final withAttachment in [false, true]) {
+    test('large revision round trip with attachment=$withAttachment', () async {
+      final bytes = Uint8List.fromList([11, 22, 33]);
+      final asset = withAttachment
+          ? await repo.putAsset(bytes, filename: 'large.png')
+          : null;
+      final note = fixtures
+          .note('large')
+          .copyWith(
+            pages: [
+              NotePage(
+                id: 'page',
+                objects: [
+                  NoteObject(
+                    id: 'text',
+                    type: ObjectType.text,
+                    text: 'large正文' * 60000,
+                  ),
+                  if (asset != null)
+                    NoteObject(
+                      id: 'image',
+                      type: ObjectType.image,
+                      assetId: asset.id,
+                    ),
+                ],
+              ),
+            ],
+          );
+      final value = revision(
+        note,
+        'large-r1',
+        assets: asset == null ? const {} : {asset.id: asset},
+        bytes: {if (asset != null) asset.id: bytes},
+      );
+      expect(value.message.encode().length, greaterThanOrEqualTo(512 * 1024));
+      observed.readCounts.clear();
+      await save(value);
+      await expectSingleRevisionReads(value);
+      await repo.close();
+      await open();
+      final stored = (await repo.readSyncRevision(value.contentId))!;
+      expect(stored.message.encode(), value.message.encode());
+      expect(
+        stored.projection!.toSnapshot().notebooks.single.toJson(),
+        note.toJson(),
+      );
+      if (asset != null) {
+        expect(stored.projection!.attachments[asset.id], bytes);
+      }
+      final head = await repo.syncHead('note');
+      observed.readCounts.clear();
+      await save(value, head: head);
+      await expectSingleRevisionReads(value);
+      if (asset != null) {
+        final assetKey = (await repo.store.keys()).singleWhere(
+          (key) =>
+              key.startsWith('sync/revisions-v1/') && key.contains('/asset/'),
+        );
+        await repo.store.commit({}, deletes: {assetKey});
+        await expectLater(
+          repo.readSyncRevision(value.contentId),
+          throwsFormatException,
+        );
+        await expectLater(save(value, head: head), throwsFormatException);
+        await repo.store.commit({assetKey: bytes});
+      }
+      final bodyKey =
+          'sync/revisions-v1/${value.contentId.split(':').last}/body';
+      await repo.store.commit({
+        bodyKey: Uint8List.fromList([...value.message.encode(), 0]),
+      });
+      await expectLater(
+        repo.readSyncRevision(value.contentId),
+        throwsFormatException,
+      );
+      await expectLater(save(value, head: head), throwsFormatException);
+    });
+  }
 }

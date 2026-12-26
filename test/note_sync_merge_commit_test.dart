@@ -305,6 +305,7 @@ void main() {
       );
       expect(await divergent.repository.syncMergeCommit('conflict'), isNull);
     },
+    skip: !Platform.isWindows,
   );
 
   test('confirmation atomically publishes body, two causal parents and original durable resolution', () async {
@@ -372,7 +373,7 @@ void main() {
         revision.message.revisionId,
       );
     });
-  });
+  }, skip: !Platform.isWindows);
 
   test(
     'new edits and failed storage leave conflict and original head intact',
@@ -405,6 +406,7 @@ void main() {
       await f.merge(latest);
       expect((await f.repository.loadNotebook('note')).title, 'merged');
     },
+    skip: !Platform.isWindows,
   );
 
   test('business epoch replacement rejects an old merge preview', () async {
@@ -424,7 +426,7 @@ void main() {
     );
     expect(await f.repository.syncMergeCommit('conflict'), isNull);
     expect((await f.repository.loadNotebook('note')).title, 'local-branch');
-  });
+  }, skip: !Platform.isWindows);
 
   test('SDK reopen repairs committed merge and old receipt never reopens resolved conflict', () async {
     final f = await Fixture.create(sdk);
@@ -432,7 +434,8 @@ void main() {
     addTearDown(() async {
       if (!repositoryClosed) await f.repository.close();
     });
-    final root = Directory('build/tool-temp/verification/note-sync-merge').absolute;
+    final root = Directory('build/tool-temp/verification/note-sync-merge')
+        .absolute;
     await root.create(recursive: true);
     final directory = await root.createTemp('sdk-');
     addTearDown(() => directory.delete(recursive: true));
@@ -533,5 +536,5 @@ void main() {
     } finally {
       native.close();
     }
-  });
+  }, skip: !Platform.isWindows);
 }

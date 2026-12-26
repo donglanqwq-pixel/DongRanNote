@@ -44,13 +44,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.fromLibrary) return _content(context);
-    return LibraryBackground(
-      repository: widget.repository,
-      blurWallpaper: true,
-      child: LibraryGlassSurface(
-        key: const ValueKey('library-settings-surface'),
-        child: _settings(headerAction: _appearanceButton(context)),
+    if (!widget.fromLibrary) {
+      // Drawer blur changes every frame; its static controls do not.
+      return RepaintBoundary(
+        key: const ValueKey('settings-foreground'),
+        child: _content(context),
+      );
+    }
+    // Keep the complete opaque page together below the route's fade/slide.
+    // This includes the wallpaper and its tone mapping, not just the list.
+    return RepaintBoundary(
+      key: const ValueKey('library-settings-route'),
+      child: LibraryBackground(
+        repository: widget.repository,
+        blurWallpaper: true,
+        child: LibraryGlassSurface(
+          key: const ValueKey('library-settings-surface'),
+          child: RepaintBoundary(
+            key: const ValueKey('settings-foreground'),
+            child: _settings(headerAction: _appearanceButton(context)),
+          ),
+        ),
       ),
     );
   }
@@ -88,7 +102,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     fromLibrary: widget.fromLibrary,
     headerAction: headerAction,
     onBusyChanged: (value) {
-      if (mounted) setState(() => _busy = value);
+      if (mounted && _busy != value) setState(() => _busy = value);
       widget.onBusyChanged?.call(value);
     },
   );

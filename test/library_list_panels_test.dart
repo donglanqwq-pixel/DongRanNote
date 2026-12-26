@@ -138,6 +138,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(editor.pageIndex, 0);
         expect(panel, findsOneWidget);
+        await tester.ensureVisible(find.byTooltip('关闭笔记与页面'));
         await tester.tap(find.byTooltip('关闭笔记与页面'));
         await tester.pumpAndSettle();
         expect(find.byType(NoteDialog), findsNothing);
@@ -152,13 +153,26 @@ void main() {
         );
         await tester.tap(find.text('确定'));
         await tester.pumpAndSettle();
-        expect(find.text('搜索结果 · 1 处'), findsOneWidget);
+        expect(find.text('查找结果'), findsOneWidget);
+        expect(find.text('1 处匹配'), findsOneWidget);
         await capture(
           'search',
           surface: find.byKey(const ValueKey('toolbar-property-bar')),
           inset: 8,
         );
-        await tester.tap(find.text('第 2 页 · 课堂关键内容'));
+        final result = find.byKey(const ValueKey('search-hit-0'));
+        expect(
+          find.descendant(of: result, matching: find.text('第 2 页 · 文字')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: result,
+            matching: find.text('课堂关键内容', findRichText: true),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(result);
         await tester.pumpAndSettle();
         await search;
         expect(
@@ -170,20 +184,29 @@ void main() {
         final folder = await repo.createFolder('课堂资料');
         await mount(LibraryScreen(repository: repo));
         final library = tester.state(find.byType(LibraryScreen)) as dynamic;
-        final pick = library.pickFolder() as Future<String?>;
+        final pick =
+            library.pickFolder(parents: <String?>{null}) as Future<String?>;
         await tester.pumpAndSettle();
-        await capture('move');
-        await tester.tap(
-          find.descendant(
-            of: find.byType(NoteDialog),
-            matching: find.text(folder.name),
-          ),
+        expect(find.byType(NoteDialog), findsNothing);
+        await capture(
+          'move',
+          surface: find.widgetWithText(FilledButton, '移到这里'),
         );
+        expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '移到这里'))
+              .onPressed,
+          isNull,
+        );
+        await tester.tap(find.byKey(ValueKey('folder-card-${folder.id}')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('移到这里'));
         await tester.pumpAndSettle();
         expect(await pick, folder.id);
-        final cancel = library.pickFolder() as Future<String?>;
+        final cancel =
+            library.pickFolder(parents: <String?>{null}) as Future<String?>;
         await tester.pumpAndSettle();
-        await tester.tapAt(const Offset(2, 70));
+        await tester.tap(find.byTooltip('取消移动'));
         await tester.pumpAndSettle();
         expect(await cancel, isNull);
         expect(repo.notebook(note.id)!.folderId, isNull);

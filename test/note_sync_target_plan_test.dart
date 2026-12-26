@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -83,6 +85,53 @@ void main() {
       expect(g.map((t) => t.deviceId).toSet().length, g.length);
     }
     try {
+      final remainders = <int>{};
+      for (var padding = 0; padding < 12 && remainders.length < 3; padding++) {
+        await repo.saveNotebook(
+          Notebook(
+            id: 'note',
+            title: '${'x' * (70 * 1024 + padding)}汉字"\\',
+            pages: [NotePage(id: 'page')],
+          ),
+        );
+        await business.withPreparedLibrary((prepared) async {
+          final payload = prepared.message().encode();
+          remainders.add(payload.length % 3);
+          final route = [
+            'center汉字"\\',
+            'group',
+            for (final target in groups.first)
+              [
+                target.deviceId,
+                target.applicationId,
+                target.installationId,
+                target.spaceId,
+              ],
+          ];
+          final expected =
+              'note-library:${sha256.convert(utf8.encode(jsonEncode([base64Encode(payload), route])))}';
+          await expectLater(
+            NoteSyncOutbox(
+              sdk: sdk,
+              store: store,
+              stagingDirectory: Directory('${root.path}/staging'),
+            ).submit(
+              prepared,
+              NativeDispatchPlan(
+                instanceId: route.first as String,
+                groupId: 'group',
+                targets: groups.first,
+              ),
+              beforeAdmission: (id, bytes) async {
+                expect(id, expected);
+                throw StateError('compatibility check only');
+              },
+            ),
+            throwsStateError,
+          );
+        });
+      }
+      expect(remainders, {0, 1, 2});
       await repo.saveNotebook(
         Notebook(
           id: 'note',

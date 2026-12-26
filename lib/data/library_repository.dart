@@ -21,7 +21,9 @@ import 'import_timeline.dart';
 import 'library_timeline.dart';
 import 'note_snapshots.dart';
 import 'note_sync_commit.dart';
+import 'note_sync_editor_guard.dart';
 import 'note_sync_revision.dart';
+import 'sync_bytes.dart';
 import 'folder_sync_revision.dart';
 import 'library_sync_message.dart';
 import 'note_sync_version.dart';
@@ -134,7 +136,9 @@ class LibraryRepository extends ChangeNotifier {
   int _restoreEpoch = 0;
   int _syncEpochLeaseCount = 0;
   Completer<void>? _syncEpochLeasesDrained;
+  final _syncRevisionDecodeCache = _SyncRevisionDecodeCache();
   int _catalogRevision = 0;
+  int _syncSourceRevision = 0;
   final Map<String, int> _noteRevisions = {};
   int _foregroundEpoch = 0, _foregroundWork = 0;
   late final _idle = _IdleLibraryWork(this);
@@ -149,6 +153,7 @@ class LibraryRepository extends ChangeNotifier {
           !(_idle.stopping || _closed) &&
           epoch == _foregroundEpoch &&
           stillIdle(),
+      stopPrefetch: _idle.stopInitialPrefetch,
     );
   }
 
@@ -162,6 +167,11 @@ class LibraryRepository extends ChangeNotifier {
   /// Successful catalog publication, including saved note/folder changes.
   /// Sync-only head/receipt writes and repository reads do not advance it.
   int get committedCatalogRevision => _catalogRevision;
+
+  /// Last catalog commit relevant to automatic publication. Opening a note
+  /// and saving device preferences do not change its outgoing projections.
+  /// Transactional guards still compare the full committedCatalogRevision.
+  int get syncSourceRevision => _syncSourceRevision;
   bool get hasUnsavedChanges => _unsavedNotebooks.isNotEmpty;
 
   List<Notebook> get notebooks => List.unmodifiable(_notebooks.values);
@@ -171,6 +181,7 @@ class LibraryRepository extends ChangeNotifier {
   Map<String, String> get recent => Map.unmodifiable(_recent);
   Notebook? notebook(String id) => _notebooks[id];
   NoteFolder? folder(String id) => _folders[id];
+  AssetRecord? asset(String? id) => _assets[id];
   bool get supportsAutomaticSnapshots => store is NoteSnapshotStore;
 
   Future<List<NoteSnapshotInfo>> noteSnapshots(String id) => _enqueue(() async {
@@ -618,6 +629,7 @@ class LibraryRepository extends ChangeNotifier {
       throw const FormatException('本地库提交版本无效');
     }
     _catalogRevision = revision;
+    _syncSourceRevision = revision;
     final folders = (catalog['folders'] as List).map(
       (e) => NoteFolder.fromJson((e as Map).cast<String, dynamic>()),
     );
@@ -690,7 +702,20 @@ class LibraryRepository extends ChangeNotifier {
     _preferences.value = immutableSettings(
       (catalog['settings'] as Map? ?? {}).cast<String, dynamic>(),
     );
-    _recent = (catalog['recent'] as Map? ?? {}).cast<String, String>();
+    // Local opening history is optional; one damaged entry must not prevent
+    // loading valid notebooks or carrying the remaining history into a backup.
+    final recent = catalog['recent'];
+    _recent = {};
+    if (recent is Map) {
+      for (final entry in recent.entries) {
+        final id = entry.key, value = entry.value;
+        if (id is! String || value is! String || !_entries.containsKey(id)) {
+          continue;
+        }
+        final time = DateTime.tryParse(value);
+        if (time != null) _recent[id] = time.toUtc().toIso8601String();
+      }
+    }
     final target = store;
     hasRecoveryBackup = target is StoreKeyLookup
         ? await (target as StoreKeyLookup).containsKey('recovery/backup')
@@ -737,6 +762,22 @@ class LibraryRepository extends ChangeNotifier {
   static String _navigationKey(String id) => 'navigation/last-page/$id';
   static String _textDraftKey(String id) => 'navigation/text-drafts/$id';
 
+  Future<String?> _readRememberedNotebookPage(NotebookCatalogEntry entry) async {
+    try {
+      final bytes = await store.read(_navigationKey(entry.id));
+      if (bytes == null) return null;
+      final pageId = decodeJsonMap(bytes)['pageId'];
+      return pageId is String && entry.pageIds.contains(pageId) ? pageId : null;
+    } on FormatException {
+      // Invalid JSON or a damaged optional navigation blob is disposable.
+      markLibraryPhase('opening.navigation.ignored');
+    } on TypeError {
+      // Valid JSON with a non-object root is invalid navigation as well.
+      markLibraryPhase('opening.navigation.ignored');
+    }
+    return null;
+  }
+
   /// Uncommitted text stays on this installation, outside note revisions.
   Future<Map<String, dynamic>?> readNotebookTextDrafts(String id) =>
       _ordered(() async {
@@ -765,9 +806,15 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> rememberNotebookPage(String id, String pageId) =>
       _ordered(() async {
-        if (!(_entries[id]?.pageIds.contains(pageId) ?? false)) return;
+        final entry = _entries[id];
+        if (entry == null || !entry.pageIds.contains(pageId)) return;
+        final key = _navigationKey(id);
+        if (await _readRememberedNotebookPage(entry) == pageId) {
+          await _validateRead();
+          return;
+        }
         await _commit({
-          _navigationKey(id): encodeJson({'pageId': pageId}),
+          key: encodeJson({'pageId': pageId}),
         });
       });
 
@@ -781,24 +828,10 @@ class LibraryRepository extends ChangeNotifier {
     if (initialPageId != null && !entry.pageIds.contains(initialPageId)) {
       throw ArgumentError('页面不存在');
     }
-    var pageId = initialPageId ?? entry.pageIds.first;
-    try {
-      final position = initialPageId == null
-          ? await store.read(_navigationKey(id))
-          : null;
-      if (position != null) {
-        final remembered = decodeJsonMap(position)['pageId'];
-        if (remembered is String && entry.pageIds.contains(remembered)) {
-          pageId = remembered;
-        }
-      }
-    } on FormatException {
-      // An invalid JSON record or its corrupt/missing blob is disposable.
-      markLibraryPhase('opening.navigation.ignored');
-    } on TypeError {
-      // Valid JSON with a non-object root is invalid navigation as well.
-      markLibraryPhase('opening.navigation.ignored');
-    }
+    final pageId =
+        initialPageId ??
+        await _readRememberedNotebookPage(entry) ??
+        entry.pageIds.first;
     var note = _notebooks[id];
     if (note == null) {
       final cover = _covers[id];
@@ -821,6 +854,20 @@ class LibraryRepository extends ChangeNotifier {
     }
   }
 
+  /// Search already knows the target page. Do not open the editor's last
+  /// reading position or retain an extra page per notebook just to search it.
+  Future<NotePage?> readCatalogPage(
+    NotebookCatalogEntry entry,
+    int index, {
+    required bool Function() shouldContinue,
+  }) => _ordered(() async {
+    if (!identical(_entries[entry.id], entry)) return null;
+    final page = await _readCancellablePage(entry, index, shouldContinue);
+    if (page == null) return null;
+    await _validateRead();
+    return shouldContinue() ? page : null;
+  });
+
   /// One cancellable page per admission, allowing input between decode batches.
   Future<NotePage?> readOpeningPage(
     NotebookOpening opening,
@@ -828,23 +875,40 @@ class LibraryRepository extends ChangeNotifier {
     required bool Function() shouldContinue,
   }) => _ordered(() async {
     _checkOpening(opening);
-    if (!opening.entry.pageIds.contains(pageId)) throw ArgumentError('页面不存在');
+    final index = opening.entry.pageIds.indexOf(pageId);
+    if (index < 0) throw ArgumentError('页面不存在');
+    final page = await _readCancellablePage(opening.entry, index, shouldContinue);
+    if (page == null) return null;
+    await _validateRead();
+    _checkOpening(opening);
+    return shouldContinue() ? page : null;
+  });
+
+  Future<NotePage?> _readCancellablePage(
+    NotebookCatalogEntry entry,
+    int index,
+    bool Function() shouldContinue,
+  ) async {
     if (!shouldContinue()) return null;
+    final pageId = entry.pageIds[index];
+    final cached =
+        _notebooks[entry.id]?.pages[index] ??
+        (index == 0 ? _covers[entry.id] : null);
     final target = store;
-    final page = target is PageBlockStore
-        ? await target.readPageForMaintenance(
-            'page/${opening.entry.id}/$pageId',
-            shouldContinue: shouldContinue,
-          )
-        : await _readPage(opening.entry.id, pageId);
+    final page =
+        cached ??
+        (target is PageBlockStore
+            ? await target.readPageForMaintenance(
+                'page/${entry.id}/$pageId',
+                shouldContinue: shouldContinue,
+              )
+            : await _readPage(entry.id, pageId));
     if (!shouldContinue()) return null;
     if (page == null || page.id != pageId) {
       throw FormatException('已提交页面缺失：$pageId');
     }
-    await _validateRead();
-    _checkOpening(opening);
     return page;
-  });
+  }
 
   /// The complete baseline alone enters the repository cache, never a slice.
   Future<Notebook> finishNotebookOpening(
@@ -989,13 +1053,13 @@ class LibraryRepository extends ChangeNotifier {
   Future<T> _ordered<T>(Future<T> Function() task) {
     _foregroundEpoch++;
     _foregroundWork++;
-    final next = _pending.then((_) async {
-      try {
-        if (_closed) throw StateError('Repository is closed');
-        return await task();
-      } finally {
-        _foregroundWork--;
-      }
+    return _serialized(task).whenComplete(() => _foregroundWork--);
+  }
+
+  Future<T> _serialized<T>(Future<T> Function() task) {
+    final next = _pending.then((_) {
+      if (_closed) throw StateError('Repository is closed');
+      return task();
     });
     _pending = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
     return next;
@@ -1009,6 +1073,8 @@ class LibraryRepository extends ChangeNotifier {
       final result = await task();
       lastSaved = DateTime.now().toUtc();
       return result;
+    } on NoteSyncEditorBusyException {
+      rethrow;
     } catch (error) {
       lastError = error.toString();
       rethrow;
@@ -1051,6 +1117,7 @@ class LibraryRepository extends ChangeNotifier {
     Map<String, NotePage> pages = const {},
     String? protectNoteId,
     bool scheduleTrashReclamation = false,
+    bool localPreferencesOnly = false,
   }) async {
     final target = store;
     String? protected;
@@ -1077,7 +1144,10 @@ class LibraryRepository extends ChangeNotifier {
       }
       await target.commit(writes, deletes: deletes);
     }
-    if (writes.containsKey('catalog')) _catalogRevision++;
+    if (writes.containsKey('catalog')) {
+      _catalogRevision++;
+      if (!localPreferencesOnly) _syncSourceRevision = _catalogRevision;
+    }
     for (final key in {...writes.keys, ...deletes}) {
       if (key.startsWith('notebook/')) {
         _noteRevisions[key.substring(9)] = _catalogRevision;
@@ -1417,11 +1487,10 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> renameNotebook(String id, String title) =>
       _changeNotebookMetadata([id], (current) {
-        if (title.trim().isEmpty) throw const FormatException('笔记名称不能为空');
-        return current.copyWith(
-          title: title.trim(),
-          updatedAt: DateTime.now().toUtc(),
-        );
+        final name = title.trim();
+        if (name.isEmpty) throw const FormatException('笔记名称不能为空');
+        if (name == current.title) return current;
+        return current.copyWith(title: name, updatedAt: DateTime.now().toUtc());
       });
 
   Future<void> moveNotebooks(Iterable<String> ids, String? folderId) =>
@@ -1431,7 +1500,7 @@ class LibraryRepository extends ChangeNotifier {
         final writes = <String, Uint8List>{};
         for (final id in ids) {
           final note = next[id];
-          if (note == null) continue;
+          if (note == null || note.folderId == folderId) continue;
           final moved = note.copyWith(
             folderId: folderId,
             updatedAt: DateTime.now().toUtc(),
@@ -1439,6 +1508,7 @@ class LibraryRepository extends ChangeNotifier {
           next[id] = moved;
           writes['notebook/$id'] = encodeJson(moved.toMetadata());
         }
+        if (writes.isEmpty) return;
         writes['catalog'] = encodeJson(_catalog(notes: next));
         await _commit(writes);
         _publishEntries(next);
@@ -1448,7 +1518,9 @@ class LibraryRepository extends ChangeNotifier {
     if (!_entries.containsKey(id)) return;
     final next = Map<String, String>.of(_recent)
       ..[id] = DateTime.now().toUtc().toIso8601String();
-    await _commit({'catalog': encodeJson(_catalog(recent: next))});
+    await _commit({
+      'catalog': encodeJson(_catalog(recent: next)),
+    }, localPreferencesOnly: true);
     _recent = next;
   });
 
@@ -1462,7 +1534,10 @@ class LibraryRepository extends ChangeNotifier {
       );
 
   Future<void> setPinned(String id, bool value) =>
-      _changeNotebookMetadata([id], (note) => note.copyWith(pinned: value));
+      _changeNotebookMetadata(
+        [id],
+        (note) => note.pinned == value ? note : note.copyWith(pinned: value),
+      );
 
   Future<void> trashNotebooks(Iterable<String> ids) =>
       _changeTrash(ids, trash: true);
@@ -1476,7 +1551,7 @@ class LibraryRepository extends ChangeNotifier {
         final deletedAt = trash ? _nextDeletionTimestamp() : null;
         for (final id in ids) {
           final note = next[id];
-          if (note == null) continue;
+          if (note == null || (note.deletedAt != null) == trash) continue;
           final parent = _folders[note.folderId];
           final updated = note.copyWith(
             deletedAt: deletedAt,
@@ -1487,6 +1562,7 @@ class LibraryRepository extends ChangeNotifier {
           next[id] = updated;
           writes['notebook/$id'] = encodeJson(updated.toMetadata());
         }
+        if (writes.isEmpty) return;
         writes['catalog'] = encodeJson(_catalog(notes: next));
         await _commit(writes);
         _publishEntries(next);
@@ -1510,26 +1586,35 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> renameFolder(String id, String name) => _enqueue(() async {
     final folder = _folders[id];
-    if (folder == null || name.trim().isEmpty) {
+    final title = name.trim();
+    if (folder == null || title.isEmpty) {
       throw const FormatException('文件夹或名称无效');
     }
+    if (folder.name == title) return;
     final next = Map<String, NoteFolder>.of(_folders)
-      ..[id] = folder.copyWith(name: name.trim());
+      ..[id] = folder.copyWith(name: title);
     await _commit({'catalog': encodeJson(_catalog(folders: next))});
     _folders
       ..clear()
       ..addAll(next);
   });
 
-  Set<String> descendantFolderIds(String id) {
-    final result = {id};
-    var changed = true;
-    while (changed) {
-      changed = false;
-      for (final folder in _folders.values) {
-        if (result.contains(folder.parentId) && result.add(folder.id)) {
-          changed = true;
-        }
+  Set<String> descendantFolderIds(String id) => folderSubtreeIds([id]);
+
+  /// Includes the selected roots. Build the child index once for the entire
+  /// selection, even if the catalog lists children before their parents.
+  Set<String> folderSubtreeIds(Iterable<String> roots) {
+    final result = roots.toSet();
+    if (result.isEmpty) return result;
+    final children = <String, List<String>>{};
+    for (final folder in _folders.values) {
+      final parent = folder.parentId;
+      if (parent != null) (children[parent] ??= []).add(folder.id);
+    }
+    final pending = result.toList();
+    while (pending.isNotEmpty) {
+      for (final id in children[pending.removeLast()] ?? const <String>[]) {
+        if (result.add(id)) pending.add(id);
       }
     }
     return result;
@@ -1539,6 +1624,7 @@ class LibraryRepository extends ChangeNotifier {
     _validateDestination(parentId);
     final folder = _folders[id];
     if (folder == null) throw const FormatException('文件夹不存在');
+    if (folder.parentId == parentId) return;
     if (descendantFolderIds(id).contains(parentId)) {
       throw const FormatException('不能将文件夹移入自身或子目录');
     }
@@ -1550,8 +1636,8 @@ class LibraryRepository extends ChangeNotifier {
       ..addAll(next);
   });
 
-  Future<void> trashFolder(String id) => _folderTrash(id, trash: true);
-  Future<void> restoreFolder(String id) => _folderTrash(id, trash: false);
+  Future<void> trashFolder(String id) => trashLibraryItems(folderIds: [id]);
+  Future<void> restoreFolder(String id) => restoreLibraryItems(folderIds: [id]);
 
   /// Mixed selections move atomically. Selecting an ancestor and a descendant
   /// moves only the ancestor, preserving the selected subtree's hierarchy.
@@ -1564,10 +1650,7 @@ class LibraryRepository extends ChangeNotifier {
     return _enqueue(() async {
       _validateDestination(targetFolderId);
       _validateLibrarySelection(selectedNotes, selectedFolders);
-      final covered = <String>{};
-      for (final id in selectedFolders) {
-        covered.addAll(descendantFolderIds(id));
-      }
+      final covered = folderSubtreeIds(selectedFolders);
       if (covered.contains(targetFolderId)) {
         throw const FormatException('不能将文件夹移入自身或子目录');
       }
@@ -1615,17 +1698,16 @@ class LibraryRepository extends ChangeNotifier {
     final selectedNotes = noteIds.toSet(), selectedFolders = folderIds.toSet();
     return _enqueue(() async {
       _validateLibrarySelection(selectedNotes, selectedFolders);
-      final covered = <String>{};
-      for (final id in selectedFolders) {
-        covered.addAll(descendantFolderIds(id));
-      }
+      final covered = folderSubtreeIds(selectedFolders);
       final nextFolders = Map<String, NoteFolder>.of(_folders);
       final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries);
       final deletedAt = _nextDeletionTimestamp();
+      var changed = false;
       for (final id in covered) {
         final folder = _folders[id]!;
         if (folder.deletedAt == null) {
           nextFolders[id] = folder.copyWith(deletedAt: deletedAt);
+          changed = true;
         }
       }
       for (final note in _entries.values) {
@@ -1633,9 +1715,10 @@ class LibraryRepository extends ChangeNotifier {
                 covered.contains(note.folderId)) &&
             note.deletedAt == null) {
           nextNotes[note.id] = note.copyWith(deletedAt: deletedAt);
+          changed = true;
         }
       }
-      await _commitLibraryMetadata(nextNotes, nextFolders);
+      if (changed) await _commitLibraryMetadata(nextNotes, nextFolders);
     });
   }
 
@@ -1649,17 +1732,22 @@ class LibraryRepository extends ChangeNotifier {
     return _enqueue(() async {
       _validateLibrarySelection(selectedNotes, selectedFolders);
       final restoringFolders = <String>{};
-      final restoringNotes = <String>{...selectedNotes};
+      final restoringNotes = selectedNotes
+          .where((id) => _entries[id]!.deletedAt != null)
+          .toSet();
+      final byDeletion = <DateTime, List<String>>{};
       for (final id in selectedFolders) {
-        final root = _folders[id]!;
-        if (root.deletedAt == null) continue;
-        final descendants = descendantFolderIds(id);
+        final deletedAt = _folders[id]!.deletedAt;
+        if (deletedAt != null) (byDeletion[deletedAt] ??= []).add(id);
+      }
+      for (final group in byDeletion.entries) {
+        final descendants = folderSubtreeIds(group.value);
         restoringFolders.addAll(
           _folders.values
               .where(
                 (folder) =>
                     descendants.contains(folder.id) &&
-                    folder.deletedAt == root.deletedAt,
+                    folder.deletedAt == group.key,
               )
               .map((folder) => folder.id),
         );
@@ -1668,11 +1756,12 @@ class LibraryRepository extends ChangeNotifier {
               .where(
                 (note) =>
                     descendants.contains(note.folderId) &&
-                    note.deletedAt == root.deletedAt,
+                    note.deletedAt == group.key,
               )
               .map((note) => note.id),
         );
       }
+      if (restoringFolders.isEmpty && restoringNotes.isEmpty) return;
       final nextFolders = Map<String, NoteFolder>.of(_folders);
       final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries);
       for (final id in restoringFolders) {
@@ -1737,51 +1826,6 @@ class LibraryRepository extends ChangeNotifier {
       ..addAll(folders);
   }
 
-  Future<void> _folderTrash(String id, {required bool trash}) =>
-      _enqueue(() async {
-        final root = _folders[id];
-        if (root == null) throw const FormatException('文件夹不存在');
-        final descendants = descendantFolderIds(id);
-        final deletedAt = trash ? _nextDeletionTimestamp() : null;
-        final nextFolders = Map<String, NoteFolder>.of(_folders);
-        final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries);
-        final writes = <String, Uint8List>{};
-        for (final folder in _folders.values) {
-          if (!descendants.contains(folder.id)) continue;
-          if (trash
-              ? folder.deletedAt == null
-              : folder.deletedAt == root.deletedAt) {
-            nextFolders[folder.id] = folder.copyWith(
-              deletedAt: deletedAt,
-              parentId:
-                  !trash &&
-                      folder.id == id &&
-                      _folders[folder.parentId]?.deletedAt != null
-                  ? null
-                  : folder.parentId,
-            );
-          }
-        }
-        for (final note in _entries.values) {
-          if (descendants.contains(note.folderId) &&
-              (trash
-                  ? note.deletedAt == null
-                  : note.deletedAt == root.deletedAt)) {
-            final changed = note.copyWith(deletedAt: deletedAt);
-            nextNotes[note.id] = changed;
-            writes['notebook/${note.id}'] = encodeJson(changed.toMetadata());
-          }
-        }
-        writes['catalog'] = encodeJson(
-          _catalog(notes: nextNotes, folders: nextFolders),
-        );
-        await _commit(writes);
-        _folders
-          ..clear()
-          ..addAll(nextFolders);
-        _publishEntries(nextNotes);
-      });
-
   bool get hasTrash =>
       _entries.values.any((note) => note.deletedAt != null) ||
       _folders.values.any((folder) => folder.deletedAt != null);
@@ -1813,9 +1857,7 @@ class LibraryRepository extends ChangeNotifier {
           folders.any((id) => _folders[id]?.deletedAt == null)) {
         throw const FormatException('选中的项目已不在回收站，请重新选择');
       }
-      final descendants = <String>{
-        for (final id in folders) ...descendantFolderIds(id),
-      };
+      final descendants = folderSubtreeIds(folders);
       folders.addAll(
         descendants.where((id) => _folders[id]?.deletedAt != null),
       );
@@ -1963,9 +2005,31 @@ class LibraryRepository extends ChangeNotifier {
       if (settingsAssetIds(next).any((id) => !_assets.containsKey(id))) {
         throw const FormatException('笔记库背景资源不存在');
       }
-      await _commit({'catalog': encodeJson(_catalog(settings: next))});
+      if (_samePreferenceValue(_settings, next)) return;
+      await _commit({
+        'catalog': encodeJson(_catalog(settings: next)),
+      }, localPreferencesOnly: true);
       _preferences.value = next;
     });
+  }
+
+  static bool _samePreferenceValue(Object? current, Object? next) {
+    if (current is Map && next is Map) {
+      return current.length == next.length &&
+          current.keys.every(
+            (key) =>
+                next.containsKey(key) &&
+                _samePreferenceValue(current[key], next[key]),
+          );
+    }
+    if (current is List && next is List) {
+      if (current.length != next.length) return false;
+      for (var i = 0; i < current.length; i++) {
+        if (!_samePreferenceValue(current[i], next[i])) return false;
+      }
+      return true;
+    }
+    return current == next;
   }
 
   /// Publish the wallpaper reference and original bytes in one durable commit.
@@ -2290,7 +2354,7 @@ class LibraryRepository extends ChangeNotifier {
     required bool Function() shouldContinue,
     required bool speculative,
   }) async {
-    final revision = _catalogRevision, target = store;
+    final revision = _catalogRevision;
     bool current() =>
         !_closed &&
         !_idle.stopping &&
@@ -2301,21 +2365,9 @@ class LibraryRepository extends ChangeNotifier {
     var note = _notebooks[entry.id];
     if (note == null) {
       final pages = <NotePage>[];
-      final cover = _covers[entry.id];
-      for (final pageId in entry.pageIds) {
-        if (!current()) return null;
-        final page = cover?.id == pageId
-            ? cover
-            : target is PageBlockStore
-            ? await target.readPageForMaintenance(
-                'page/${entry.id}/$pageId',
-                shouldContinue: current,
-              )
-            : await _readPage(entry.id, pageId);
-        if (!current()) return null;
-        if (page == null || page.id != pageId) {
-          throw FormatException('已提交页面缺失：$pageId');
-        }
+      for (var i = 0; i < entry.pageIds.length; i++) {
+        final page = await _readCancellablePage(entry, i, current);
+        if (page == null) return null;
         pages.add(page);
       }
       note = Notebook.fromMetadata(entry.toMetadata(), pages);
@@ -2691,6 +2743,7 @@ class LibraryRepository extends ChangeNotifier {
     String? protectNoteId,
     Map<String, Uint8List> syncRecords = const {},
     Set<String> syncDeletes = const {},
+    void Function()? beforePublish,
   }) async {
     final notes = {for (final note in next.notebooks) note.id: note};
     if (invalidateEditors && _syncEpochLeaseCount != 0) {
@@ -2754,6 +2807,7 @@ class LibraryRepository extends ChangeNotifier {
         'epoch': newId('sync-epoch'),
       });
     }
+    beforePublish?.call();
     final protected = await _commit(
       writes,
       pages: typedPages,
@@ -2852,6 +2906,7 @@ class LibraryRepository extends ChangeNotifier {
     await flush();
     await _idle.inFlight;
     _closed = true;
+    _syncRevisionDecodeCache.clear();
     final target = store;
     if (target is PageBlockStore) target.onPagePackInvalidated = null;
     await store.close();

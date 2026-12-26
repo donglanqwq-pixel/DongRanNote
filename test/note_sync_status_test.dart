@@ -207,9 +207,10 @@ void main() {
             find.descendant(of: surface, matching: find.byType(Text)),
           );
           final words = labels
+              .where((t) => t.key != const ValueKey('library-relay-device'))
               .map((t) => t.data!)
               .join()
-              .replaceAll(RegExp(r'\d'), '');
+              .replaceAll(RegExp(r'[\d ·]'), '');
           expect(words.length, lessThanOrEqualTo(4));
         }
 
@@ -498,12 +499,70 @@ void main() {
           ..waitingSyncRelay = offer
           ..update();
         await tester.pumpAndSettle();
-        expect(find.text('需要中继'), findsOneWidget);
+        expect(find.text('等待直连'), findsOneWidget);
         expect(readout('21'), findsOneWidget);
         expect(readout('同步异常'), findsNothing);
-        expect(noteSyncStatus(sync), '需要中继');
+        expect(noteSyncStatus(sync), '等待直连');
+        expect(readout(phone.name), findsOneWidget);
+        expect(readout(old.name), findsNothing);
+        expect(
+          tester
+              .renderObject<RenderParagraph>(readout(phone.name))
+              .didExceedMaxLines,
+          isFalse,
+        );
         checkHeader();
         await capture('relay');
+        const ipad = NoteSyncDevice(
+          name: 'iPad',
+          platform: 'ios',
+          deviceId: 'tablet',
+          applicationId: 'note',
+          installationId: 'tablet-install',
+        );
+        sync
+          ..relayDestination = (target: ipad, sequence: 128)
+          ..update();
+        await tester.pumpAndSettle();
+        expect(readout('iPad'), findsOneWidget);
+        checkHeader();
+        expect(
+          tester
+              .renderObject<RenderParagraph>(readout('iPad'))
+              .didExceedMaxLines,
+          isFalse,
+        );
+        expect(readout(phone.name), findsNothing);
+        if (layout == 'phone') {
+          expect(tester.getSize(surface).height, closeTo(32, 1));
+        }
+        await capture('relay-ipad');
+        const longName = NoteSyncDevice(
+          name: '客厅的平板电脑和随身携带的手写笔记设备',
+          platform: 'ios',
+          deviceId: 'tablet',
+          applicationId: 'note',
+          installationId: 'tablet-install',
+        );
+        sync
+          ..relayDestination = (target: longName, sequence: 128)
+          ..update();
+        await tester.pumpAndSettle();
+        checkHeader();
+        expect(readout('等待直连'), findsOneWidget);
+        expect(find.bySemanticsLabel('${longName.name}，等待直连'), findsOneWidget);
+        await capture('relay-long');
+        sync
+          ..relayDestination = null
+          ..update();
+        await tester.pumpAndSettle();
+        expect(readout('iPad'), findsNothing);
+        expect(readout(old.name), findsNothing);
+        expect(readout(phone.name), findsNothing);
+        sync
+          ..relayDestination = (target: phone, sequence: 127)
+          ..update();
+        await tester.pumpAndSettle();
         if (layout == 'phone' || layout == 'desktop') {
           await tester.tap(find.text('课堂笔记'));
           await tester.pumpAndSettle();
@@ -526,7 +585,7 @@ void main() {
         expect(find.byType(NoteSyncPanel), findsOneWidget);
         expect(find.text('批次 127'), findsOneWidget);
         expect(find.text('待恢复 1'), findsOneWidget);
-        expect(find.text('需要中继'), findsOneWidget);
+        expect(find.text('等待直连'), findsOneWidget);
         await capture('relay-recovery');
         expect(sync.relayApprovals, isEmpty);
         sync
@@ -572,7 +631,7 @@ void main() {
           expect(tester.getRect(panel).left, 8);
         }
         expect(surface, findsNothing);
-        expect(find.text('需要中继'), findsOneWidget);
+        expect(find.text('等待直连'), findsOneWidget);
         final relayTarget = find.byKey(
           const ValueKey('note-sync-relay-target'),
         );
@@ -608,6 +667,16 @@ void main() {
         }
         if (layout == 'desktop') {
           tester.view.physicalSize = const Size(1366, 768);
+          await tester.pumpAndSettle();
+          expect(
+            tester.getCenter(find.text(old.name)).dx,
+            greaterThan(tester.getCenter(find.text('本机')).dx),
+          );
+          expect(
+            tester.getCenter(find.text(old.name)).dy,
+            lessThan(tester.getCenter(find.text(phone.name)).dy),
+          );
+          tester.view.physicalSize = const Size(1920, 1080);
           await tester.pumpAndSettle();
           expect(
             tester.getCenter(find.text(old.name)).dy,

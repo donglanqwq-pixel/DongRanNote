@@ -8,6 +8,30 @@ void main() {
   final base = Notebook.blank(title: 'original');
 
   testWidgets(
+    'sync checkpoints coalesce, defer during touch and do not repeat',
+    (tester) async {
+      final writes = <String>[];
+      final queue = NotebookAutosave(
+        save: (n) async => writes.add(n.title),
+        onErrorChanged: (_) {},
+      );
+      queue.schedule(base, syncing: true);
+      await tester.pump(const Duration(milliseconds: 600));
+      queue.setTouching(true);
+      await tester.pump(const Duration(seconds: 1));
+      expect(writes, isEmpty);
+      queue.schedule(base.copyWith(title: 'latest'), syncing: true);
+      queue.setTouching(false);
+      await tester.pump(const Duration(milliseconds: 801));
+      expect(writes, ['latest']);
+      queue.schedule(base, syncing: true);
+      await queue.flush();
+      await tester.pump(const Duration(minutes: 3));
+      expect(writes, ['latest', 'original']);
+    },
+  );
+
+  testWidgets(
     'dirty age is measured from the first edit, with no idle writes',
     (tester) async {
       final writes = <String>[];

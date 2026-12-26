@@ -22,6 +22,7 @@ import 'package:lightweight_notes/core/viewport.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
+import 'package:lightweight_notes/ui/retained_paper_paint.dart';
 import 'package:lightweight_notes/ui/scribble_fade.dart';
 
 import 'support/font_fixtures.dart';
@@ -178,6 +179,29 @@ class _CanvasHarness {
   }
 }
 
+// Take the reference from the same rendered layer as the later frame. A pump
+// advances Flutter's clock but does not finish a native raster job.
+Future<void> _waitForPaper(WidgetTester tester) async {
+  await tester.pump(const Duration(milliseconds: 200));
+  final caches = tester
+      .widgetList<RetainedPaperPaint>(find.byType(RetainedPaperPaint))
+      .map((paper) => paper.rasterCache!)
+      .toSet();
+  expect(caches, isNotEmpty);
+  for (var i = 0; i < 100 && caches.any((r) => r.pendingCount > 0); i++) {
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  for (final rasters in caches) {
+    expect(rasters.pendingCount, 0);
+    expect(rasters.unfinishedVisibleCount, 0);
+    expect(rasters.failures, 0);
+  }
+}
+
 Future<List<int>> _captureCanvas(WidgetTester tester, _CanvasHarness h) async =>
     (await tester.runAsync(() async {
       final boundary =
@@ -203,7 +227,8 @@ Future<void> _saveSelectionRender(
   WidgetTester tester,
   _CanvasHarness h,
   String name, {
-  String directory = 'artifacts/reports/verification/library-reference/deselect',
+  String directory =
+      'artifacts/reports/verification/library-reference/deselect',
 }) async {
   await tester.pump();
   await tester.runAsync(() async {
@@ -981,7 +1006,7 @@ void main() {
           translation: Offset.zero,
         );
         await tester.pump();
-        if (zoom != 1) await tester.pump(const Duration(milliseconds: 200));
+        await _waitForPaper(tester);
         final markPoints = [
           for (final mark in f.marks)
             h.viewport.documentToScreen(objectBounds(mark).center),
@@ -1103,6 +1128,7 @@ void main() {
       );
       const tailPoint = Offset(108, 100), keepPoint = Offset(188, 100);
       final gesturePoint = Offset.lerp(f.sweep[0], f.sweep[1], .5)!;
+      await _waitForPaper(tester);
       final before = await h.pixel(tester, tailPoint);
       final paper = await h.pixel(tester, gesturePoint);
       final keep = await h.pixel(tester, keepPoint);
@@ -1155,6 +1181,7 @@ void main() {
       h.editor.undo();
       await tester.pump();
       expect(h.editor.page.objects, original);
+      await _waitForPaper(tester);
       expect(await h.pixel(tester, tailPoint), before);
       h.editor.redo();
       expect(h.editor.page.objects, [same(original.last)]);
@@ -1245,6 +1272,7 @@ void main() {
               const Offset(215, 154),
             ),
           };
+          await _waitForPaper(tester);
           final before = await h.pixel(tester, targetPoint);
           final paper = await h.pixel(tester, gesturePoint);
           final keep = await h.pixel(tester, keepPoint);
@@ -1301,10 +1329,12 @@ void main() {
           h.editor.undo();
           await tester.pump();
           expect(h.editor.page.objects, original);
+          await _waitForPaper(tester);
           expect(await h.pixel(tester, targetPoint), before);
           h.editor.redo();
           await tester.pump();
           expect(h.editor.page, same(after));
+          await _waitForPaper(tester);
           expect(await h.pixel(tester, keepPoint), keep);
           expect(tester.takeException(), isNull);
           await h.close(tester);
@@ -4367,6 +4397,8 @@ void main() {
     final after = await _captureCanvas(tester, h);
     _expectSameInk(before, after);
     expect(h.editor.notebook.pages[1].objects, hasLength(1));
+    await _waitForPaper(tester);
+    final committed = await _captureCanvas(tester, h);
     // A page identity/offset change while a second preview is active cancels
     // that preview. Returning to the original page must not resurrect it.
     final next = await tester.startGesture(
@@ -4391,8 +4423,9 @@ void main() {
       h.editor.notebook.pages.expand((p) => p.objects).length,
       objectCount,
     );
+    await _waitForPaper(tester);
     final returned = await _captureCanvas(tester, h);
-    _expectSameInk(after, returned);
+    _expectSameInk(committed, returned);
     await h.close(tester);
   });
 
