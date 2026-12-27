@@ -69,6 +69,11 @@ class FakeSyncController extends NoteSyncController {
   NoteSyncRelayRequest? waitingSyncRelay;
   @override
   NoteRelayDestination? relayDestination;
+  final pendingConditions =
+      <(String, String, String, String), NoteSyncQueueCondition>{};
+  @override
+  NoteSyncQueueCondition? pendingConditionFor(NoteSyncDevice device) =>
+      pendingConditions[device.route];
   NoteSyncRelayRequest? approvedRelay;
   final cancellations = <NoteSyncPendingTarget>[];
   @override
@@ -232,7 +237,13 @@ class _InterruptedLogin extends FakeSyncController {
   }
 }
 
+Finder _commandStatus(String text) => find.descendant(
+  of: find.byKey(const ValueKey('note-sync-command')),
+  matching: find.text(text),
+);
+
 void main() {
+  final visualRun = DateTime.now().microsecondsSinceEpoch;
   Future<void> open(
     WidgetTester tester,
     FakeSyncController controller, {
@@ -931,6 +942,11 @@ void main() {
           queuedBatchIds: ['shared'],
         ),
       ];
+      controller.pendingConditions[previous.route] =
+          NoteSyncQueueCondition.relayAvailable;
+      controller.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.text('可用中继'), findsWidgets);
       final pointer = await tester.startGesture(tester.getCenter(relay));
       final next = (session: request.session, token: 35);
       controller.waitingSyncRelay = next;
@@ -946,7 +962,15 @@ void main() {
       expect(controller.approvedRelay, isNull);
       expect(tester.widget<Text>(label).data, device.name);
       expect(find.text('批次 23'), findsOneWidget);
-      expect(find.text('等待直连'), findsOneWidget);
+      expect(_commandStatus('等待直连'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey(('note-sync-target', device.route))),
+          matching: find.text('等待直连'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('可用中继'), findsNothing);
       await tester.tap(relay);
       await tester.pumpAndSettle();
       expect(controller.approvedRelay, next);
@@ -1062,7 +1086,7 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.runAsync(() async {
         final file = File(
-          'artifacts/reports/verification/windows-local-association/motion-evidence.json',
+          'artifacts/reports/verification/dev80/sdk132/visual/dialog-$visualRun/motion-evidence.json',
         );
         await file.parent.create(recursive: true);
         await file.writeAsString(
@@ -1147,7 +1171,7 @@ void main() {
               );
               final bitmap = image.decodePng(png!.buffer.asUint8List())!;
               final file = File(
-                'artifacts/reports/verification/windows-local-association/$layout-${brightness.name}-$state.jpg',
+                'artifacts/reports/verification/dev80/sdk132/visual/dialog-$visualRun/$layout-${brightness.name}-$state.jpg',
               );
               await file.parent.create(recursive: true);
               await file.writeAsBytes(image.encodeJpg(bitmap, quality: 92));
@@ -1239,7 +1263,7 @@ void main() {
         );
         if (layout != 'phone-large') {
           expect(
-            tester.getCenter(find.text('等待直连').last).dy,
+            tester.getCenter(_commandStatus('等待直连')).dy,
             closeTo(
               tester.getCenter(find.byKey(const ValueKey('note-sync-now'))).dy,
               1,
@@ -1338,7 +1362,7 @@ void main() {
         );
         await tester.runAsync(() async {
           await File(
-            'artifacts/reports/verification/windows-local-association/$layout-${brightness.name}-alignment.json',
+            'artifacts/reports/verification/dev80/sdk132/visual/dialog-$visualRun/$layout-${brightness.name}-alignment.json',
           ).writeAsString(
             jsonEncode({
               'peer': peerRect.toString(),

@@ -134,6 +134,26 @@ void main() {
       throwsFormatException,
     );
   });
+  test('opening reuses validated chapters and checks supplied pages', () async {
+    final store = MemoryKeyValueStore();
+    final writer = await LibraryRepository.open(store: store);
+    final book = fixture();
+    await writer.saveNotebook(book);
+    await writer.close();
+    final repo = await LibraryRepository.openCatalog(store: store);
+    addTearDown(repo.close);
+    final opening = await repo.openNotebookPage('n', initialPageId: 'b');
+    expect(opening.notebook.chapters.first, same(opening.entry.chapters.first));
+    final pages = {for (final page in book.pages) page.id: page};
+    await expectLater(
+      repo.finishNotebookOpening(opening, {...pages, 'a': pages['b']!}),
+      throwsFormatException,
+    );
+    final complete = await repo.finishNotebookOpening(opening, pages);
+    expect(complete.chapters.first, same(opening.entry.chapters.first));
+    expect(complete.toJson(), book.toJson());
+  });
+
   test(
     'cold open, import, copy, backup and snapshot preserve/remap outline',
     () async {

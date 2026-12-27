@@ -22,6 +22,8 @@ class NoteSyncEditorGuard {
   final _publicationWatchers = <String, Map<Object, void Function()>>{};
   final _availabilityListeners = <void Function()>{};
   Future<void>? _tail;
+  // A null note set covers the whole repository, including unmounted notes.
+  ({Set<String>? noteIds, Future<void> released})? _admitted;
 
   bool isOpenOrOpening(String noteId) =>
       (_opening[noteId]?.isNotEmpty ?? false) ||
@@ -40,14 +42,20 @@ class NoteSyncEditorGuard {
   }
 
   /// Reserves the handoff from a catalog read to a mounted editor. An already
-  /// admitted application finishes first; later applications defer until the
-  /// caller has mounted the editor or abandoned opening it.
+  /// admitted application covering this note finishes first; later applications
+  /// defer until the caller has mounted the editor or abandoned opening it.
   ({Future<void> ready, void Function() close}) beginOpening(String noteId) {
     final token = Object();
     (_opening[noteId] ??= {}).add(token);
+    final admitted = _admitted;
+    final ready =
+        admitted != null &&
+            (admitted.noteIds == null || admitted.noteIds!.contains(noteId))
+        ? admitted.released
+        : Future<void>.value();
     _notifyAvailability();
     return (
-      ready: _tail ?? Future<void>.value(),
+      ready: ready,
       close: () {
         final entries = _opening[noteId];
         final changed = entries?.remove(token) ?? false;
@@ -112,12 +120,17 @@ class NoteSyncEditorGuard {
   /// Source preparation covers whichever editors are mounted when its turn is
   /// admitted, including an editor opened while a previous apply was draining.
   Future<T> withAllSavedEditors<T>(Future<T> Function() apply) =>
-      _withSavedEditors(() => {..._editors.keys, ..._opening.keys}, apply);
+      _withSavedEditors(
+        () => {..._editors.keys, ..._opening.keys},
+        apply,
+        allEditors: true,
+      );
 
   Future<T> _withSavedEditors<T>(
     Iterable<String> Function() noteIds,
     Future<T> Function() apply, {
     bool deferOpenEditors = false,
+    bool allEditors = false,
   }) async {
     final previous = _tail;
     final released = Completer<void>();
@@ -137,6 +150,10 @@ class NoteSyncEditorGuard {
         if (entries.length > 1) throw const NoteSyncEditorBusyException();
         barriers.addAll(entries);
       }
+      _admitted = (
+        noteIds: allEditors ? null : ids.toSet(),
+        released: released.future,
+      );
       Future<T> enter(int index) async {
         if (index == barriers.length) return apply();
         var invoked = false;
@@ -152,6 +169,7 @@ class NoteSyncEditorGuard {
 
       return await enter(0);
     } finally {
+      if (identical(_admitted?.released, released.future)) _admitted = null;
       if (identical(_tail, released.future)) _tail = null;
       released.complete();
     }

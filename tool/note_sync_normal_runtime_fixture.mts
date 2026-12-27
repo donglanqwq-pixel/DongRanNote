@@ -41,6 +41,14 @@ const installations = [randomUUID(), randomUUID()];
 const sdk = resolve('third_party/globalsend_sdk/windows/globalsend_sdk.dll');
 const windowUi = process.env.NOTE_SYNC_WINDOW_UI === '1';
 const offlineDiscovery = process.env.NOTE_SYNC_OFFLINE_DISCOVERY === '1';
+const resumeTest = process.env.NOTE_SYNC_TEST_RESUME === '1';
+const queueDuringSuspension = process.env.NOTE_SYNC_QUEUE_WHILE_SUSPENDED === '1';
+const openResumeEditor = process.env.NOTE_SYNC_RESUME_EDITOR === '1';
+assert.ok(!openResumeEditor || (queueDuringSuspension && !windowUi),
+  'Open editor scenario requires the queued-ink path starting in the main folder');
+assert.ok(!queueDuringSuspension || resumeTest, 'Queued ink test requires resume acceptance');
+assert.ok(!resumeTest || (process.env.NOTE_SYNC_SHORT_UI !== '1' && process.env.NOTE_SYNC_SETTINGS_HEADLESS !== '1'),
+  'Resume acceptance requires the full normal runtime scenario');
 const report: Record<string, any> = {passed: false, fixtureOnly: true, runId, runDirectory: dir, realCenterClock: true};
 const hosts: Host[] = [];
 let requests = 0;
@@ -48,6 +56,7 @@ let app: any;
 let server: ReturnType<typeof createServer> | undefined;
 let failure: unknown;
 const relayAdmissions: Record<string, unknown>[] = [];
+const relayPreflights: Record<string, unknown>[] = [];
 
 async function atomicJson(path: string, value: unknown) {
   const temporary = path + '.' + randomUUID() + '.tmp';
@@ -76,7 +85,7 @@ async function launch(label: string, common: object, index: number, createIdenti
   await Promise.all([controlRoot, dataRoot, sdkRoot].map(path => mkdir(path, {recursive: true})));
   const configPath = join(controlRoot, 'config.json');
   await atomicJson(configPath, {...common, applicationId, installationId: installations[index], bindIp: process.env.NOTE_SYNC_MULTI_NIC === '1' ? null : bindIp,
-    dataRoot, sdkRoot, controlRoot, createIdentity, startDispatch, windowUi, name: 'Note-'+index});
+    dataRoot, sdkRoot, controlRoot, createIdentity, startDispatch, windowUi, resumeTest, name: 'Note-'+index});
   const log = createWriteStream(join(controlRoot, 'process.log'));
   const child = spawn(resolve(noteExe), [configPath], {
     windowsHide: !windowUi, stdio: ['ignore', 'pipe', 'pipe'],
@@ -173,6 +182,15 @@ async function waitApplied(host: Host, batchId: string, peer: Host) {
 }
 const byId = (values: any[]) => [...values].sort((a, b) => String(a.id).localeCompare(String(b.id)));
 const note = (snapshot: any, id: string) => snapshot.notes.find((item: any) => item.id === id);
+function boundEndpoints(status: any): {address: string, port: number}[] {
+  assert.ok(Array.isArray(status.boundEndpoints) && status.boundEndpoints.length > 0,
+    'Runtime must expose at least one bound endpoint');
+  return status.boundEndpoints.map((row: any) => {
+    assert.ok(typeof row.address === 'string' && isIPv4(row.address));
+    assert.ok(Number.isInteger(row.port) && row.port > 0 && row.port <= 65535);
+    return {address: row.address as string, port: row.port as number};
+  }).sort((a: {address: string}, b: {address: string}) => a.address.localeCompare(b.address));
+}
 
 try {
   const {buildApp} = await import(pathToFileURL(join(gsRoot, 'server/src/server.ts')).href);
@@ -190,8 +208,19 @@ try {
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const response = await app.inject({method: req.method, url: req.url!, headers: req.headers,
         ...(chunks.length ? {payload: Buffer.concat(chunks)} : {})});
-      if ((process.env.NOTE_SYNC_SETTINGS_HEADLESS === '1' || windowUi) && req.url === '/gs/api/sdk/v1/authorization' && response.statusCode === 200) {
+      if (req.method === 'POST' && req.url === '/gs/api/sdk/v1/authorization' && response.statusCode === 200) {
         await accounts.approve('note-live', response.json().id, applicationId);
+      }
+      if (req.method === 'POST' && req.url === '/gs/api/sdk/v1/relay/batches/preflight') {
+        const offer = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const result = response.json();
+        // Synthetic routing identifiers and availability only. Signed controls,
+        // authentication headers and content never enter the report.
+        relayPreflights.push({batchId: offer.batchId, target: offer.target,
+          spaceId: offer.spaceId, status: response.statusCode,
+          eligible: result.eligible === true, validForMs: result.validForMs ?? null,
+          responseBatchId: result.batchId ?? null, responseTarget: result.target ?? null});
+        await atomicJson(join(dir, 'relay-preflights.json'), relayPreflights);
       }
       if (req.method === 'POST' && req.url === '/gs/api/sdk/v1/relay/batches' && response.statusCode < 300) {
         const offer = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -207,7 +236,11 @@ try {
       }
       report.centerCalls ??= []; report.centerCalls.push({path:req.url?.split('?')[0],status:response.statusCode});
       res.writeHead(response.statusCode, response.headers); res.end(response.rawPayload);
-    } catch { res.writeHead(500); res.end('{}'); }
+    } catch {
+      report.centerCalls ??= [];
+      report.centerCalls.push({path:req.url?.split('?')[0],status:500,fixtureFailure:true});
+      res.writeHead(500); res.end('{}');
+    }
   });
   await new Promise<void>((done, reject) => {server!.once('error', reject); server!.listen(0, '127.0.0.1', done);});
   const address = server.address(); assert.ok(address && typeof address !== 'string');
@@ -231,6 +264,9 @@ try {
     // Include uploads after the initial approval too. A second queued batch
     // must have gone direct when the receiver returned, never via that click.
     const approved = report.liveSettings.relayDestinationWithMultipleQueuedBatches;
+    assert.ok(relayPreflights.some(row => row.batchId === approved.batchId &&
+      row.responseBatchId === approved.batchId && row.eligible === true && row.status === 200));
+    approved.centerPreflights = relayPreflights;
     assert.ok(relayAdmissions.length > 0);
     for (const admission of relayAdmissions) {
       assert.equal(admission.batchId, approved.batchId);
@@ -248,7 +284,7 @@ try {
     assert.equal(a.ready.windowUi, true); assert.equal(b.ready.windowUi, true);
     report.nativeWindowUi = {enrollmentInBothWindows:true, windows:await windowEvidence([a.ready.pid,b.ready.pid]), captures:[]};
   }
-  const expectedAbi = Number(process.env.NOTE_SYNC_EXPECTED_ABI ?? '0x10024');
+  const expectedAbi = Number(process.env.NOTE_SYNC_EXPECTED_ABI ?? '0x10086');
   assert.equal(a.ready.abi, expectedAbi); assert.equal(b.ready.abi, expectedAbi);
   report.sdkAbi=a.ready.abi;
   const rosterA = await a.ask('catalog'), rosterB = await b.ask('catalog');
@@ -287,9 +323,9 @@ try {
     const seenB=await until('B authenticated multicast hint',()=>b.ask('status'),v=>v.localDiscovery?.active && v.localDiscovery.hintUpdates>0);
     await new Promise<void>(done=>server!.close(()=>done()));
     report.offlineDiscovery={centerStoppedBeforeFirstBatch:true,centerRequestsAtStop:requests,hints:[seenA.localDiscovery,seenB.localDiscovery]};
-    seed=await a.ask('seed');
+    seed=await a.ask('seed', {spaceObjects: openResumeEditor});
   } else {
-    seed = await a.ask('seed');
+    seed = await a.ask('seed', {spaceObjects: openResumeEditor});
     await until('unauthorized original queue', () => a.ask('status'), v => v.waitingAuthorization > 0);
     assert.equal((await b.ask('snapshot')).notes.length, 0);
     report.explicitScopeBeforeWrite = true;
@@ -308,14 +344,146 @@ try {
   assert.ok(initial.assets.some((v:any)=>v.id === seed.assetId && v.size > 0));
   await until('initial applied', () => a.ask('status'), v => v.pendingCount === 0);
   report.automaticSnapshot = {passed: true, notes: initial.notes.length, attachmentCount: initial.assets.length};
-  await a.ask('edit', {noteId: seed.noteId, title: '自动增量', text: '第二次中文正文'});
+  const receivedImage = await b.ask('readImage', {assetId: seed.assetId});
+  assert.equal(receivedImage.bytes, initial.assets.find((v:any) => v.id === seed.assetId).size);
+  assert.ok(receivedImage.width > 1 && receivedImage.height > 1);
+  report.automaticSnapshot.decodedImage = receivedImage;
+  if (openResumeEditor) {
+    const page = await b.ask('openResumePage', {folderId: seed.folderId, noteId: seed.noteId});
+    assert.equal(page.noteId, seed.noteId);
+    assert.equal(page.title, '原稿');
+    assert.equal(page.text, '完整中文正文');
+    assert.equal(page.assetId, seed.assetId);
+    assert.deepEqual(page.ink, ['ink']);
+    report.openEditor = {before: page};
+  }
+  const change = {noteId: seed.noteId, title: '自动增量', text: '第二次中文正文', addInk: queueDuringSuspension};
+  let unlockAt = 0;
+  if (resumeTest) {
+    const before = boundEndpoints(await b.ask('status'));
+    if (queueDuringSuspension) {
+      const paused = await b.ask('checkpoint');
+      assert.deepEqual(paused.boundEndpoints, [], 'No listener may advertise while suspended');
+      const savedAt = Date.now();
+      await a.ask('edit', change);
+      const queued = await until('automatic admission while peer suspended', () => a.ask('status'),
+        v => v.pendingCount === 1 && v.pendingBatches?.length === 1);
+      const admissionMs = Date.now() - savedAt;
+      // Span a full control I/O budget. The first dial can connect to a
+      // suspended socket without any receiver being available to handle it.
+      await delay(6500);
+      const waiting = await a.ask('status');
+      assert.deepEqual(waiting.pendingBatches, queued.pendingBatches);
+      const sleeping = await b.ask('snapshot');
+      assert.deepEqual(note(sleeping,seed.noteId), note(initial,seed.noteId));
+      assert.equal(sleeping.proofCount, initial.proofCount);
+      report.queuedInk = {admissionMs, pendingBeforeUnlock: waiting.pendingCount,
+        originalStillVisible: true, stablePending: true, sentBefore: waiting.sentCount};
+    }
+    const resumedAt = Date.now();
+    unlockAt = resumedAt;
+    const foreground = await b.ask('foregroundAfterSuspension');
+    if (queueDuringSuspension) {
+      assert.ok(Array.isArray(foreground.foregroundEndpoints));
+      assert.ok(foreground.foregroundEndpoints.every((row: any) =>
+        !before.some(old => old.address === row.address && old.port === row.port)),
+        'A parked endpoint was briefly advertised as usable on unlock');
+      report.queuedInk.parkedEndpointReadmitted = false;
+    }
+    // Status reads only the original controller callback snapshot. They do not
+    // refresh the receiver or trigger another lifecycle opportunity.
+    const restored = await until('same-IP receiver rebuilt after suspension', () => b.ask('status'), value => {
+      if (!Array.isArray(value.boundEndpoints) || value.boundEndpoints.length !== before.length) return false;
+      const after = boundEndpoints(value);
+      return after.every((endpoint, i) => endpoint.address === before[i].address && endpoint.port !== before[i].port);
+    });
+    report.foregroundAfterSuspension = {
+      before, after: boundEndpoints(restored), receiverPid: b.ready.pid,
+      rebuiltWithinMs: Date.now() - resumedAt, sameIpNewPorts: true,
+      receiverManuallyRefreshed: false,
+    };
+  }
+  if (!queueDuringSuspension) await a.ask('edit', change);
   const delta = await until('automatic delta', () => b.ask('snapshot'), v => note(v,seed.noteId)?.title === '自动增量');
+  const readAt = Date.now();
   assert.deepEqual(note(delta,seed.noteId), note(await a.ask('snapshot'),seed.noteId));
-  await until('delta applied', () => a.ask('status'), v => v.pendingCount === 0);
+  const settled = await until('delta applied', () => a.ask('status'), v => v.pendingCount === 0);
+  if (queueDuringSuspension) {
+    const objects = note(delta,seed.noteId).pages[0].objects;
+    for (const id of ['ink', 'locked-ink-1', 'locked-ink-2']) {
+      assert.equal(objects.filter((o:any) => o.id === id).length, 1, 'expected one stroke: ' + id);
+    }
+    assert.equal(delta.proofCount, initial.proofCount + 1);
+    assert.equal(settled.sentCount, report.queuedInk.sentBefore + 1);
+    Object.assign(report.queuedInk, {readAfterUnlockMs: readAt - unlockAt,
+      appliedAfterUnlockMs: Date.now() - unlockAt, originalAndCrossOnce: true, newProofs: 1});
+  }
+  if (resumeTest) {
+    assert.ok(delta.proofCount > initial.proofCount, 'Post-resume delta must create a business application receipt');
+    for (const [host, peer] of [[a, b], [b, a]]) {
+      const live = await until('direct evidence on ' + host.label, () => host.ask('status'),
+        s => s.routes?.some((r:any) => r.installationId === peer.ready.installationId && r.kind === 'direct'));
+      assert.equal(live.failure, null, host.label + ': working LAN transfer marked as failed');
+      report.foregroundAfterSuspension[host.label + 'Direct'] = live.routes.some((r:any) =>
+        r.installationId === peer.ready.installationId && r.kind === 'direct');
+    }
+    // An idle LAN announcement is not another exchange. It must neither
+    // erase nor extend the sender's reply or the receiver's receipt.
+    const idleStart = Date.now();
+    if (process.env.NOTE_SYNC_TEST_HINT_AFTER_RECEIPT === '1') {
+      await Promise.all([[a,b], [b,a]].map(async ([host,peer]) => {
+        const previous = await host.ask('status');
+        const direct = (s:any) => s.routes.find((r:any) =>
+          r.installationId === peer.ready.installationId && r.kind === 'direct');
+        assert.ok(direct(previous), host.label + ': missing exchange before hint');
+        const next = await until('next verified LAN hint on ' + host.label, () => host.ask('status'),
+          s => s.localDiscovery.hintUpdates > previous.localDiscovery.hintUpdates, 11500);
+        assert.equal(direct(next)?.observedAtMs, direct(previous).observedAtMs,
+          host.label + ': discovery changed the timestamp of the last real exchange');
+      }));
+      report.foregroundAfterSuspension.outboundReplySurvivedDiscovery = true;
+      report.foregroundAfterSuspension.inboundReceiptSurvivedDiscovery = true;
+    }
+    // Read the last pushed state without triggering a refresh or another send.
+    await delay(Math.max(0, 15500 - (Date.now() - idleStart)));
+    for (const host of [a, b]) {
+      const quiet = await host.ask('status');
+      assert.deepEqual(quiet.routes, [], 'Idle route evidence must expire on ' + host.label);
+      assert.equal(quiet.failure, null, host.label + ': stale failure after a successful transfer');
+    }
+    report.foregroundAfterSuspension.idleEvidenceExpired = true;
+    report.foregroundAfterSuspension.noFalseSyncAlert = true;
+    report.foregroundAfterSuspension.postResumeDeltaReadBack = true;
+    report.foregroundAfterSuspension.postResumeDeltaApplied = true;
+    report.foregroundAfterSuspension.businessProofCountBefore = initial.proofCount;
+    report.foregroundAfterSuspension.businessProofCountAfter = delta.proofCount;
+  }
+  if (openResumeEditor) {
+    const page = await b.ask('inspectResumePage');
+    assert.equal(page.noteId, seed.noteId);
+    assert.equal(page.pageId, report.openEditor.before.pageId);
+    assert.equal(page.title, change.title);
+    assert.equal(page.text, change.text);
+    assert.equal(page.assetId, seed.assetId);
+    assert.deepEqual([...page.ink].sort(), ['ink', 'locked-ink-1', 'locked-ink-2']);
+    report.openEditor.after = page;
+  }
   const before = delta.proofCount;
   await a.ask('send'); await delay(500);
   assert.equal((await b.ask('snapshot')).proofCount,before);
   report.automaticDeltaAndIdempotency = true;
+  if (openResumeEditor) {
+    const edited = await b.ask('continueResumePage');
+    const added = edited.ink.filter((id: string) => !report.openEditor.after.ink.includes(id));
+    assert.equal(edited.ink.length, 4);
+    assert.equal(edited.assetId, seed.assetId);
+    assert.equal(added.length, 1);
+    const returned = await until('stylus input from the same editor', () => a.ask('snapshot'),
+      v => note(v,seed.noteId)?.pages[0].objects.some((o:any) => o.id === added[0]));
+    assert.deepEqual(note(returned,seed.noteId), note(await b.ask('snapshot'),seed.noteId));
+    await until('stylus input acknowledged', () => b.ask('status'), v => v.pendingCount === 0);
+    report.openEditor.writtenBack = edited;
+  }
   await b.ask('edit', {noteId: seed.otherId, title: '反向更新'});
   await until('reverse direction', () => a.ask('snapshot'), v => note(v,seed.otherId)?.title === '反向更新');
   await until('reverse applied', () => b.ask('status'), v => v.pendingCount === 0);
@@ -337,6 +505,18 @@ try {
   await until('original task applied', () => reopened.ask('status'), v => v.pendingCount === 0);
   assert.deepEqual((await reopened.ask('status')).targets, []);
   report.reopenOriginalTarget = {passed: true, newPid: reopened.ready.pid, deviceId: reopened.ready.deviceId};
+  assert.deepEqual(await reopenedB.ask('readImage', {assetId: seed.assetId}), receivedImage);
+  report.reopenOriginalTarget.imageReadBack = true;
+  if (offlineDiscovery && openResumeEditor) {
+    for (const host of [reopened, reopenedB]) {
+      assert.equal((await host.ask('status')).failure, null, host.label + ': cold start marked as failed');
+    }
+    // Only now ask for a manual refresh; it must explain the failed directory
+    // request without retroactively declaring an applied LAN task failed.
+    await assert.rejects(reopenedB.ask('catalog'), /暂时无法刷新设备目录，请稍后重试/);
+    assert.equal((await reopenedB.ask('status')).failure, null);
+    report.offlineDiscovery.manualRefreshReportedSeparately = true;
+  }
   if (windowUi) {
     report.nativeWindowUi.captures.push(await reopened.ask('capture',{name:'window-recovered'}));
     report.nativeWindowUi.captures.push(await reopenedB.ask('capture',{name:'window-recovered'}));
@@ -415,9 +595,10 @@ void main(List<String> args) {
   catch (error: any) {if (error.code !== 'ENOENT') cleanupErrors.push(String(error));}
   if (cleanupErrors.length) {report.cleanupErrors = cleanupErrors; report.passed = false;}
   report.centerRequests = requests;
+  report.relayPreflights = relayPreflights;
   await writeFile(join(dir, 'result.json'), JSON.stringify(report, null, 2), 'utf8');
   await writeFile(join(reportRun, 'result.json'), JSON.stringify(report, null, 2), 'utf8');
-  const pointer = process.env.NOTE_SYNC_SETTINGS_HEADLESS === '1' ? 'last-settings-result.json' : offlineDiscovery ? 'last-offline-discovery-result.json' : windowUi ? 'last-window-ui-result.json' : 'last-result.json';
+  const pointer = process.env.NOTE_SYNC_SETTINGS_HEADLESS === '1' ? 'last-settings-result.json' : resumeTest ? 'last-resume-result.json' : offlineDiscovery ? 'last-offline-discovery-result.json' : windowUi ? 'last-window-ui-result.json' : 'last-result.json';
   await writeFile(join(reportParent, pointer), JSON.stringify(report, null, 2), 'utf8');
 }
 console.log(JSON.stringify(report));

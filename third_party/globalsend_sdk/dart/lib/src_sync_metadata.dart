@@ -88,6 +88,10 @@ final class NativeRecoveryTarget {
 }
 
 final class NativeOutboundRecoveryEntry {
+  /// The same immutable metadata as recoveryOutbound on a platform worker.
+  factory NativeOutboundRecoveryEntry.fromPage(Map<String, dynamic> row) =>
+      NativeOutboundRecoveryEntry._json(row);
+
   NativeOutboundRecoveryEntry._json(Map<String, dynamic> j)
     : sequence = j['sequence'] as int,
       batchId = j['batchId'] as String,
@@ -168,7 +172,122 @@ Pointer<_SyncRevision> _encodeRevisions(
   return result;
 }
 
+typedef NativeSyncDataset = ({
+  String applicationId,
+  String spaceId,
+  String historyEpoch,
+  int schemaVersion,
+  int protocolVersion,
+});
+
+enum NativeSyncPlanStatus {
+  ready,
+  wrongScope,
+  incompatibleProtocol,
+  incompatibleSchema,
+  snapshotRequired,
+  conflicted,
+  inconsistentRevision,
+}
+
+enum NativeSyncChange { snapshot, unchanged, stale, directParent, delete }
+
+final class _SyncDataset extends Struct {
+  @UintPtr()
+  external int structSize;
+  external _IdentityView applicationId;
+  external _IdentityView spaceId;
+  external _IdentityView historyEpoch;
+  @Uint64()
+  external int schemaVersion;
+  @Uint64()
+  external int protocolVersion;
+}
+
+Pointer<_SyncDataset> _dataset(NativeSyncDataset data, Arena arena) {
+  final out = arena<_SyncDataset>();
+  _unsigned(data.schemaVersion, 'schemaVersion');
+  _unsigned(data.protocolVersion, 'protocolVersion');
+  out.ref
+    ..structSize = sizeOf<_SyncDataset>()
+    ..applicationId = _batchText(data.applicationId, arena)
+    ..spaceId = _batchText(data.spaceId, arena)
+    ..historyEpoch = _batchText(data.historyEpoch, arena)
+    ..schemaVersion = data.schemaVersion
+    ..protocolVersion = data.protocolVersion;
+  return out;
+}
+
 extension GlobalSendSyncMetadata on GlobalSendNative {
+  bool get supportsTransactionPlanning =>
+      supportsSyncMetadata &&
+      abiVersion >= 0x00010082 &&
+      _library.providesSymbol('gs_sync_reconcile_transaction');
+
+  /// Compare one source transaction to one installation's confirmed heads.
+  /// A blocked transaction exposes no submittable subset.
+  ({NativeSyncPlanStatus status, List<NativeSyncChange> changes})
+  reconcileTransaction({
+    required NativeSyncDataset source,
+    required List<NativeArchivedRevision> revisions,
+    required NativeSyncDataset target,
+    required List<NativeArchivedRevision> confirmed,
+  }) {
+    if (!supportsTransactionPlanning) throw const GlobalSendNativeException(4);
+    if (revisions.isEmpty ||
+        revisions.length > 4096 ||
+        confirmed.length > 4096) {
+      throw const GlobalSendNativeException(1);
+    }
+    final call = _library
+        .lookupFunction<
+          Int32 Function(
+            Pointer<_SyncDataset>,
+            Pointer<_SyncRevision>,
+            UintPtr,
+            Pointer<_SyncDataset>,
+            Pointer<_SyncRevision>,
+            UintPtr,
+            Pointer<Int32>,
+            Pointer<Int32>,
+          ),
+          int Function(
+            Pointer<_SyncDataset>,
+            Pointer<_SyncRevision>,
+            int,
+            Pointer<_SyncDataset>,
+            Pointer<_SyncRevision>,
+            int,
+            Pointer<Int32>,
+            Pointer<Int32>,
+          )
+        >('gs_sync_reconcile_transaction');
+    return using((arena) {
+      final status = arena<Int32>();
+      final changes = arena<Int32>(revisions.length);
+      _textCheck(
+        call(
+          _dataset(source, arena),
+          _encodeRevisions(revisions, arena),
+          revisions.length,
+          _dataset(target, arena),
+          confirmed.isEmpty ? nullptr : _encodeRevisions(confirmed, arena),
+          confirmed.length,
+          status,
+          changes,
+        ),
+      );
+      return (
+        status: NativeSyncPlanStatus.values[status.value],
+        changes: List<NativeSyncChange>.unmodifiable([
+          if (status.value == 0)
+            for (var i = 0; i < revisions.length; i++)
+              NativeSyncChange.values[changes[i]],
+        ]),
+      );
+    });
+  }
+
   bool get supportsSyncMetadata =>
       abiVersion >> 16 == 1 &&
       (abiVersion & 65535) >= 28 &&

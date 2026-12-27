@@ -2,6 +2,7 @@ package com.donglan.dongrannote
 
 import android.app.Activity
 import android.app.ActivityManager
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -25,6 +27,9 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+
+// Unlike a drag offer, a clipboard URI must still open after the editor closes.
+class NotesClipboardProvider : FileProvider()
 
 /** Android Files/Open In, ACTION_SEND(S), and user-requested image clipboard. */
 internal class NotesFilesBridge(activity: Activity, messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
@@ -80,7 +85,7 @@ internal class NotesFilesBridge(activity: Activity, messenger: BinaryMessenger) 
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        if (disposed && call.method in setOf("clipboardRevision", "clipboardContent", "clipboardImage")) {
+        if (disposed && call.method in setOf("clipboardRevision", "clipboardContent", "clipboardImage", "writeClipboard")) {
             result.error("clipboard_cancelled", "文件接口已关闭", null)
             return
         }
@@ -139,11 +144,64 @@ internal class NotesFilesBridge(activity: Activity, messenger: BinaryMessenger) 
                     main.post { result.error("incoming_memory", "当前设备内存不足，请关闭其他应用后重试", null) }
                 }
             }
+            "writeClipboard" -> writeClipboard(call, result)
             "clipboardRevision" -> result.success(clipboardRevision())
             "clipboardContent" -> clipboardContent(result)
             "clipboardImage" -> clipboardContent(result, imageOnly = true)
             "capabilities" -> result.success(mapOf("composePdf" to false, "clipboardImage" to true, "openIn" to true))
             else -> result.notImplemented()
+        }
+    }
+
+    private fun writeClipboard(call: MethodCall, result: MethodChannel.Result) {
+        val png = call.argument<ByteArray>("png")
+        val text = call.argument<String>("text")
+        if (png == null && text.isNullOrEmpty()) {
+            result.error("clipboard_empty", "没有可复制的内容", null)
+            return
+        }
+        // Serialize copies, keep PNG I/O off the platform thread and leave the
+        // previous clipboard intact until the new file is completely written.
+        worker.execute {
+            val directory = File(context.cacheDir, "notes-clipboard")
+            val file = png?.let { File(directory, "${UUID.randomUUID()}.png") }
+            val clip = try {
+                if (file != null && png != null) {
+                    directory.mkdirs()
+                    file.writeBytes(png)
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.clipboard", file)
+                    ClipData.newUri(context.contentResolver, "冬冉 Note", uri)
+                } else {
+                    ClipData.newPlainText("冬冉 Note", text)
+                }
+            } catch (_: Exception) {
+                file?.delete()
+                replyClipboard(result) { result.error("clipboard_image", "无法准备剪贴板图片", null) }
+                return@execute
+            }
+            main.post {
+                if (disposed) {
+                    worker.execute { file?.delete() }
+                    result.error("clipboard_cancelled", "文件接口已关闭", null)
+                    return@post
+                }
+                try {
+                    clipboard.setPrimaryClip(clip)
+                } catch (_: RuntimeException) {
+                    worker.execute { file?.delete() }
+                    result.error("clipboard_write", "系统未能写入剪贴板", null)
+                    return@post
+                }
+                result.success(clipboardRevision())
+                // An app may open a URI after its paste event. Keep recent
+                // copies available and only retire stale files in our cache.
+                worker.execute {
+                    val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+                    directory.listFiles()?.forEach {
+                        if (it != file && it.extension == "png" && it.lastModified() < cutoff) it.delete()
+                    }
+                }
+            }
         }
     }
 

@@ -13,7 +13,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
+import 'package:lightweight_notes/platform/native_sync_sdk.dart';
 import 'package:lightweight_notes/platform/note_sync_controller.dart';
+import 'package:lightweight_notes/platform/note_sync_profile_store.dart';
+import 'package:lightweight_notes/platform/note_sync_runtime_identity.dart';
+import 'package:lightweight_notes/ui/note_sync_status.dart'
+    show noteSyncRelayStatus;
 import 'package:lightweight_notes/platform/note_sync_controller_io.dart';
 import 'package:lightweight_notes/platform/storage_io.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
@@ -38,6 +43,9 @@ void main() {
         () async => jsonDecode(await File(configPath!).readAsString()) as Map,
       ))!;
       final root = Directory(config['root'] as String).absolute;
+      final visualRoot = Directory(
+        'artifacts/reports/verification/dev80/sdk132/visual/live-${root.uri.pathSegments.where((part) => part.isNotEmpty).last}',
+      );
       final paths = (await tester.runAsync(
         () => Future.wait([
           root.resolveSymbolicLinks(),
@@ -274,7 +282,8 @@ void main() {
             final bytes = (await rendered.toByteData(
               format: ui.ImageByteFormat.png,
             ))!;
-            final file = File('${root.path}/$name.jpg');
+            final file = File('${visualRoot.path}/$name.jpg');
+            await file.parent.create(recursive: true);
             await file.writeAsBytes(
               image.encodeJpg(
                 image.decodePng(bytes.buffer.asUint8List())!,
@@ -403,6 +412,31 @@ void main() {
         await b.refresh();
         expect(b.devices.single.name, '改名后的电脑');
         await b.close();
+        // Exercise an explicit pause from a peer SDK, not an inference from
+        // closing a window. Only the isolated recipient owns this identity.
+        final profiles = NoteSyncProfileStore.forProvider(bRepo.store);
+        final profile = (await profiles.read())!;
+        expect(profile.installationId, peer.installationId);
+        final identity = await NoteSyncRuntimeIdentity.open(
+          core: loadNoteSyncSdk(packagedLibraryPath: config['sdk'] as String),
+          profile: profile,
+          root: profiles.directory.path,
+          create: false,
+          testCa: Uint8List.fromList(utf8.encode(config['caPem'] as String)),
+        );
+        try {
+          await identity.refresh();
+          final ttl = identity.center.setSyncServicePaused(
+            groupId: utf8.decode(
+              identity.center.copy(NativeCenterField.groupId)!,
+            ),
+            paused: true,
+            audience: [a.deviceId!],
+          );
+          expect(ttl, inInclusiveRange(1, 90000));
+        } finally {
+          identity.closeCenter();
+        }
         final edit = await aRepo.loadNotebook(original.id);
         await aRepo.saveNotebook(edit.copyWith(title: '断网期间的修改'));
       });
@@ -410,6 +444,15 @@ void main() {
         () => a.pendingCount > 0,
         'persistent task during disconnect',
       );
+      await waitFor(
+        () =>
+            a.pendingConditionFor(peer) ==
+                NoteSyncQueueCondition.servicePaused &&
+            a.waitingSyncRelay != null,
+        'verified pause for this installation and original pending batch',
+      );
+      expect(noteSyncRelayStatus(a), '对端暂停');
+      expect(File('${root.path}/relay-accepted').existsSync(), isFalse);
       elapsed.reset();
       await tester.runAsync(() async {
         b.dispose();
@@ -425,6 +468,7 @@ void main() {
         () => a.pendingCount == 0,
         'reopened receiver applied the original batch',
       );
+      expect(a.pendingConditionFor(peer), isNull);
       // Device management must exercise the same Flutter controls as daily use.
       await tester.tap(find.byKey(const ValueKey('note-sync-open')));
       await tester.pumpAndSettle();
@@ -651,9 +695,50 @@ void main() {
             .queuedBatchIds,
         contains(offeredBatchId),
       );
+      await waitFor(
+        () =>
+            a.pendingConditionFor(peer) ==
+            NoteSyncQueueCondition.relayAvailable,
+        'real SDK reports a valid relay preflight for the current batch',
+      );
+      expect(a.waitingSyncRelay, offered);
+      expect(a.relayDestination, destination);
+      expect(File('${root.path}/relay-accepted').existsSync(), isFalse);
+      final preflights = (await tester.runAsync(
+        () async => jsonDecode(
+          await File('${root.path}/relay-preflights.json').readAsString(),
+        ) as List,
+      ))!;
+      final expectedTarget = {
+        'deviceId': peer.deviceId,
+        'applicationId': peer.applicationId,
+        'installationId': peer.installationId,
+      };
+      expect(
+        preflights.cast<Map>().where(
+          (row) =>
+              row['batchId'] == offeredBatchId &&
+              row['responseBatchId'] == offeredBatchId &&
+              row['status'] == 200 &&
+              row['eligible'] == true &&
+              (row['validForMs'] as num? ?? 0) > 0 &&
+              row['spaceId'] == peer.spaceId &&
+              mapEquals(
+                Map<String, dynamic>.from(row['target'] as Map),
+                expectedTarget,
+              ) &&
+              mapEquals(
+                Map<String, dynamic>.from(row['responseTarget'] as Map),
+                expectedTarget,
+              ),
+        ),
+        isNotEmpty,
+        reason: 'Availability must come from the exact original batch and installation',
+      );
       await tester.tap(find.byKey(const ValueKey('note-sync-open')));
       await tester.pumpAndSettle();
-      expect(find.text('等待直连'), findsWidgets);
+      expect(find.text('可用中继'), findsWidgets);
+      expect(find.text('等待直连'), findsNothing);
       expect(a.waitingSyncRelay, offered);
       expect(a.relayDestination, destination);
       final command = find.byKey(const ValueKey('note-sync-command'));
@@ -681,16 +766,18 @@ void main() {
       final sentBeforeRelay = a.sentCount;
       tracingRelay = true;
       final admissionTime = Stopwatch()..start();
-      await tester.tap(find.widgetWithText(FilledButton, '中继'));
-      await waitFor(
-        () => !a.busy && a.waitingSyncRelay != offered,
-        'one relay approval',
-      );
+      final relayButton = find.widgetWithText(FilledButton, '中继');
+      expect(tester.widget<FilledButton>(relayButton).onPressed, isNotNull);
+      expect(a.waitingSyncRelay, offered);
+      await tester.tap(relayButton);
+      // The SDK can temporarily hide the same offer during a direct retry.
+      // Only actual center custody proves the approval took effect.
       final accepted = File('${root.path}/relay-accepted');
       await waitFor(
-        accepted.existsSync,
+        () => !a.busy && accepted.existsSync(),
         'center accepted explicitly approved batch before receiver restart',
       );
+      expect(a.waitingSyncRelay, isNot(offered));
       admissionTime.stop();
       debugPrint('Relay admission: ${admissionTime.elapsedMilliseconds} ms');
       expect(
@@ -743,6 +830,17 @@ void main() {
         () => a.sentCount - sentBeforeRelay >= 2 && b.receivedCount >= 2,
         'sender receipts and reopened receiver counters published',
       );
+      // The account request started on entry must not remain parked behind
+      // the failed direct connection or hide authorization management.
+      await waitFor(
+        () => find
+            .byKey(const ValueKey('note-account-toggle'))
+            .evaluate()
+            .isNotEmpty,
+        'account details usable after approving during direct retry',
+      );
+      expect(find.text('读取账号…'), findsNothing);
+      await capture('live-after-approval');
       // Catalog titles alone cannot demonstrate that the right page arrived.
       await tester.runAsync(() async {
         final first = await bRepo.loadNotebook(original.id);
@@ -815,6 +913,7 @@ void main() {
             'desktopWindowOpened': false,
             'fontFixture': 'NotoSansSC-Regular.ttf',
             'fixtureEnrollment': true,
+            'explicitPauseThenDirectResume': true,
             'localAliasUiAndPersistence': true,
             'writeRevocationAndReapprovalUi': true,
             'removeCancelledUndeliveredAndPersisted': true,
@@ -830,6 +929,7 @@ void main() {
               'targetInstallationId': destination.target.installationId,
               'queuedBeforeApproval': queuedBeforeApproval,
               'centerAdmissions': admissions,
+              'centerPreflightsBeforeApproval': preflights,
               'bothContentsAppliedAndAcknowledged': true,
             },
             'automaticReconnectMs': recoveryMs,

@@ -15,6 +15,8 @@ class SettingChoice<T> extends StatelessWidget {
     required this.itemBuilder,
     required this.onSelected,
     this.menuKey,
+    this.currentValue,
+    this.isChoice = true,
     this.padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
   });
 
@@ -22,6 +24,8 @@ class SettingChoice<T> extends StatelessWidget {
   final PopupMenuItemBuilder<T> itemBuilder;
   final ValueChanged<T> onSelected;
   final Key? menuKey;
+  final T? currentValue;
+  final bool isChoice;
 
   /// Outer alignment insets; rows always retain scaled vertical breathing room.
   final EdgeInsetsGeometry padding;
@@ -65,16 +69,14 @@ class SettingChoice<T> extends StatelessWidget {
                               RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(10),
                                 side: BorderSide(
-                                  color: NoteGlassSurface.foregroundOf(
-                                    context,
-                                  ).withValues(alpha: .12),
+                                  color: NoteGlassSurface.foregroundOf(context)
+                                      .withValues(alpha: .12),
                                 ),
                               ),
                             ),
                             backgroundColor: WidgetStatePropertyAll(
-                              NoteGlassSurface.foregroundOf(
-                                context,
-                              ).withValues(alpha: .08),
+                              NoteGlassSurface.foregroundOf(context)
+                                  .withValues(alpha: .08),
                             ),
                             foregroundColor: WidgetStatePropertyAll(
                               NoteGlassSurface.foregroundOf(context),
@@ -84,23 +86,21 @@ class SettingChoice<T> extends StatelessWidget {
                 child: NoteCardMenuAnchor(
                   matchSourceEdge: true,
                   child: NoteCardMenuContent(
-                    background: NoteGlassSurface.foregroundOf(
-                      context,
-                    ).withValues(alpha: .08),
+                    background: NoteGlassSurface.foregroundOf(context)
+                        .withValues(alpha: .08),
                     child: NoteMenuButton<T>(
                       key: menuKey,
                       alignToEnd: true,
                       tooltip: label,
                       itemBuilder: itemBuilder,
+                      isChoice: isChoice,
+                      currentValue: currentValue,
                       onSelected: onSelected,
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Flexible(
-                            child: Text(
-                              valueLabel,
-                              textAlign: TextAlign.end,
-                            ),
+                            child: Text(valueLabel, textAlign: TextAlign.end),
                           ),
                           const SizedBox(width: 6),
                           const Icon(LucideIcons.chevronDown, size: 16),

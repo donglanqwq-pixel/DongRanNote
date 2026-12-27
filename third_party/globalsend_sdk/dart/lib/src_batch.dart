@@ -234,6 +234,11 @@ extension GlobalSendBatchOperations on GlobalSendNative {
         output.value,
         supportsProviderApply,
         options.spaceId,
+        (
+          applicationId: options.applicationId,
+          replicaId: options.replicaId,
+          spaceId: options.spaceId,
+        ),
       );
     });
   }
@@ -245,8 +250,13 @@ final class NativeBatchStore {
     this._api,
     this._handle,
     this._supportsApply,
-    this._spaceId,
-  );
+    this._spaceId, [
+    this.owner,
+  ]);
+
+  /// Publicly opened provider store. Borrowed workers and folder stores
+  /// cannot be reused as independent object sync spaces.
+  final ({String applicationId, String replicaId, String spaceId})? owner;
   final _BatchApi _api;
   final bool _supportsApply;
   final String _spaceId;

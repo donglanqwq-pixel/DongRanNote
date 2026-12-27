@@ -9,6 +9,7 @@ class NoteSyncOutboundIndex {
   final _plans = <String, NativeDispatchPlan>{};
   int _sequence = 0;
   List<NativeOutboundRecoveryEntry> _entries = const [];
+  List<NativeOutboundRecoveryEntry>? _pendingEntries;
 
   // A transaction ID binds all its current revision IDs, including any
   // structurally related objects. This is not evidence of remote application.
@@ -80,6 +81,7 @@ class NoteSyncOutboundIndex {
       after = page.nextSequence;
     }
     _entries = List.unmodifiable(rows);
+    _pendingEntries = null;
     _sequence = through;
     if (_transactions.isNotEmpty) {
       final live = rows.where(_pending).map((row) => row.batchId).toSet();
@@ -92,5 +94,36 @@ class NoteSyncOutboundIndex {
     (t) => !t.cancelled && t.stage != NativeBatchStage.applied,
   );
 
-  Iterable<NativeOutboundRecoveryEntry> get pending => all.where(_pending);
+  Iterable<NativeOutboundRecoveryEntry> get pending {
+    final entries = all;
+    return _pendingEntries ??= List.unmodifiable(entries.where(_pending));
+  }
+
+  // Acceptance rows are append-only. Keep positions for outstanding tasks,
+  // not a second copy of every completed batch or its receipts.
+  int _reviewed = 0;
+  final _unsettled = <int>{};
+
+  void reviewTaskHolds(
+    bool Function(NativeOutboundRecoveryEntry) settled, {
+    required bool releaseOnly,
+  }) {
+    final rows = all;
+    if (!releaseOnly) {
+      _reviewed = 0;
+      _unsettled.clear();
+    }
+    bool review(int i) {
+      final row = rows[i];
+      if (releaseOnly && _pending(row)) return false;
+      return settled(row);
+    }
+
+    _unsettled.removeWhere(review);
+    while (_reviewed < rows.length) {
+      // Only advance after the SDK read and any required release succeeded.
+      if (!review(_reviewed)) _unsettled.add(_reviewed);
+      _reviewed++;
+    }
+  }
 }

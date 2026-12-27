@@ -16,6 +16,7 @@ class NoteSyncBaseMissingException implements Exception {
 /// Note business payload only. Transport, causal comparison and receipts belong
 /// to the SDK and the business transaction.
 class NoteSyncMessage {
+  // All four construction paths supply immutable record and attachment bytes.
   NoteSyncMessage._(
     this.kind,
     this.noteId,
@@ -23,17 +24,12 @@ class NoteSyncMessage {
     this.baseRevisionId,
     Map<String, int> version,
     List<Map<String, int>> parents,
-    Map<NoteSyncAddress, Uint8List> upserts,
+    this.upserts,
     Set<NoteSyncAddress> removed,
-    Map<String, Uint8List> outgoingAttachments, {
-    bool projectionOwned = false,
-  }) : version = ownSyncVersion(version),
-       parents = ownSyncParents(parents),
-       upserts = projectionOwned ? upserts : _own(upserts),
-       removed = Set.unmodifiable(removed),
-       outgoingAttachments = projectionOwned
-           ? outgoingAttachments
-           : _own(outgoingAttachments) {
+    this.outgoingAttachments,
+  ) : version = ownSyncVersion(version),
+      parents = ownSyncParents(parents),
+      removed = Set.unmodifiable(removed) {
     _string(noteId);
     _string(revisionId);
     if (kind == NoteSyncMessageKind.delta) {
@@ -67,7 +63,6 @@ class NoteSyncMessage {
     projection.records,
     {},
     projection.attachments,
-    projectionOwned: true,
   );
 
   factory NoteSyncMessage.delta({
@@ -104,9 +99,9 @@ class NoteSyncMessage {
     null,
     version,
     parents,
-    {},
-    {},
-    {},
+    const {},
+    const {},
+    const {},
   );
 
   final NoteSyncMessageKind kind;
@@ -183,7 +178,8 @@ class NoteSyncMessage {
         if (upserts.containsKey(address)) {
           throw const FormatException('重复更新地址');
         }
-        upserts[address] = base64Decode(entry['data'] as String);
+        upserts[address] = base64Decode(entry['data'] as String)
+            .asUnmodifiableView();
       }
       for (final raw in json['removed'] as List) {
         final entry = raw as Map;
@@ -199,9 +195,9 @@ class NoteSyncMessage {
         json['baseRevisionId'] as String?,
         version,
         parents,
-        upserts,
+        Map.unmodifiable(upserts),
         removed,
-        {},
+        const {},
       );
     } on FormatException {
       rethrow;
@@ -250,11 +246,6 @@ void _exactFields(Map value, Set<String> fields) {
     throw const FormatException('同步消息包含不支持或缺失的字段');
   }
 }
-
-Map<K, Uint8List> _own<K>(Map<K, Uint8List> input) => Map.unmodifiable({
-  for (final e in input.entries)
-    e.key: Uint8List.fromList(e.value).asUnmodifiableView(),
-});
 
 String _string(Object? value) {
   if (value is! String || value.isEmpty) {

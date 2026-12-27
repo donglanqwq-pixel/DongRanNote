@@ -1,8 +1,14 @@
 // File-command harness only. Business writes and transport remain production code.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:globalsend_native/globalsend_native.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -12,6 +18,9 @@ import 'package:lightweight_notes/platform/note_sync_host.dart';
 import 'package:lightweight_notes/platform/note_sync_profile_store.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/settings_screen.dart';
+import 'package:lightweight_notes/ui/library_screen.dart';
+import 'package:lightweight_notes/ui/note_canvas.dart';
+import 'package:lightweight_notes/ui/input_tool_button.dart';
 
 Future<void> mixedJsonFile(String path, Object? value) async {
   final stage = File('$path.writing');
@@ -28,6 +37,7 @@ class MixedNoteEndpoint {
     required this.config,
     required this.runtimeStatus,
     this.runtimeEnvironment,
+    this.setDevicePointerEvents,
   });
   final WidgetTester tester;
   final LibraryRepository repository;
@@ -35,7 +45,9 @@ class MixedNoteEndpoint {
   final Map<String, dynamic> config;
   final Map<String, dynamic> Function() runtimeStatus;
   final Future<Map<String, dynamic>> Function()? runtimeEnvironment;
+  final Map<String, Object?> Function(bool)? setDevicePointerEvents;
   final bootNonce = newId('boot');
+  final navigator = GlobalKey<NavigatorState>();
   bool closed = false;
 
   Future<T> io<T>(Future<T> Function() operation) async =>
@@ -45,7 +57,7 @@ class MixedNoteEndpoint {
     final until = DateTime.now().add(const Duration(seconds: 60));
     while (!condition()) {
       if (DateTime.now().isAfter(until)) {
-        throw StateError('$label timed out: ${controller.failure}');
+        throw StateError('$label timed out: ${status()}');
       }
       await io(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pump(const Duration(milliseconds: 50));
@@ -56,7 +68,33 @@ class MixedNoteEndpoint {
 
   Future<void> tap(Finder finder) async {
     await tester.ensureVisible(finder);
-    await tester.pump(const Duration(milliseconds: 400));
+    await waitFor(() {
+      if (finder.evaluate().length != 1) return false;
+      final widgets = [
+        finder.evaluate().single.widget,
+        ...find
+            .ancestor(
+              of: finder,
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is ButtonStyleButton ||
+                    w is IconButton ||
+                    w is SwitchListTile,
+              ),
+            )
+            .evaluate()
+            .map((e) => e.widget),
+      ];
+      return widgets.every(
+            (w) => switch (w) {
+              ButtonStyleButton() => w.onPressed != null,
+              IconButton() => w.onPressed != null,
+              SwitchListTile() => w.onChanged != null,
+              _ => true,
+            },
+          ) &&
+          finder.hitTestable().evaluate().isNotEmpty;
+    }, 'enabled visible UI control');
     await tester.tap(finder);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -65,6 +103,7 @@ class MixedNoteEndpoint {
   Future<void> mountAndRegister() async {
     await tester.pumpWidget(
       MaterialApp(
+        navigatorKey: navigator,
         debugShowCheckedModeBanner: false,
         theme: buildNoteTheme(Brightness.light),
         home: config['useProductionHost'] == true
@@ -85,27 +124,17 @@ class MixedNoteEndpoint {
       250,
     );
     await tap(find.byKey(const ValueKey('note-sync-open')));
-    if (!controller.registered && config['independentLogin'] == true) {
+    if (config['independentLogin'] != true ||
+        Uri.parse(config['loginTestOrigin'] as String).host != '127.0.0.1') {
+      throw StateError(
+        'Mixed fixture requires isolated loopback account login',
+      );
+    }
+    if (!controller.registered) {
       await tap(find.text('扫码登录'));
       await waitFor(
         () => controller.registered && !controller.busy,
         'independent QR login',
-      );
-    } else if (!controller.registered) {
-      // Test-supplied center and CA remain isolated; do not invoke the real
-      // installed GS approval entry or enroll against its production session.
-      await io(
-        () => controller.configure(
-          origin: config['origin'] as String,
-          prefix: config['prefix'] as String? ?? '/gs',
-          mode: NoteSyncEnrollment.newDevice,
-          name: config['name'] as String,
-          secret: 'sdk-native-center-group',
-        ),
-      );
-      await waitFor(
-        () => controller.registered && !controller.busy,
-        'isolated SDK fixture enrollment',
       );
     }
   }
@@ -119,6 +148,16 @@ class MixedNoteEndpoint {
     'waitingRecovery': controller.waitingRecovery,
     'conflictCount': controller.conflictCount,
     'failure': controller.failure,
+    'uiErrors': [
+      for (final e
+          in find
+              .descendant(
+                of: find.byKey(const ValueKey('note-sync-error-presence')),
+                matching: find.byType(Text),
+              )
+              .evaluate())
+        if ((e.widget as Text).data case final String text) text,
+    ],
     'targets': [
       for (final d in controller.targets)
         {
@@ -132,6 +171,212 @@ class MixedNoteEndpoint {
 
   Future<Object?> command(Map request) async {
     switch (request['op']) {
+      case 'gestureGeometry':
+      case 'deviceInput':
+        if (!Platform.isAndroid || setDevicePointerEvents == null) {
+          throw StateError(
+            'Device gestures are only enabled in the Android test entry',
+          );
+        }
+        Map<String, Object?>? inputObservation =
+            request['op'] == 'deviceInput' && request['enabled'] != true
+            ? setDevicePointerEvents!(false)
+            : null;
+        // Cleanup remains available if navigation removed the original canvas.
+        if (request['op'] == 'deviceInput' &&
+            request['enabled'] != true &&
+            (find.byType(NoteCanvas).evaluate().isEmpty ||
+                find.byKey(const ValueKey('toolbar-drag-handle')).evaluate().isEmpty)) {
+          return {'deviceInputObservation': inputObservation};
+        }
+        final canvasFinder = find.byType(NoteCanvas).first;
+        final handle = find.byKey(const ValueKey('toolbar-drag-handle'));
+        final canvasRect = tester.getRect(canvasFinder);
+        final center = tester.getCenter(handle);
+        final dpr = tester.view.devicePixelRatio;
+        final canvasState = tester.state<NoteCanvasState>(canvasFinder);
+        final contentBottom =
+            tester.getTopLeft(canvasFinder) +
+            canvasState.pageToScreen(const Offset(0, 600));
+        if (request['op'] == 'deviceInput' && request['enabled'] == true) {
+          inputObservation = setDevicePointerEvents!(true);
+        }
+        return {
+          'handlePhysical': [center.dx * dpr, center.dy * dpr],
+          'canvasPhysical': [
+            canvasRect.left * dpr,
+            canvasRect.top * dpr,
+            canvasRect.right * dpr,
+            canvasRect.bottom * dpr,
+          ],
+          'devicePixelRatio': dpr,
+          'sixObjectBottomPhysical': contentBottom.dy * dpr,
+          'deviceInputObservation': ?inputObservation,
+        };
+      case 'writeUiStroke':
+        if (!Platform.isAndroid || setDevicePointerEvents == null) {
+          throw StateError('Stylus fixture is Android-only');
+        }
+        setDevicePointerEvents!(false);
+        final pen = find.byTooltip('书写笔');
+        await tester.ensureVisible(pen);
+        final penButton = tester.widget<InputToolButton>(
+          find.widgetWithText(InputToolButton, '书写笔').evaluate().isNotEmpty
+              ? find.widgetWithText(InputToolButton, '书写笔')
+              : find.byWidgetPredicate(
+                  (w) => w is InputToolButton && w.label == '书写笔',
+                ),
+        );
+        if (penButton.propertiesActive) {
+          throw StateError(
+            'Close existing pen properties before gesture acceptance',
+          );
+        }
+        if (!penButton.pencilSelected) {
+          final select = await tester.startGesture(
+            tester.getCenter(pen),
+            kind: ui.PointerDeviceKind.stylus,
+          );
+          await select.up();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+        final finder = find.byType(NoteCanvas).first;
+        final canvas = tester.widget<NoteCanvas>(finder);
+        final before = {
+          for (final o in canvas.editor.page.objects)
+            o.id: jsonEncode(o.toJson()),
+        };
+        if (before.length != 5) {
+          throw StateError('Complete lifecycle five-object page required');
+        }
+        final state = tester.state<NoteCanvasState>(finder);
+        final origin = tester.getTopLeft(finder);
+        final points = [
+          for (var i = 0; i < 9; i++)
+            origin + state.pageToScreen(Offset(280 + i * 7, 540 + i * 3)),
+        ];
+        if (points.any(
+          (p) => !tester.getRect(finder).deflate(12).contains(p),
+        )) {
+          throw StateError('Stroke is outside the visible original page');
+        }
+        final gesture = await tester.startGesture(
+          points.first,
+          kind: ui.PointerDeviceKind.stylus,
+        );
+        try {
+          for (final point in points.skip(1)) {
+            await gesture.moveTo(point);
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+        } finally {
+          await gesture.up();
+        }
+        await waitFor(
+          () => canvas.editor.page.objects.length == 6,
+          'real canvas stroke committed',
+        );
+        for (final o in canvas.editor.page.objects.where(
+          (o) => before.containsKey(o.id),
+        )) {
+          if (jsonEncode(o.toJson()) != before[o.id]) {
+            throw StateError('Gesture changed an original object');
+          }
+        }
+        final added = canvas.editor.page.objects.singleWhere(
+          (o) => !before.containsKey(o.id),
+        );
+        if (added.type != ObjectType.ink || added.points.length < 2) {
+          throw StateError('No real ink geometry');
+        }
+        return {
+          'input': 'WidgetTester stylus PointerEvents through NoteCanvas',
+          'added': added.toJson(),
+          'page': await command({'op': 'readPage'}),
+        };
+      case 'openNote':
+        // Enter through the actual library card, not a constructed editor.
+        navigator.currentState!.popUntil((route) => route.isFirst);
+        unawaited(
+          navigator.currentState!.push<void>(
+            MaterialPageRoute(
+              builder: (_) => NoteSyncScope(
+                controller: controller,
+                child: LibraryScreen(repository: repository),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final note = await io(
+          () => repository.loadNotebook(request['noteId'] as String),
+        );
+        if (find.text(note.title).evaluate().isEmpty && note.folderId != null) {
+          final folder = repository.folders.singleWhere(
+            (f) => f.id == note.folderId,
+          );
+          await tap(find.text(folder.name).last);
+        }
+        await tap(find.text(note.title).last);
+        await waitFor(
+          () => find.byType(NoteCanvas).evaluate().isNotEmpty,
+          'library card opens original page',
+        );
+        return command({'op': 'readPage'});
+      case 'readPage':
+        final canvas = tester.widget<NoteCanvas>(find.byType(NoteCanvas).first);
+        final images = await io(() async {
+          final original = Uint8List.sublistView(
+            await rootBundle.load('assets/branding/app-icon.png'),
+          );
+          final evidence = <Map<String, Object?>>[];
+          for (final object in canvas.editor.page.objects.where(
+            (o) => o.type == ObjectType.image,
+          )) {
+            final bytes = await repository.readAsset(object.assetId!);
+            if (bytes == null || !listEquals(bytes, original)) {
+              throw StateError(
+                'Rendered page PNG differs from the packaged original',
+              );
+            }
+            final codec = await ui.instantiateImageCodec(bytes);
+            try {
+              final frame = await codec.getNextFrame();
+              try {
+                evidence.add({
+                  'objectId': object.id,
+                  'assetId': object.assetId,
+                  'width': frame.image.width,
+                  'height': frame.image.height,
+                  'bytesBase64': base64Encode(bytes),
+                  'originalBytesMatch': true,
+                });
+              } finally {
+                frame.image.dispose();
+              }
+            } finally {
+              codec.dispose();
+            }
+          }
+          return evidence;
+        });
+        return {
+          'notebook': canvas.editor.notebook.toJson(),
+          'pageId': canvas.editor.page.id,
+          'via': 'rendered-NoteCanvas-original-editor',
+          'images': images,
+        };
+      case 'closeNote':
+        if (find.byType(NoteCanvas).evaluate().isNotEmpty) {
+          await tester.binding.handlePopRoute();
+          await waitFor(
+            () => find.byType(NoteCanvas).evaluate().isEmpty,
+            'system back leaves editor after saving',
+          );
+        }
+        navigator.currentState!.popUntil((route) => route.isFirst);
+        await tester.pumpAndSettle();
+        return status();
       case 'exportFile':
         return io(() async {
           final id = request['requestId'] as String;
@@ -178,7 +423,30 @@ class MixedNoteEndpoint {
               'platform': d.platform,
             },
         ];
-      case 'selectApprove':
+      case 'allowMobile':
+        if (!Platform.isAndroid) {
+          throw StateError('Mobile policy is Android test-package only');
+        }
+        final row = find.widgetWithText(SwitchListTile, '使用移动数据自动同步');
+        await tester.ensureVisible(row);
+        if (!tester.widget<SwitchListTile>(row).value) {
+          await tap(row);
+          await waitFor(
+            () => tester.widget<SwitchListTile>(row).value,
+            'mobile preference saved through UI',
+          );
+        }
+        return status();
+      case 'listenerReady':
+        await waitFor(
+          () =>
+              runtimeStatus()['runtimeReady'] == true &&
+              (runtimeStatus()['boundEndpoints'] as List? ?? []).isNotEmpty,
+          'original listener ready',
+        );
+        return status();
+      case 'selectTarget':
+      case 'approveTarget':
         final peer = controller.devices.singleWhere(
           (d) => d.installationId == request['installationId'],
         );
@@ -188,13 +456,22 @@ class MixedNoteEndpoint {
           peer.installationId,
           peer.spaceId,
         );
-        if (!controller.targets.any(
-          (d) => d.installationId == peer.installationId,
-        )) {
+        if (request['op'] == 'selectTarget' &&
+            !controller.targets.any(
+              (d) => d.installationId == peer.installationId,
+            )) {
           await tap(find.byKey(ValueKey(('note-sync-send', identity))));
-          await waitFor(() => !controller.busy, 'UI target selection');
+          await waitFor(
+            () =>
+                !controller.busy &&
+                controller.targets.any(
+                  (d) => d.installationId == peer.installationId,
+                ),
+            'UI target selection',
+          );
         }
-        if (!controller.writableInstallations.contains(peer.installationId)) {
+        if (request['op'] == 'approveTarget' &&
+            !controller.writableInstallations.contains(peer.installationId)) {
           final card = find.byKey(ValueKey(('note-sync-target', identity)));
           await tap(find.descendant(of: card, matching: find.text('允许写入')));
           await tap(find.text('允许写入').last);
@@ -217,6 +494,39 @@ class MixedNoteEndpoint {
             request['prefix'] as String? ?? 'mixed',
           ),
         );
+      case 'revise':
+        await io(() async {
+          final note = await repository.loadNotebook(
+            request['noteId'] as String,
+          );
+          await repository.saveNotebook(
+            note.copyWith(
+              title: request['title'] as String,
+              updatedAt: DateTime.now().toUtc(),
+              pages: [
+                note.pages.first.copyWith(
+                  objects: [
+                    ...note.pages.first.objects,
+                    NoteObject(
+                      id: request['objectId'] as String,
+                      type: ObjectType.text,
+                      position: Offset(
+                        44,
+                        request['objectId'] == 'home-edit' ? 224 : 284,
+                      ),
+                      width: 507,
+                      height: 48,
+                      fontSize: 22,
+                      text: request['text'] as String,
+                    ),
+                  ],
+                ),
+                ...note.pages.skip(1),
+              ],
+            ),
+          );
+        });
+        return status();
       case 'rename':
         await io(() async {
           final note = await repository.loadNotebook(
@@ -242,6 +552,12 @@ class MixedNoteEndpoint {
   /// A bridge mirrors Android requests/responses without editing their contents.
   Future<void> serve() async {
     final control = config['controlRoot'] as String;
+    final abi = GlobalSendNative.open(
+      config['sdk'] as String? ?? 'libglobalsend_sdk.so',
+    ).abiVersion;
+    if (abi != 0x00010086) {
+      throw StateError('Mixed acceptance requires actual SDK ABI 1.134: $abi');
+    }
     final profile = (await io(
       () => NoteSyncProfileStore.forProvider(repository.store).read(),
     ))!;
@@ -249,9 +565,11 @@ class MixedNoteEndpoint {
       () => mixedJsonFile('$control/ready.json', {
         ...status(),
         'runId': config['runId'],
+        'sdkAbi': abi,
         'bootNonce': bootNonce,
         'pid': pid,
         'applicationId': NoteSyncProfile.applicationId,
+        'platform': Platform.operatingSystem,
         'installationId': profile.installationId,
         'replicaId': runtimeStatus()['replicaId'],
         'spaceId': 'library',
@@ -291,6 +609,7 @@ class MixedNoteEndpoint {
           'id': id,
           'ok': false,
           'error': '$error',
+          'status': status(),
           'stack': '$stack',
         };
       }
@@ -309,8 +628,8 @@ Future<Map<String, Object?>> seedMixedNote(
 ) async {
   final folder = await repository.createFolder('$prefix 同步资料');
   final asset = await repository.putAsset(
-    base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQ1sAAAAASUVORK5CYII=',
+    Uint8List.sublistView(
+      await rootBundle.load('assets/branding/app-icon.png'),
     ),
     filename: '$prefix.png',
     mimeType: 'image/png',
@@ -328,6 +647,7 @@ Future<Map<String, Object?>> seedMixedNote(
             NoteObject(
               id: 'ink',
               type: ObjectType.ink,
+              position: const Offset(44, 154),
               points: [
                 const InkPoint(
                   1.23456789,
@@ -350,9 +670,20 @@ Future<Map<String, Object?>> seedMixedNote(
             NoteObject(
               id: 'text',
               type: ObjectType.text,
+              position: const Offset(44, 92),
+              width: 507,
+              height: 48,
+              fontSize: 22,
               text: 'Android与Windows完整中文正文',
             ),
-            NoteObject(id: 'image', type: ObjectType.image, assetId: asset.id),
+            NoteObject(
+              id: 'image',
+              type: ObjectType.image,
+              assetId: asset.id,
+              position: const Offset(44, 352),
+              width: 144,
+              height: 144,
+            ),
           ],
         ),
       ],

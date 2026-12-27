@@ -182,7 +182,7 @@ Future<void> main(List<String> args) async {
           case 'seed':
             final folder = await repository.createFolder('同步资料');
             final png = base64Decode(
-              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQ1sAAAAASUVORK5CYII=',
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
             );
             final asset = await repository.putAsset(
               png,
@@ -623,6 +623,14 @@ Future<void> _sdkWorker((SendPort, Map<String, dynamic>) input) async {
     var pumpStarted = 0, pumpFinished = 0;
     final errors = <String>[];
     NoteSyncDispatchWakeup newDriver() => NoteSyncDispatchWakeup(
+      core: core,
+      instanceId: config['instanceId'] as String,
+      groupId: group,
+      allowAutomaticSync: true,
+      publish: (_) async {
+        await updateAttachmentScopes();
+        return <String, dynamic>{};
+      },
       pump: () async {
         pumpStarted++;
         try {
@@ -635,7 +643,8 @@ Future<void> _sdkWorker((SendPort, Map<String, dynamic>) input) async {
           pumpFinished++;
         }
       },
-      signalNative: activeStore.signalDispatch,
+      store: activeStore,
+      pumpFile: (_) => throw UnsupportedError('Sync-only fixture'),
       onReport: (r) => lastReport = r,
       onError: (e, _) => errors.add('$e'),
     );
@@ -686,7 +695,8 @@ Future<void> _sdkWorker((SendPort, Map<String, dynamic>) input) async {
               onError: (error, _) => errors.add('$error'),
             )..start();
             if (dispatchEnabled) {
-              driver = newDriver()..start();
+              driver = newDriver();
+              await driver.session.recovered;
             }
             value = <String, dynamic>{};
           case 'setTarget':
@@ -849,7 +859,7 @@ Future<void> _sdkWorker((SendPort, Map<String, dynamic>) input) async {
           case 'startDispatch':
             dispatchEnabled = true;
             driver ??= newDriver();
-            driver.start();
+            await driver.session.recovered;
             value = <String, dynamic>{};
           case 'close':
             await driver?.close();

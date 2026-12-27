@@ -93,6 +93,10 @@ class PageBlockStore
     this._trashReclamationPending,
   );
 
+  /// The backing pins every key to one immutable generation until this
+  /// instance commits. Single-key reads need no separate catalog comparison.
+  bool get hasPinnedGeneration => _backing is SnapshotKeyValueStore;
+
   static const physicalVersion = 3001;
   static const format = 'dongran-page-blocks-v1';
   static const _existingPageReadBatchSize = 128;

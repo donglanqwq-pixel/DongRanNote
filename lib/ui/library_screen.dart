@@ -198,6 +198,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         mode != 'trash' &&
         !_currentEditorOpen &&
         (ModalRoute.of(context)?.isCurrent ?? false),
+    onTouchHoldChanged: () => _updateDragFeedback(() {}),
     onStart: (id) {
       if (mounted && !_disposing) {
         HapticFeedback.selectionClick();
@@ -221,6 +222,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
   bool _showOpeningIndicator = false;
   String? _openingIndicatorLabel;
   ({List<NotebookCatalogEntry> notes, bool emptyLibrary})? _importUnderlay;
+  ({Size size, TextScaler scaler, Widget child})? _catalogUnderlay;
+  Widget? _idleLibrary;
   bool get _currentEditorOpen =>
       _openingRequest != null || (_editorRoute?.isActive ?? false);
   bool _disposing = false;
@@ -1409,6 +1412,28 @@ class _LibraryScreenState extends State<LibraryScreen> {
     });
   }
 
+  bool get _coveredCatalog {
+    final previous = _catalogUnderlay;
+    return previous != null &&
+        (_editorRoute != null || _settingsOpen) &&
+        ModalRoute.isCurrentOf(context) == false &&
+        previous.size == MediaQuery.sizeOf(context) &&
+        previous.scaler == MediaQuery.textScalerOf(context);
+  }
+
+  // A slow open still needs the live busy overlay to fade out. Keep just
+  // the scroll view in that case so visible covers do not rebuild with it.
+  Widget _catalogViewport({required List<Widget> slivers}) {
+    if (_coveredCatalog) return _catalogUnderlay!.child;
+    final viewport = CustomScrollView(slivers: slivers);
+    _catalogUnderlay = (
+      size: MediaQuery.sizeOf(context),
+      scaler: MediaQuery.textScalerOf(context),
+      child: viewport,
+    );
+    return viewport;
+  }
+
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
     // Covered editors/settings must not re-sort the hidden grid or refresh
@@ -1422,6 +1447,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       ],
     ]),
     builder: (context, _) {
+      // A route push already owns the transition. Reuse the mounted library
+      // instead of sorting its directory and rebuilding its controls in the
+      // same frame as the incoming settings page or editor.
+      if (_idleLibrary != null && _coveredCatalog) return _idleLibrary!;
       final width = MediaQuery.sizeOf(context).width;
       final wide = width >= 880;
       final compact = width < 600;
@@ -1473,10 +1502,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
             )
           : <NoteFolder>[];
       if (_moving) folders.removeWhere((folder) => !_allowedFolder(folder));
+      if (contentSearch || (folders.isEmpty && notes.isEmpty) || _syncOpen) {
+        _catalogUnderlay = null;
+      }
       final (noteCount, folderCount) = _selectionMode
           ? (selected.length, selectedFolders.length)
           : _leavingSelectionCounts;
-      return LibraryBackground(
+      final library = LibraryBackground(
         repository: repo,
         blurWallpaper: true,
         child: Focus(
@@ -1515,7 +1547,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
             drawerEdgeDragWidth: _searchVisible ? null : width,
             drawerDragStartBehavior: DragStartBehavior.down,
             drawerEnableOpenDragGesture:
-                !busy && _openingRequest == null && _draggedItems == null,
+                !busy &&
+                _openingRequest == null &&
+                _draggedItems == null &&
+                !_noteDrags.touchHeld,
             drawer: wide
                 ? null
                 : Drawer(
@@ -1531,7 +1566,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       borderRadius: const BorderRadius.horizontal(
                         right: Radius.circular(20),
                       ),
-                      child: SafeArea(child: _sidebar()),
+                      child: SafeArea(child: Builder(builder: (_) => _sidebar())),
                     ),
                   ),
             body: _libraryWorkspace(
@@ -1997,7 +2032,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                     )
                                   : notes.isEmpty && folders.isEmpty
                                   ? _empty()
-                                  : CustomScrollView(
+                                  : _catalogViewport(
                                       slivers: [
                                         if (!grid && folders.isNotEmpty)
                                           SliverPadding(
@@ -2206,36 +2241,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         child: Builder(
                           builder: (context) {
                             final accent = NoteGlassSurface.accentOf(context);
-                            if (phone) {
-                              final side = LibraryControls.height(context);
-                              return Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  IgnorePointer(
-                                    child: NoteGlassSurface(
-                                      key: const ValueKey(
-                                        'library-create-surface',
-                                      ),
-                                      radius: side / 2,
-                                      borderColor: accent.withValues(
-                                        alpha: .38,
-                                      ),
-                                      child: SizedBox.square(dimension: side),
-                                    ),
-                                  ),
-                                  IconButton(
-                                    tooltip: '新建笔记',
-                                    onPressed: busy ? null : createNote,
-                                    style: LibraryControls.iconButton,
-                                    color: NoteGlassSurface.accentForegroundOf(
-                                      context,
-                                    ),
-                                    icon: const Icon(LucideIcons.plus),
-                                  ),
-                                ],
-                              );
-                            }
                             return NoteGlassSurface(
+                              key: phone
+                                  ? const ValueKey('library-create-surface')
+                                  : null,
                               radius: 28,
                               borderColor: accent.withValues(alpha: .38),
                               child: FloatingActionButton(
@@ -2275,6 +2284,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
         ),
       );
+      _idleLibrary = !busy && _openingRequest == null && _draggedItems == null
+          ? library
+          : null;
+      return library;
     },
   );
 
@@ -2518,6 +2531,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Widget _sortButton() => NoteMenuButton<LibrarySort>(
     tooltip: '排序',
+    isChoice: true,
+    currentValue: mode == 'trash' ? _trashSort : sort,
     onSelected: (s) => setState(() {
       if (mode == 'trash') {
         _trashSort = s;

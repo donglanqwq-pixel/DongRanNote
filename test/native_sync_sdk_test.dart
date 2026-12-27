@@ -192,7 +192,7 @@ void main() {
         () => _probe(library, root, payload, projection.attachments),
       );
       expect(result, {
-        'abi': 0x0001007c,
+        'abi': 0x00010086,
         'accepted': true,
         'missing': false,
         'conflict': true,

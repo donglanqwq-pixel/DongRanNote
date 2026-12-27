@@ -21,6 +21,8 @@ Flutter 依赖以 `pubspec.lock` 为准。构建前将 [Swift 依赖锁](../ios/
 Bundle ID、版本和大小。macOS/Linux 可用 `shasum -a 256 -c ...ipa.sha256`
 核对。Windows 可用 `Get-FileHash ...ipa -Algorithm SHA256` 比对。
 
+从桌面源码 ZIP 在 Mac 本地构建时，保留项目根目录的 `MANIFEST.json`。没有明确的构建提交时，封装工具把源码包原名记为 `source_archive`、基线提交记为 `source_base_commit`。工作区可能包含未提交的改动，因此 `source_commit` 仍为 `unknown`。Actions 构建继续记录实际检出的提交。
+
 工作流要求 Bundle ID 为 `com.donglan.dongrannote`，版本与构建号取自当前提交的 `pubspec.yaml`。打包前和封装后均核对这些字段、主程序执行权限及每个 Mach-O 切片的真机平台。支持单架构和多切片 ARM64，拒绝混入模拟器。上传前还会检查归档完整性、Flutter 资源和 SDK 导出。
 
 模拟器 XCTest 独立运行。需要验证原生桥时，在 Mac 上执行 `bash tool/verify_ios_native.sh`。

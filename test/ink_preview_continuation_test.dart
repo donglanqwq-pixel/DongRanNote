@@ -8,6 +8,8 @@ import 'package:lightweight_notes/core/continuous_layout.dart';
 import 'package:lightweight_notes/core/ink.dart';
 import 'package:lightweight_notes/core/models.dart';
 
+import 'support/ink_pixels.dart';
+
 List<InkPoint> samples(int n) => [
   for (var i = 0; i < n; i++)
     InkPoint(
@@ -58,8 +60,9 @@ void main() {
             final continuation = source.previewContinuation();
             // Reading a fresh continuation, including repeated path reads,
             // preserves the old replaceable tail until an actual move arrives.
-            expect(await raster(continuation), before);
-            expect(await raster(continuation), before);
+            final sample = '$kind / smoothing $smoothing / point $count';
+            expectSameRgba(await raster(continuation), before, '$sample first');
+            expectSameRgba(await raster(continuation), before, '$sample again');
             final expected = InkOutlineBuilder(brush);
             for (final point in points.take(count + 5)) {
               expected.add(point);
@@ -67,8 +70,12 @@ void main() {
             for (final point in points.skip(count + 1).take(4)) {
               continuation.add(point);
             }
-            expect(await raster(continuation), await raster(expected));
-            expect(await raster(source), before);
+            expectSameRgba(
+              await raster(continuation),
+              await raster(expected),
+              '$sample extended',
+            );
+            expectSameRgba(await raster(source), before, '$sample original');
             expect(source.totalGeometryEdges, sourceEdges);
             expect(continuation.sampleCount, expected.sampleCount);
           }

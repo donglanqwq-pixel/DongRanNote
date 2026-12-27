@@ -202,6 +202,9 @@ void main() {
         await tester.ensureVisible(navigation);
         await tester.tap(navigation);
         await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byTooltip('关闭笔记与页面'));
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('关闭笔记与页面').hitTestable(), findsOneWidget);
         await tester.tap(find.byTooltip('关闭笔记与页面'));
         await tester.pumpAndSettle();
         await tester.ensureVisible(find.byTooltip('更多工具'));

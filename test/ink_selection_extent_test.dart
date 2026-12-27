@@ -40,6 +40,51 @@ void main() {
       },
     );
   }
+  for (final kind in [BrushKind.fountain, BrushKind.ballpoint]) {
+    test(
+      '$kind exact bounds include every variable-width cap after smoothing',
+      () {
+        for (final smoothing in [0.0, .35, 1.0]) {
+          for (final count in [1, 2, 13, 127]) {
+            final points = [
+              for (var i = 0; i < count; i++)
+                InkPoint(
+                  (i % 17 - 7) * 4.1967,
+                  (i * 13 % 19 - 9) * 7.123,
+                  pressure: (i % 7) / 6,
+                  time: i * 8.0,
+                ),
+            ];
+            final stroke = NoteObject(
+              id: 'caps',
+              type: ObjectType.ink,
+              brush: kind,
+              strokeWidth: 7.43,
+              pressureEnabled: true,
+              speedEnabled: true,
+              smoothing: smoothing,
+              points: [...points, points.last],
+              position: const Offset(100, 20),
+              rotation: .76,
+              scaleX: -1.1,
+              scaleY: .82,
+            );
+            final path = buildInkOutline(stroke).getBounds();
+            final expected = boundsOfPoints([
+              for (final p in [
+                path.topLeft,
+                path.topRight,
+                path.bottomLeft,
+                path.bottomRight,
+              ])
+                objectToPage(stroke, p),
+            ]);
+            expect(inkSelectionBounds(stroke), expected);
+          }
+        }
+      },
+    );
+  }
   test('imported samples outside the nominal box and reflected objects stay enclosed', () {
     final object = NoteObject(
       id: 'outside',

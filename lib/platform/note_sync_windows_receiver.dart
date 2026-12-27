@@ -83,8 +83,12 @@ class NoteSyncInboundResult {
     this.sourceReplicaId,
     this.batchId,
     this.receipt,
-    this.error,
-  );
+    this.error, {
+    this.receivedOnListener = false,
+  });
+  // Set only by the direct listener's RECEIVE callback for this exact pair.
+  // An APPLY lookup or a replay of durable history is not a fresh receive.
+  final bool receivedOnListener;
   final String sourceReplicaId, batchId;
   final NativeBatchBusinessReceipt? receipt;
   final Object? error;
@@ -200,9 +204,12 @@ class NoteSyncInboundTurns {
     Future<NativeBatchBusinessReceipt?> Function() apply,
   ) {
     final key = (source, batch);
-    return _active.putIfAbsent(key, () => Future.sync(apply).whenComplete(() {
-      _active.remove(key);
-    }));
+    return _active.putIfAbsent(
+      key,
+      () => Future.sync(apply).whenComplete(() {
+        _active.remove(key);
+      }),
+    );
   }
 }
 
@@ -413,8 +420,14 @@ class NoteSyncWindowsReceiver {
     required Future<void> Function(NativeBatchDownloadWork work) runDownload,
   }) async {
     if (!_canContinue) return const [];
-    if (androidTransport != null) return _serveAndroidOnce();
+    if (androidTransport != null) return _serveAndroidOnce(knownRevoked);
     final pending = <(String, String)>{};
+    final received = <(String, String)>{};
+    void onReceived(String source, String batch) {
+      received.add((source, batch));
+      pending.add((source, batch));
+    }
+
     final missing = <String, NoteSyncCommitKey>{};
     final downloads = <int, NativeBatchDownloadWork>{};
     final windowsJobs = <int, NativeBatchDownloadJob>{};
@@ -513,7 +526,7 @@ class NoteSyncWindowsReceiver {
               acceptTimeoutMs: acceptTimeoutMs,
               ioTimeoutMs: ioTimeoutMs,
               knownRevoked: knownRevoked,
-              onReceived: (source, batch) => pending.add((source, batch)),
+              onReceived: onReceived,
               lookupApplication: lookupApplication,
               onDownloadOffered: offerDownload,
               downloadConnectTimeoutMs: downloadConnectTimeoutMs,
@@ -528,7 +541,7 @@ class NoteSyncWindowsReceiver {
               acceptTimeoutMs: acceptTimeoutMs,
               ioTimeoutMs: ioTimeoutMs,
               knownRevoked: knownRevoked,
-              onReceived: (source, batch) => pending.add((source, batch)),
+              onReceived: onReceived,
               lookupApplication: lookupApplication,
               onDownloadOffered: (job) {
                 final work = job.toWork();
@@ -582,6 +595,7 @@ class NoteSyncWindowsReceiver {
                 batch,
                 await apply(source, batch),
                 null,
+                receivedOnListener: received.contains((source, batch)),
               ),
             );
           } catch (error) {
@@ -596,7 +610,9 @@ class NoteSyncWindowsReceiver {
   /// Android callbacks consult only the snapshot sent with this bounded serve.
   /// Release the actual business epoch pin before lookup, attachment download
   /// or application; no Java callback synchronously waits for the Note writer.
-  Future<List<NoteSyncInboundResult>> _serveAndroidOnce() async {
+  Future<List<NoteSyncInboundResult>> _serveAndroidOnce(
+    NativeKnownRevoked knownRevoked,
+  ) async {
     final bridge = androidTransport!;
     // Admission precedes the epoch lease. A paused/busy opportunity holds no
     // business pin and can be stopped while a binding is being retired.
@@ -680,6 +696,7 @@ class NoteSyncWindowsReceiver {
         row['batchId'] as String,
       ));
     }
+    final received = pending.toSet();
     final jobs = (served['jobs'] as List).cast<int>();
     Object? failure;
     StackTrace? failureStack;
@@ -729,6 +746,7 @@ class NoteSyncWindowsReceiver {
             batch,
             await apply(source, batch),
             null,
+            receivedOnListener: received.contains((source, batch)),
           ),
         );
       } catch (error) {
@@ -758,6 +776,21 @@ class NoteSyncWindowsReceiver {
       if (results.isEmpty) rethrow;
       throw NoteSyncReceiveFailure(error, stack, results);
     }
+    // Hand back only this successful listener turn's authenticated identity.
+    // The execution owner still requires its matching direct source and receipt.
+    // Optional evidence must never invalidate an otherwise completed receive.
+    try {
+      final members = served['checkedMembers'] as List? ?? const [];
+      for (final peer in members.cast<Map>()) {
+        knownRevoked(
+          NativeLinkEndpoint(
+            deviceId: peer['deviceId'] as String,
+            applicationId: peer['applicationId'] as String,
+            installationId: peer['installationId'] as String,
+          ),
+        );
+      }
+    } catch (_) {}
     return List.unmodifiable(results);
   }
 }

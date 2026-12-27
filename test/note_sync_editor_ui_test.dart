@@ -28,6 +28,99 @@ void main() {
         ))
         .load();
   });
+  testWidgets('library opens B while background sync of A remains admitted', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1180, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = MemoryKeyValueStore();
+    final repo = await LibraryRepository.open(store: store);
+    for (final id in ['a', 'b']) {
+      await repo.saveNotebook(
+        Notebook(
+          id: id,
+          title: '隔离笔记 $id',
+          pages: [
+            NotePage(
+              id: '$id-original-page',
+              objects: [
+                NoteObject(
+                  id: '$id-original-text',
+                  type: ObjectType.text,
+                  text: '$id 的原页内容',
+                  position: const Offset(70, 120),
+                  fontSize: 24,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+    await tester.pumpWidget(NotesApp(repository: repo));
+    await tester.pumpAndSettle();
+    final entered = Completer<void>(), release = Completer<void>();
+    final pending = NoteSyncEditorGuard.forRepository(repo)
+        .withSavedEditor('a', () async {
+          entered.complete();
+          await release.future;
+        });
+    await tester.pump();
+    expect(entered.isCompleted, isTrue);
+    try {
+      await tester.tap(find.text('隔离笔记 b'));
+      // Keep A blocked for the entire open, write, return and reopen path.
+      // A bounded pump makes the old global wait fail without releasing A.
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      expect(find.byType(NoteCanvas), findsOneWidget);
+      final editor = tester.widget<NoteCanvas>(find.byType(NoteCanvas)).editor;
+      expect(editor.notebook.id, 'b');
+      expect(editor.page.id, 'b-original-page');
+      expect(editor.page.objects.single.text, 'b 的原页内容');
+      final stroke = await tester.startGesture(
+        const Offset(800, 480),
+        kind: ui.PointerDeviceKind.stylus,
+      );
+      await stroke.moveBy(const Offset(30, 20));
+      await stroke.up();
+      await tester.pumpAndSettle();
+      final inkId = editor.page.objects
+          .singleWhere((object) => object.type == ObjectType.ink)
+          .id;
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byType(NoteCanvas), findsNothing);
+      expect(release.isCompleted, isFalse);
+      await tester.tap(find.text('隔离笔记 b'));
+      await tester.pumpAndSettle();
+      final reopened = tester
+          .widget<NoteCanvas>(find.byType(NoteCanvas))
+          .editor;
+      expect(reopened.notebook.id, 'b');
+      expect(reopened.page.id, 'b-original-page');
+      expect(
+        reopened.page.objects.map((object) => object.id),
+        containsAll(['b-original-text', inkId]),
+      );
+      expect(
+        repo.notebook('a')!.pages.single.objects.single.id,
+        'a-original-text',
+      );
+      expect(release.isCompleted, isFalse);
+      expect(tester.takeException(), isNull);
+    } finally {
+      release.complete();
+      await tester.pumpAndSettle();
+      await pending;
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      await repo.close();
+    }
+  });
+
   for (final width in [1180.0, 390.0]) {
     for (final dark in [false, true]) {
       final tag = '${width.toInt()}-${dark ? 'dark' : 'light'}';

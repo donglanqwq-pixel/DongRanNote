@@ -88,8 +88,9 @@ class NotesApp extends StatelessWidget {
       themeAnimationDuration: const Duration(milliseconds: 220),
       themeAnimationCurve: Curves.easeOutCubic,
       builder: (context, child) {
-        synchronizeWindowTheme(Theme.of(context).brightness == Brightness.dark);
-        return NoteScreenshotHost(child: child!);
+        final brightness = Theme.of(context).brightness;
+        synchronizeWindowTheme(brightness == Brightness.dark);
+        return noteStatusBar(brightness, NoteScreenshotHost(child: child!));
       },
       home: home ?? LibraryScreen(repository: repository),
     ),

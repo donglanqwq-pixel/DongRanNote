@@ -6,6 +6,7 @@
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
+#include <commctrl.h>
 #include <deque>
 #include <filesystem>
 #include <flutter/method_result_functions.h>
@@ -18,6 +19,7 @@
 #include <thread>
 #include <wrl/client.h>
 #include <winrt/base.h>
+#pragma comment(lib, "comctl32.lib")
 
 using flutter::EncodableList;
 using flutter::EncodableMap;
@@ -30,6 +32,51 @@ using Value = EncodableValue;
 using Map = EncodableMap;
 using Channel = flutter::MethodChannel<Value>;
 namespace {
+// Observe only this Flutter view. Never capture or synthesize desktop input.
+class ViewMouseDrag {
+public:
+  ~ViewMouseDrag() { Detach(); }
+  void Detach() {
+    if (view_) RemoveWindowSubclass(view_, Procedure, reinterpret_cast<UINT_PTR>(this));
+    view_ = nullptr;
+  }
+  bool Attach(HWND view, std::function<bool(POINT)> move) noexcept {
+    Detach();
+    move_ = std::move(move);
+    if (!SetWindowSubclass(view, Procedure, reinterpret_cast<UINT_PTR>(this),
+                           reinterpret_cast<DWORD_PTR>(this)))
+      return false; // The existing beginArmDrag channel remains usable.
+    view_ = view;
+    return true;
+  }
+  bool Move(POINT point) noexcept {
+    try {
+      return move_ && move_(point);
+    } catch (...) {
+      // An optional fast path must not unwind through the Win32 dispatcher.
+      return false;
+    }
+  }
+private:
+  static LRESULT CALLBACK Procedure(HWND view, UINT message, WPARAM wparam,
+                                    LPARAM lparam, UINT_PTR id, DWORD_PTR data) {
+    auto* self = reinterpret_cast<ViewMouseDrag*>(data);
+    if (message == WM_NCDESTROY) {
+      RemoveWindowSubclass(view, Procedure, id);
+      self->view_ = nullptr;
+    } else if (message == WM_MOUSEMOVE && (wparam & MK_LBUTTON)) {
+      const POINT point{static_cast<short>(LOWORD(lparam)),
+                        static_cast<short>(HIWORD(lparam))};
+      // A consumed move belonged to the completed modal session. Do not replay
+      // it into Flutter after the real mouse-up/cancellation has been handled.
+      if (self->Move(point)) return 0;
+    }
+    return DefSubclassProc(view, message, wparam, lparam);
+  }
+  HWND view_ = nullptr;
+  std::function<bool(POINT)> move_;
+};
+
 constexpr ULONG_PTR kLaunchFile = 0x444e4631;
 constexpr size_t kLaunchLimit = 256 * 1024 * 1024;
 void ReadLaunchFiles(const std::function<void(notes::Item)>& accept) {
@@ -80,6 +127,15 @@ bool Flag(const Map &map, const char *key) {
   const auto *v = Field(map, key);
   return v && std::get_if<bool>(v) && std::get<bool>(*v);
 }
+bool MouseDragReady(const Map& offer, POINT point, double scale,
+                    ULONGLONG elapsed, bool leftDown) {
+  if (!leftDown || !Flag(offer, "mouse")) return false;
+  const auto dx = point.x / scale - Number(offer, "gripX");
+  const auto dy = point.y / scale - Number(offer, "gripY");
+  const auto slop = Number(offer, "dragSlop");
+  return static_cast<double>(elapsed) >= Number(offer, "holdMs") && slop >= 0 &&
+         dx * dx + dy * dy > slop * slop;
+}
 notes::Bytes Bytes(const Map &map, const char *key) {
   const auto *v = Field(map, key);
   return v && std::get_if<notes::Bytes>(v) ? std::get<notes::Bytes>(*v)
@@ -116,23 +172,38 @@ std::wstring Mime(const std::wstring &name) {
   return L"application/octet-stream";
 }
 // DoDragDrop runs a nested STA loop. A lazy Shell request can arrive there;
-// pump messages while Dart exports so platform replies/rendering keep flowing.
+// Pump only platform wakes, bridge completions and painting/timers. OLE owns
+// queued mouse/keyboard input: consuming its release/escape here strands the
+// modal drag until a later input arrives.
 bool PumpUntil(const std::function<bool()> &done, DWORD timeout) {
   const auto start = GetTickCount64();
   while (!done()) {
-    if (GetTickCount64() - start > timeout)
+    if (GetTickCount64() - start >= timeout)
       return false;
-    MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT,
-                                MWMO_INPUTAVAILABLE);
-    MSG message;
-    while (PeekMessage(&message, nullptr, 0, 0, PM_REMOVE)) {
-      if (message.message == WM_QUIT) {
-        PostQuitMessage(static_cast<int>(message.wParam));
-        return false;
+    bool dispatched = false;
+    for (const UINT allowed : {UINT(WM_NULL), UINT(WM_PAINT), UINT(WM_TIMER), kAction}) {
+      // Flutter's Windows TaskRunnerWindow posts WM_NULL. A 0..0 filter
+      // means ALL messages; 0..WM_CREATE selects its wake on this thread
+      // without consuming input. WM_CREATE normally arrives synchronously.
+      MSG message{};
+      if (PeekMessage(&message, nullptr, allowed,
+                      allowed == WM_NULL ? WM_CREATE : allowed, PM_REMOVE)) {
+        // PeekMessage reports WM_QUIT irrespective of the requested filter.
+        if (message.message == WM_QUIT) {
+          PostQuitMessage(static_cast<int>(message.wParam));
+          return false;
+        }
+        DispatchMessage(&message);
+        dispatched = true;
+        if (done()) return true;
+        if (GetTickCount64() - start >= timeout) return false;
       }
-      TranslateMessage(&message);
-      DispatchMessage(&message);
     }
+    // Leave already-observed input to OLE. Wait only for new platform work,
+    // sent calls, painting or timers (no MWMO_INPUTAVAILABLE busy wake).
+    if (!dispatched)
+      MsgWaitForMultipleObjectsEx(0, nullptr, 10,
+          QS_POSTMESSAGE | QS_SENDMESSAGE | QS_PAINT | QS_TIMER, 0);
   }
   return true;
 }
@@ -141,6 +212,7 @@ public:
   std::function<bool(IDataObject *, POINTL, bool)> accept;
   std::function<void(IDataObject *, POINTL)> drop;
   std::function<bool()> local;
+  std::function<void()> leave;
   Target() {
     CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER,
                      IID_PPV_ARGS(&helper_));
@@ -182,6 +254,7 @@ public:
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE DragLeave() override {
+    if (leave) leave();
     data_.Reset();
     if (helper_)
       helper_->DragLeave();
@@ -245,6 +318,8 @@ struct DesktopBridge::Impl {
     }
   };
   HWND window, view;
+  ViewMouseDrag mouseDrag;
+  ULONGLONG armedAt = 0;
   std::unique_ptr<Channel> files, drops, lifecycle, ocr;
   bool ocr_busy = false;
   std::thread ocr_worker;
@@ -277,6 +352,12 @@ struct DesktopBridge::Impl {
                      : "lightweight_notes/drop/" + std::to_string(view_id), codec);
     target.Attach(new Target());
     target->local = [this] { return !activeDrag.empty(); };
+    target->leave = [this] {
+      if (!activeDrag.empty()) {
+        drops->InvokeMethod("localDrag", std::make_unique<Value>(
+            Map{{Value("id"), Value(activeDrag)}}));
+      }
+    };
     target->accept = [this](IDataObject *data, POINTL point, bool commit) {
       return Accept(data, point, commit);
     };
@@ -287,6 +368,16 @@ struct DesktopBridge::Impl {
       throw std::runtime_error("无法注册 Windows 拖放");
     drops->SetMethodCallHandler([this](const auto &call, auto result) {
       Drops(call, std::move(result));
+    });
+    mouseDrag.Attach(view, [this](POINT point) {
+      if (closing || !activeDrag.empty() || String(armed, "id").empty() ||
+          !MouseDragReady(armed, point, GetDpiForWindow(this->view) / 96.0,
+                          GetTickCount64() - armedAt,
+                          (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0))
+        return false;
+      const auto offer = armed;
+      StartDrag(offer);
+      return true;
     });
     // A secondary view shares the primary engine's global bridges and plugins.
     // It must never register or remove those handlers, nor replay launch files.
@@ -341,6 +432,7 @@ struct DesktopBridge::Impl {
   }
   std::string pendingError;
   ~Impl() {
+    mouseDrag.Detach();
     alive->stop();
     {
       std::lock_guard<std::mutex> lock(ocr_mutex);
@@ -772,9 +864,13 @@ struct DesktopBridge::Impl {
     } else if (method == "armDrag" && call.arguments() &&
                std::get_if<Map>(call.arguments())) {
       armed = std::get<Map>(*call.arguments());
+      armedAt = GetTickCount64();
       result->Success();
     } else if (method == "disarmDrag") {
-      if (activeDrag.empty() && !armed.empty()) {
+      const auto requested = call.arguments()
+          ? std::get_if<std::string>(call.arguments()) : nullptr;
+      if (requested && *requested == String(armed, "id") &&
+          activeDrag.empty() && !armed.empty()) {
         drops->InvokeMethod("discardDrag",
                             std::make_unique<Value>(String(armed, "id")));
         armed.clear();
@@ -783,7 +879,19 @@ struct DesktopBridge::Impl {
     } else if (method == "beginArmDrag") {
       const auto offer = armed;
       result->Success();
-      Post([this, offer] { StartDrag(offer); });
+      const auto requested = call.arguments()
+          ? std::get_if<std::string>(call.arguments()) : nullptr;
+      const auto id = String(offer, "id");
+      if (!requested || id.empty() || *requested != id)
+        return;
+      // The reply releases the messenger reply lock before the modal OLE loop.
+      // Avoid another message-queue turn for a mouse that is still armed;
+      // StartDrag rechecks the real left button and the active session.
+      if (Flag(offer, "mouse") && String(armed, "id") == id) {
+        StartDrag(offer);
+      } else {
+        Post([this, offer] { StartDrag(offer); });
+      }
     } else
       result->NotImplemented();
   }

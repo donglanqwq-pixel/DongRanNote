@@ -1,10 +1,118 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lightweight_notes/data/page_block_store.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 
 import 'note_sync_application_test.dart' as fixtures;
 
+class _Snapshot extends MemoryKeyValueStore implements SnapshotKeyValueStore {
+  final reads = <String>[];
+
+  @override
+  Future<Uint8List?> read(String key) {
+    reads.add(key);
+    return super.read(key);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'listener checks the pinned epoch without reloading the catalog',
+    () async {
+      final raw = _Snapshot();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(raw),
+      );
+      addTearDown(repo.close);
+      await repo.saveNotebook(fixtures.note('before'));
+      final backup = await repo.exportBackup();
+      final original = await repo.syncBusinessEpoch();
+      raw.reads.clear();
+      for (var i = 0; i < 3; i++) {
+        final lease = await repo.acquireSyncEpochLease();
+        lease.close();
+        expect(lease.epoch, original);
+      }
+      expect(raw.reads, List.filled(3, 'sync/business-epoch-v1'));
+      raw.reads.clear();
+      expect(await repo.syncBusinessEpoch(), original);
+      expect(raw.reads, ['sync/business-epoch-v1']);
+      await repo.restoreBackup(backup, replace: true);
+      final next = await repo.acquireSyncEpochLease();
+      next.close();
+      expect(next.epoch, isNot(original));
+      expect(await repo.syncBusinessEpoch(), next.epoch);
+    },
+  );
+
+  test(
+    'pinned source preparation checks the catalog at capture, not per page',
+    () async {
+      final raw = _Snapshot();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(raw),
+      );
+      addTearDown(repo.close);
+      await repo.saveNotebook(fixtures.note('saved'));
+      await repo.syncBusinessEpoch();
+      raw.reads.clear();
+      await repo.captureSyncCatalog();
+      expect(raw.reads, contains('catalog'));
+      raw.reads.clear();
+      final read = await repo.readCommittedSyncNote(
+        'note',
+        shouldContinue: () => true,
+      );
+      final projection = await repo.readSyncProjection(
+        read!,
+        shouldContinue: () => true,
+      );
+      expect(projection!.noteId, 'note');
+      expect(raw.reads, isNot(contains('catalog')));
+    },
+  );
+
+  Future<LibraryRepository> withExternalCatalogChange() async {
+    final raw = MemoryKeyValueStore();
+    final repo = await LibraryRepository.open(
+      store: await PageBlockStore.open(raw),
+    );
+    addTearDown(repo.close);
+    await repo.saveNotebook(fixtures.note('before'));
+    await raw.commit({
+      'catalog': encodeJson({'version': 1}),
+    });
+    return repo;
+  }
+
+  test(
+    'mutable source checks the catalog before returning cached pages',
+    () async {
+      final repo = await withExternalCatalogChange();
+      await expectLater(
+        repo.readCommittedSyncNote('note', shouldContinue: () => true),
+        throwsA(isA<StoreConflictException>()),
+      );
+    },
+  );
+
+  test(
+    'a mutable backing must still detect a changed catalog before a lease',
+    () async {
+      final repo = await withExternalCatalogChange();
+      await expectLater(
+        repo.acquireSyncEpochLease(),
+        throwsA(isA<StoreConflictException>()),
+      );
+      await expectLater(
+        repo.syncBusinessEpoch(),
+        throwsA(isA<StoreConflictException>()),
+      );
+    },
+  );
 
   test('ordinary saves proceed while epoch lease is held', () async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());

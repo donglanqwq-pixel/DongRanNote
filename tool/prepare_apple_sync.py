@@ -15,7 +15,7 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-from apple_sdk_build import CORE, REQUIRED_FILES, build_archives
+from apple_sdk_build import CORE, DOWNLOADS, REQUIRED_FILES, build_archives
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -25,6 +25,8 @@ SDK_SCRIPT = 'packages/globalsend_core/cmake/Build-AppleSdk.ps1'
 # boundaries. This checks exports, not runtime features or platform behavior.
 REQUIRED_EXPORTS = (
     'gs_sdk_abi_version', 'gs_sdk_features',
+    'gs_center_discovery_receive_target', 'gs_batch_dispatch_signal_nearby',
+    'gs_batch_dispatch_signal_directory',
     'gs_engine_owner_create', 'gs_engine_owner_close',
     'gs_engine_owner_open_apple_center', 'gs_engine_owner_open_batch',
     'gs_center_fetch_trust_apple', 'gs_center_enroll_signed',
@@ -41,7 +43,8 @@ REQUIRED_EXPORTS = (
     'gs_batch_listener_serve_attachment_apple_once',
     'gs_batch_listener_close_apple', 'gs_batch_dispatch_pump_apple',
     'gs_batch_dispatch_pump_apple_restricted_relay', 'gs_batch_sync_relay',
-    'gs_batch_sync_relay_details',
+    'gs_batch_sync_relay_details', 'gs_batch_dispatch_evidence',
+    'gs_batch_sync_dispatch_changes',
     'gs_batch_dispatch_pump_file_apple',
     'gs_batch_dispatch_set_authorization_revalidation',
     'gs_center_revoke_batch_write_grant',
@@ -50,6 +53,14 @@ REQUIRED_EXPORTS = (
     'gs_batch_inbound_source', 'gs_batch_metadata_sequence',
     'gs_batch_content_hold_replace', 'gs_batch_content_hold_get',
     'gs_batch_content_holds_page',
+)
+
+
+# Public declarations and implementation units for nearby and directory hints.
+HINT_EXPORT_SOURCES = (
+    ('gs_center_discovery_receive_target', 'gs_discovery.h', 'center_abi.cpp'),
+    ('gs_batch_dispatch_signal_nearby', 'gs_dispatch.h', 'batch_dispatch_runtime_abi.cpp'),
+    ('gs_batch_dispatch_signal_directory', 'gs_dispatch.h', 'batch_dispatch_runtime_abi.cpp'),
 )
 
 
@@ -81,18 +92,63 @@ def validate_bundle(bundle):
         required = set(REQUIRED_FILES)
         required.update(f'{CORE}/{name}' for name in (
             'bindings/apple/GlobalSendCore.h', 'bindings/apple/module.modulemap',
+            'include/globalsend/gs_dispatch.h', 'src/batch_dispatch_runtime_abi.cpp',
             'src/apple_listener_abi.cpp', 'src/engine_owner_abi.cpp',
             'src/identity/relay_sign_input.h',
         ))
+        for _, header, implementation in HINT_EXPORT_SOURCES:
+            required.add(f'{CORE}/include/globalsend/{header}')
+            required.add(f'{CORE}/src/{implementation}')
         missing = required - names
         if missing:
             raise ValueError(f'Incomplete Apple SDK: {sorted(missing)}')
         header = archive.read(f'{CORE}/include/globalsend/gs.h')
-        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x00010080\)',
+        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x00010086\)',
                          header, re.IGNORECASE):
-            raise ValueError('Expected Apple SDK ABI 1.128')
+            raise ValueError('Expected Apple SDK ABI 1.134')
+        for symbol, header_name, implementation_name in HINT_EXPORT_SOURCES:
+            declaration = archive.read(f'{CORE}/include/globalsend/{header_name}').decode('utf-8')
+            implementation = archive.read(f'{CORE}/src/{implementation_name}').decode('utf-8')
+            if not re.search(r'GS_API\s+gs_status\s+' + symbol + r'\s*\(', declaration):
+                raise ValueError(f'Apple SDK is missing public declaration: {symbol}')
+            if not re.search(r'\bgs_status\s+' + symbol + r'\s*\([^;{}]*\)\s*noexcept\s*\{',
+                             implementation):
+                raise ValueError(f'Apple SDK is missing implementation: {symbol}')
         if archive.testzip() is not None:
             raise ValueError('Corrupt Apple SDK source')
+
+
+def update_bundle(source_archive, dependency_bundle=None):
+    """Install official source, reusing only missing fixed HTTPS downloads."""
+    source_archive = source_archive.resolve(strict=True)
+    destination = PROJECT / BUNDLED_SOURCE
+    dependency_bundle = (dependency_bundle or destination).resolve(strict=True)
+    output = PROJECT / 'build/apple-sync'
+    output.mkdir(parents=True, exist_ok=True)
+    downloads = tuple(name for name in REQUIRED_FILES
+                      if PurePosixPath(name).parent == PurePosixPath(DOWNLOADS))
+    with ZipFile(source_archive) as source:
+        names = {entry.filename for entry in archive_members(source)}
+    missing = [name for name in downloads if name not in names]
+    with tempfile.TemporaryDirectory(dir=output, prefix='update-') as temporary:
+        prepared = Path(temporary) / 'GlobalSend-AppleSDK-source.zip'
+        with ZipFile(source_archive) as source, ZipFile(prepared, 'w') as target:
+            target.comment = source.comment
+            for entry in archive_members(source):
+                content = source.read(entry)
+                if entry.filename == f'{CORE}/src/platform/apple_peer_tls.mm':
+                    content = content.replace(
+                        b'__attribute__((objc_precise_lifetime)) const auto mapped =',
+                        b'__attribute__((objc_precise_lifetime)) dispatch_data_t const mapped =')
+                target.writestr(entry, content)
+        if missing:
+            with ZipFile(dependency_bundle) as previous, ZipFile(prepared, 'a') as target:
+                archive_members(previous)
+                for name in missing:
+                    target.writestr(previous.getinfo(name), previous.read(name))
+        validate_bundle(prepared)
+        os.replace(prepared, destination)
+    return destination
 
 
 def extract_source(source_archive, output):
@@ -267,19 +323,29 @@ def main():
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--xcode', action='store_true')
     inputs.add_argument('--check-bundle', action='store_true')
+    inputs.add_argument('--update-bundle', type=Path,
+                        help='Install official source and reuse missing fixed HTTPS downloads')
     inputs.add_argument('--source-archive', type=Path)
     inputs.add_argument('--framework', type=Path)
     inputs.add_argument('--verify-runner', type=Path,
                         help='Check critical public C exports in every final Runner slice on Mac')
     parser.add_argument('--build-sdk', action='store_true',
                         help='Build the unchanged source SDK on macOS, then configure Runner')
+    parser.add_argument('--dependency-bundle', type=Path,
+                        help='Existing source bundle supplying fixed HTTPS downloads for --update-bundle')
     args = parser.parse_args()
+    if args.dependency_bundle is not None and args.update_bundle is None:
+        parser.error('--dependency-bundle requires --update-bundle')
     if args.build_sdk and (args.source_archive is None or sys.platform != 'darwin'):
         parser.error('--build-sdk requires --source-archive and macOS/full Xcode')
     output = PROJECT / 'build/apple-sync'
+    if args.update_bundle is not None:
+        destination = update_bundle(args.update_bundle, args.dependency_bundle)
+        print(f'Updated bundled Apple SDK ABI 1.134: {destination}')
+        return
     if args.check_bundle:
         validate_bundle(PROJECT / BUNDLED_SOURCE)
-        print('Bundled Apple SDK ABI 1.128 source and HTTPS dependencies verified')
+        print('Bundled Apple SDK ABI 1.134 source and HTTPS dependencies verified')
         return
     if args.xcode:
         output.mkdir(parents=True, exist_ok=True)

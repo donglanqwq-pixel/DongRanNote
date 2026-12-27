@@ -279,11 +279,12 @@ class InkRasterCache extends ChangeNotifier {
       }
     }
     final scale = samplingDensity(pixelScale, settled: settled);
-    final region = _pixelRegion(
-      prefetch ? visible : coverage.inflate(96 / pixelScale).intersect(bounds),
-      origin,
-      scale,
-    );
+    // Demand ends at the ink bounds. Rounding it out to a new density's
+    // pixel grid invents a missing edge even on a complete, sharper preview.
+    // Fit and align the actual texture once in _fitRequest.
+    final region = prefetch
+        ? visible
+        : coverage.inflate(96 / pixelScale).intersect(bounds);
     final owner = _owners.putIfAbsent(key, Object.new);
     final request = _RasterRequest(
       key,
@@ -318,9 +319,17 @@ class InkRasterCache extends ChangeNotifier {
     }
   }
 
-  static ui.Rect _refillThreshold(_RasterRequest request) => request.prefetch
-      ? request.visible
-      : ui.Rect.lerp(request.coverage, request.region, 1 / 3)!;
+  static ui.Rect _refillThreshold(_RasterRequest request) {
+    // Weighted sums can round a shared edge just outside the source.
+    if (request.prefetch || request.coverage == request.region) {
+      return request.coverage;
+    }
+    return ui.Rect.lerp(
+      request.coverage,
+      request.region,
+      1 / 3,
+    )!.intersect(request.region);
+  }
 
   static bool _requestCovers(_RasterRequest a, _RasterRequest b) =>
       a.scale * 1.01 >= b.minimumScale &&

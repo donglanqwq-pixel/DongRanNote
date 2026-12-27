@@ -13,8 +13,17 @@ import 'package:lightweight_notes/platform/native_sync_sdk.dart';
 import 'package:lightweight_notes/platform/note_sync_business.dart';
 import 'package:lightweight_notes/platform/note_sync_business_port.dart';
 
-class _CountingStore extends MemoryKeyValueStore {
+class _CountingStore extends MemoryKeyValueStore implements BatchKeyValueReader {
   int keyReads = 0;
+  final batches = <List<String>>[];
+
+  @override
+  Future<Map<String, Uint8List?>> readMany(Iterable<String> keys) async {
+    final requested = keys.toList();
+    batches.add(requested);
+    return {for (final key in requested.reversed) key: await read(key)};
+  }
+
   @override
   Future<List<String>> keys() {
     keyReads++;
@@ -163,8 +172,13 @@ void main() {
     final revision = repo.committedCatalogRevision;
     final commits = store.commitCount;
     final reads = store.keyReads;
+    store.batches.clear();
     final snapshot = await repo.readLibrarySyncProtectionSnapshot();
     expect(store.keyReads, reads + 1);
+    expect(store.batches.single, unorderedEquals([
+      folderHeadKey,
+      records.keys.singleWhere((key) => key.startsWith('sync/heads-v1/')),
+    ]));
     expect(snapshot.retainedContentIds, hasLength(4));
     expect(
       snapshot.retainedContentIds,

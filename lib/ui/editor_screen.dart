@@ -43,6 +43,7 @@ import '../platform/browser_note_drag.dart';
 import '../platform/close_guard.dart';
 import '../platform/pencil_bridge.dart';
 import '../platform/browser_fullscreen.dart';
+import 'app_theme.dart';
 import 'common.dart';
 import 'editor_clipboard_access.dart';
 import 'browser_fullscreen_button.dart';
@@ -60,6 +61,7 @@ import 'brush_popover.dart';
 import 'crop_dialog.dart';
 import 'editor_dialogs.dart';
 import 'tool_properties.dart';
+import 'library_controls.dart';
 import 'input_tool_button.dart';
 import 'floating_toolbar.dart';
 import 'toolbar_geometry.dart';
@@ -80,6 +82,12 @@ import 'settings_screen.dart';
 import 'note_screenshot.dart';
 
 part 'editor_workspace.dart';
+
+bool _samePencilCapabilities(PencilCapabilities a, PencilCapabilities b) =>
+    a.platformSupported == b.platformSupported &&
+    a.doubleTap == b.doubleTap &&
+    a.preferredAction == b.preferredAction &&
+    a.reason == b.reason;
 
 class _UtilityAction extends StatelessWidget {
   const _UtilityAction({
@@ -463,7 +471,7 @@ class _EditorScreenState extends State<EditorScreen>
   Future<void>? _hydration;
   Timer? _openingWaitTimer;
   Completer<void>? _openingWait;
-  final _openingPages = <String, NotePage>{};
+  Map<String, NotePage>? _openingPages;
   final _heldOpeningPointers = <int>{};
   final _openingClock = GestureBinding.instance.samplingClock.stopwatch()
     ..start();
@@ -545,9 +553,11 @@ class _EditorScreenState extends State<EditorScreen>
       editor.setPage(
         editor.notebook.pages.indexWhere((p) => p.id == opening.initialPageId),
       );
-      _openingPages.addEntries(
-        opening.notebook.pages.map((p) => MapEntry(p.id, p)),
-      );
+      if (!opening.complete) {
+        _openingPages = {
+          for (final page in opening.notebook.pages) page.id: page,
+        };
+      }
     }
     _rememberedPageId = editor.page.id;
     if (settings['currentBrush'] case final Map saved) {
@@ -586,8 +596,12 @@ class _EditorScreenState extends State<EditorScreen>
     _applySettings();
     repo.preferences.addListener(_applySettings);
     if (_workspace == null) {
-      pencil.initialize().then((_) {
-        if (mounted) setState(() {});
+      final previousCapabilities = pencil.capabilities;
+      pencil.initialize().then((capabilities) {
+        if (mounted &&
+            !_samePencilCapabilities(previousCapabilities, capabilities)) {
+          setState(() {});
+        }
       });
     }
     editor.addListener(_dropPageChanged);
@@ -783,17 +797,12 @@ class _EditorScreenState extends State<EditorScreen>
 
   Future<void> _hydrateOpening() async {
     final opening = widget.opening!;
+    final pages = _openingPages!;
     // Neighbouring papers are admitted first; no page decode starts while a
     // pointer is held. The block decoder also checks the input generation.
-    final ids = opening.entry.pageIds.toList();
-    final target = ids.indexOf(opening.initialPageId);
-    final distance = {
-      for (var i = 0; i < ids.length; i++) ids[i]: (i - target).abs(),
-    };
-    ids.sort((a, b) => distance[a]!.compareTo(distance[b]!));
-    for (final id in ids) {
-      if (_openingPages.containsKey(id)) continue;
-      while (mounted && !_openingPages.containsKey(id)) {
+    for (final id in _openingPageOrder(opening)) {
+      if (pages.containsKey(id)) continue;
+      while (mounted && !pages.containsKey(id)) {
         if (!_openingCanRead) {
           await _pauseOpening(const Duration(milliseconds: 50));
           continue;
@@ -806,7 +815,7 @@ class _EditorScreenState extends State<EditorScreen>
               _openingCanRead && generation == _openingInputGeneration,
         );
         if (!mounted) return;
-        if (page != null) _openingPages[id] = page;
+        if (page != null) pages[id] = page;
         // A waiting command needs the full page layout. Yield between pages
         // so pointer events can still pause decoding, without the idle delay.
         await _pauseOpening(
@@ -815,17 +824,32 @@ class _EditorScreenState extends State<EditorScreen>
       }
       if (!mounted) return;
     }
-    final full = await repo.finishNotebookOpening(opening, _openingPages);
+    final full = await repo.finishNotebookOpening(opening, pages);
     while (mounted && !_openingCanRead) {
       await _pauseOpening(const Duration(milliseconds: 50));
     }
     if (!mounted) return;
     editor.completeOpening(full);
+    _openingPages = null;
     if (_openingDirty) {
       _openingDirty = false;
     }
     if (_openingError != null) {
       setState(() => _openingError = null);
+    }
+  }
+
+  Iterable<String> _openingPageOrder(NotebookOpening opening) sync* {
+    final ids = opening.entry.pageIds;
+    final target = ids.indexOf(opening.initialPageId);
+    yield ids[target];
+    for (
+      var distance = 1;
+      target - distance >= 0 || target + distance < ids.length;
+      distance++
+    ) {
+      if (target - distance >= 0) yield ids[target - distance];
+      if (target + distance < ids.length) yield ids[target + distance];
     }
   }
 
@@ -1258,6 +1282,7 @@ class _EditorScreenState extends State<EditorScreen>
     _positionTimer?.cancel();
     _openingWaitTimer?.cancel();
     _openingWait?.complete();
+    _openingPages = null;
     GestureBinding.instance.pointerRouter.removeGlobalRoute(_openingPointer);
     HardwareKeyboard.instance.removeHandler(_openingKey);
     FocusManager.instance.removeEarlyKeyEventHandler(_escape);
@@ -3389,7 +3414,13 @@ class _EditorScreenState extends State<EditorScreen>
               _commandSession?.anchor ?? _toolAnchors[_propertyTool],
           propertiesMaxWidth: notePanelWidth(
             context,
-            _commandSession == null ? 340 : 680,
+            _commandSession == null
+                ? (LibraryControls.phone(context) &&
+                          (_propertyTool == InputTool.lasso ||
+                              _propertyTool == InputTool.move)
+                      ? 300
+                      : 340)
+                : 680,
           ),
           propertiesMaxHeight: _commandSession == null
               ? (_propertyTool == InputTool.pen && _recentBrushColors.isNotEmpty
@@ -3403,7 +3434,9 @@ class _EditorScreenState extends State<EditorScreen>
           position: _toolbarPosition,
           dock: settings['toolbarDock'] as String? ?? 'top',
           compact: settings['compactToolbar'] != false,
-          scale: MediaQuery.sizeOf(context).shortestSide < 600 ? 2 / 3 : 1,
+          scale: LibraryControls.phone(context)
+              ? 1
+              : (MediaQuery.sizeOf(context).shortestSide < 600 ? 2 / 3 : 1),
           reversed: settings['leftHanded'] == true,
           onPlacementChanged: (value) => _saveLayout({
             'toolbarX': value.position.dx,
@@ -3524,6 +3557,7 @@ class _EditorScreenState extends State<EditorScreen>
             ToolButton(
               compact: true,
               icon: LucideIcons.ellipsis,
+              key: const ValueKey('toolbar-more'),
               label: '更多工具',
               onPressed: _showTools,
             ),
@@ -3836,8 +3870,16 @@ class _EditorScreenState extends State<EditorScreen>
     );
   }
 
-  Widget _editorBody(Widget body) =>
-      _workspace == null ? _EditorScaffold(body: body) : body;
+  Widget _editorBody(Widget body) {
+    final paper = Color(paperDisplayColor(editor.page.background));
+    return NoteGlassBackdrop(
+      color: paper,
+      child: noteStatusBar(
+        ThemeData.estimateBrightnessForColor(paper),
+        _workspace == null ? _EditorScaffold(body: body) : body,
+      ),
+    );
+  }
 
   Animation<double> get _chrome =>
       _workspace?.chrome ?? kAlwaysCompleteAnimation;
@@ -3922,230 +3964,222 @@ class _EditorScreenState extends State<EditorScreen>
         child: child!,
       ),
       // Updating the exit guard must not rebuild the retained canvas.
-      child: NoteGlassBackdrop(
-        color: Color(paperDisplayColor(editor.page.background)),
-        child: _editorBody(
-          Focus(
-            focusNode: _editorFocus,
-            autofocus: _activePane,
-            onKeyEvent: _key,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                _documentArea(
-                  Stack(
-                    key: _overlayKey,
-                    fit: StackFit.expand,
-                    children: [
-                      Positioned.fill(
-                        child: MetaData(
-                          metaData: 'external-drop-canvas',
-                          child: _canvasDragSource(
-                            NoteCanvas(
-                              key: canvasKey,
-                              canSeparateInk: _inkOutsideGlass,
-                              magnifierObstacles: () => [
-                                ?_popoverToolbar,
-                                ?_bounds(_selectionSurfaceKey),
-                                ?_bounds(_entryBackSurfaceKey),
-                              ],
-                              transparentBackdrop:
-                                  _workspace != null &&
-                                  repo.settings[editorWindowBackgroundSettingKey]
-                                      is String,
-                              controlOpacity: _chrome,
-                              beforeInput: _beforeInput,
-                              editor: editor,
-                              media: media,
-                              viewport: viewport,
-                              coordinator: coordinator,
-                              brush: brush,
-                              settings: settings,
-                              recognizer: recognizer,
-                              searchHit: _searchHit,
-                            ),
+      child: _editorBody(
+        Focus(
+          focusNode: _editorFocus,
+          autofocus: _activePane,
+          onKeyEvent: _key,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _documentArea(
+                Stack(
+                  key: _overlayKey,
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned.fill(
+                      child: MetaData(
+                        metaData: 'external-drop-canvas',
+                        child: _canvasDragSource(
+                          NoteCanvas(
+                            key: canvasKey,
+                            canSeparateInk: _inkOutsideGlass,
+                            magnifierObstacles: () => [
+                              ?_popoverToolbar,
+                              ?_bounds(_selectionSurfaceKey),
+                              ?_bounds(_entryBackSurfaceKey),
+                            ],
+                            transparentBackdrop:
+                                _workspace != null &&
+                                repo.settings[editorWindowBackgroundSettingKey]
+                                    is String,
+                            controlOpacity: _chrome,
+                            beforeInput: _beforeInput,
+                            editor: editor,
+                            media: media,
+                            viewport: viewport,
+                            coordinator: coordinator,
+                            brush: brush,
+                            settings: settings,
+                            recognizer: recognizer,
+                            searchHit: _searchHit,
                           ),
                         ),
-                      ),
-                      if (_activePane)
-                        Positioned.fill(
-                          child: FadeTransition(
-                            opacity: _chrome,
-                            child: IgnorePointer(
-                              ignoring: !editor.hasSelection,
-                              child: NotePresence(
-                                visible: editor.hasSelection,
-                                onDismissed: () {
-                                  _selectionExitAnchor = null;
-                                  _selectionExitObjects = const [];
-                                },
-                                child: AnimatedBuilder(
-                                  animation: viewport,
-                                  builder: (_, _) => _selectionMenu(),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                if (_activePane && _workspace != null)
-                  Positioned.fill(child: _workspace.divider()),
-                if (_activePane)
-                  Positioned.fill(
-                    child: FadeTransition(
-                      key: const ValueKey('editor-controls-fade'),
-                      opacity: _chrome,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          SafeArea(
-                            child: Stack(
-                              key: _safeOverlayKey,
-                              children: [
-                                _tabletEntryBack(),
-                                _avoidToolbarForEditorError(
-                                  child: NoteContentTransition(
-                                    key: _entryBackStatusKey,
-                                    duration: const Duration(milliseconds: 180),
-                                    reverseDuration: const Duration(
-                                      milliseconds: 120,
-                                    ),
-                                    curve: Curves.easeOutCubic,
-                                    child:
-                                        saveError == null &&
-                                            _openingError == null
-                                        ? (_searchHit == null
-                                              ? const SizedBox.shrink()
-                                              : _searchNavigation())
-                                        : _panel(
-                                            Material(
-                                              color: Colors.transparent,
-                                              child: Padding(
-                                                padding: const EdgeInsets.all(
-                                                  12,
-                                                ),
-                                                child: _editorErrorContent(),
-                                              ),
-                                            ),
-                                          ),
-                                  ),
-                                ),
-                                Positioned.fill(
-                                  child: ValueListenableBuilder<bool>(
-                                    valueListenable: _workspaceWarm,
-                                    builder: (_, _, _) => _utilityPanels(),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          // The toolbar uses the whole editor, including system insets.
-                          _primaryToolbar(),
-                          Positioned.fill(
-                            child: AbsorbPointer(
-                              absorbing: _settingsBusy,
-                              child: NotePresence(
-                                visible: _settingsBusy,
-                                child: const ColoredBox(
-                                  color: Color(0x22000000),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Positioned.fill(
-                            key: const ValueKey('settings-panel-container'),
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: ValueListenableBuilder<bool>(
-                                valueListenable: _settingsWarm,
-                                builder: (_, warm, child) =>
-                                    _EditorSettingsDrawer(
-                                      visible: _settingsVisible,
-                                      prebuilt: warm,
-                                      child: child!,
-                                    ),
-                                child: SizedBox(
-                                  key: const ValueKey('editor-settings-panel'),
-                                  width: math.min(
-                                    settingsContentMaxWidth,
-                                    math.max(
-                                      0,
-                                      MediaQuery.sizeOf(context).width - 48,
-                                    ),
-                                  ),
-                                  height: double.infinity,
-                                  child: TapRegion(
-                                    groupId: _settingsVisibility,
-                                    onTapOutside: (_) {
-                                      if (_settingsVisible &&
-                                          !_settingsBusy &&
-                                          ModalRoute.isCurrentOf(context) !=
-                                              false) {
-                                        _closeSettings();
-                                      }
-                                    },
-                                    child: NoteGlassSurface(
-                                      backgroundBlurSigma: 60,
-                                      borderRadius: const BorderRadius.only(
-                                        topRight: Radius.circular(24),
-                                        bottomRight: Radius.circular(24),
-                                      ),
-                                      child: _settingsContent(),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Positioned.fill(
-                            child: AbsorbPointer(
-                              absorbing: _busyValue,
-                              child: NotePresence(
-                                visible: _busyValue,
-                                child: ColoredBox(
-                                  color: const Color(0x66000000),
-                                  child: Center(
-                                    child: NoteGlassSurface(
-                                      radius: 14,
-                                      child: Padding(
-                                        padding: const EdgeInsets.all(28),
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            CircularProgressIndicator(
-                                              value: progress > 0
-                                                  ? progress
-                                                  : null,
-                                            ),
-                                            const SizedBox(height: 12),
-                                            const Text('整理中…'),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Positioned.fill(
-                            child: ToolSwitchNotice(
-                              icon: _toolSwitchTool == null
-                                  ? null
-                                  : toolIcons[_toolSwitchTool],
-                              label: _toolSwitchTool == null
-                                  ? ''
-                                  : toolLabels[_toolSwitchTool]!,
-                            ),
-                          ),
-                        ],
                       ),
                     ),
+                    if (_activePane)
+                      Positioned.fill(
+                        child: FadeTransition(
+                          opacity: _chrome,
+                          child: IgnorePointer(
+                            ignoring: !editor.hasSelection,
+                            child: NotePresence(
+                              visible: editor.hasSelection,
+                              onDismissed: () {
+                                _selectionExitAnchor = null;
+                                _selectionExitObjects = const [];
+                              },
+                              child: AnimatedBuilder(
+                                animation: viewport,
+                                builder: (_, _) => _selectionMenu(),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (_activePane && _workspace != null)
+                Positioned.fill(child: _workspace.divider()),
+              if (_activePane)
+                Positioned.fill(
+                  child: FadeTransition(
+                    key: const ValueKey('editor-controls-fade'),
+                    opacity: _chrome,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        SafeArea(
+                          child: Stack(
+                            key: _safeOverlayKey,
+                            children: [
+                              _tabletEntryBack(),
+                              _avoidToolbarForEditorError(
+                                child: NoteContentTransition(
+                                  key: _entryBackStatusKey,
+                                  duration: const Duration(milliseconds: 180),
+                                  reverseDuration: const Duration(
+                                    milliseconds: 120,
+                                  ),
+                                  curve: Curves.easeOutCubic,
+                                  child:
+                                      saveError == null && _openingError == null
+                                      ? (_searchHit == null
+                                            ? const SizedBox.shrink()
+                                            : _searchNavigation())
+                                      : _panel(
+                                          Material(
+                                            color: Colors.transparent,
+                                            child: Padding(
+                                              padding: const EdgeInsets.all(12),
+                                              child: _editorErrorContent(),
+                                            ),
+                                          ),
+                                        ),
+                                ),
+                              ),
+                              Positioned.fill(
+                                child: ValueListenableBuilder<bool>(
+                                  valueListenable: _workspaceWarm,
+                                  builder: (_, _, _) => _utilityPanels(),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        // The toolbar uses the whole editor, including system insets.
+                        _primaryToolbar(),
+                        Positioned.fill(
+                          child: AbsorbPointer(
+                            absorbing: _settingsBusy,
+                            child: NotePresence(
+                              visible: _settingsBusy,
+                              child: const ColoredBox(color: Color(0x22000000)),
+                            ),
+                          ),
+                        ),
+                        Positioned.fill(
+                          key: const ValueKey('settings-panel-container'),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: ValueListenableBuilder<bool>(
+                              valueListenable: _settingsWarm,
+                              builder: (_, warm, child) =>
+                                  _EditorSettingsDrawer(
+                                    visible: _settingsVisible,
+                                    prebuilt: warm,
+                                    child: child!,
+                                  ),
+                              child: SizedBox(
+                                key: const ValueKey('editor-settings-panel'),
+                                width: math.min(
+                                  settingsContentMaxWidth,
+                                  math.max(
+                                    0,
+                                    MediaQuery.sizeOf(context).width - 48,
+                                  ),
+                                ),
+                                height: double.infinity,
+                                child: TapRegion(
+                                  groupId: _settingsVisibility,
+                                  onTapOutside: (_) {
+                                    if (_settingsVisible &&
+                                        !_settingsBusy &&
+                                        ModalRoute.isCurrentOf(context) !=
+                                            false) {
+                                      _closeSettings();
+                                    }
+                                  },
+                                  child: NoteGlassSurface(
+                                    backgroundBlurSigma: 60,
+                                    borderRadius: const BorderRadius.only(
+                                      topRight: Radius.circular(24),
+                                      bottomRight: Radius.circular(24),
+                                    ),
+                                    child: _settingsContent(),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned.fill(
+                          child: AbsorbPointer(
+                            absorbing: _busyValue,
+                            child: NotePresence(
+                              visible: _busyValue,
+                              child: ColoredBox(
+                                color: const Color(0x66000000),
+                                child: Center(
+                                  child: NoteGlassSurface(
+                                    radius: 14,
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(28),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          CircularProgressIndicator(
+                                            value: progress > 0
+                                                ? progress
+                                                : null,
+                                          ),
+                                          const SizedBox(height: 12),
+                                          const Text('整理中…'),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned.fill(
+                          child: ToolSwitchNotice(
+                            icon: _toolSwitchTool == null
+                                ? null
+                                : toolIcons[_toolSwitchTool],
+                            label: _toolSwitchTool == null
+                                ? ''
+                                : toolLabels[_toolSwitchTool]!,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-              ],
-            ),
+                ),
+            ],
           ),
         ),
       ),
@@ -4586,6 +4620,7 @@ class _EditorScreenState extends State<EditorScreen>
     children: [
       SettingChoice<PaperStyleScope>(
         label: '应用到',
+        currentValue: _paperScope,
         valueLabel: switch (_paperScope) {
           PaperStyleScope.currentPage => '本页',
           PaperStyleScope.allPages => '整本',
@@ -4602,6 +4637,7 @@ class _EditorScreenState extends State<EditorScreen>
       if (_paperScope != PaperStyleScope.newPages) ...[
         SettingChoice<String>(
           label: '图片背景',
+          isChoice: false,
           valueLabel: editor.page.background.kind == BackgroundKind.image
               ? '更换'
               : '选择',
@@ -4648,6 +4684,7 @@ class _EditorScreenState extends State<EditorScreen>
     return SettingChoice<bool>(
       key: ValueKey(pdf ? 'pdf-theme-choice' : 'markdown-theme-choice'),
       label: pdf ? 'PDF 亮暗' : '文稿亮暗',
+      isChoice: false,
       valueLabel: pdf
           ? (bg.pdfBrightnessInverted ? '反转' : '原样')
           : (dark ? '暗色' : '亮色'),

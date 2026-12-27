@@ -240,8 +240,14 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     if (host != null && viewId != 0) {
       widget.initial.repository.addListener(_updateCaption);
     }
-    pencil.initialize().then((_) {
-      if (mounted) setState(() {});
+    final previousCapabilities = pencil.capabilities;
+    pencil.initialize().then((capabilities) {
+      // Unsupported platforms return the same default capabilities. Avoid
+      // rebuilding every editor during entrance for that unchanged result.
+      if (mounted &&
+          !_samePencilCapabilities(previousCapabilities, capabilities)) {
+        setState(() {});
+      }
     });
   }
 

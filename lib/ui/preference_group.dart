@@ -60,12 +60,25 @@ class PreferenceGroup extends StatelessWidget {
   Widget build(BuildContext context) {
     final foreground = NoteGlassSurface.foregroundOf(context);
     final accent = NoteGlassSurface.accentOf(context);
-    final divider = Divider(
+    // All dimensions are fixed for this group. Keep Divider's same border
+    // and theme radius without its Center/Container layout wrappers.
+    final divider = SizedBox(
+      width: double.infinity,
       height: 9,
-      thickness: 0.75,
-      indent: 16,
-      endIndent: 16,
-      color: foreground.withValues(alpha: .08),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4.125),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: DividerTheme.of(context).radius,
+            border: Border(
+              bottom: BorderSide(
+                color: foreground.withValues(alpha: .08),
+                width: 0.75,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
     final rows = Column(
       children: [

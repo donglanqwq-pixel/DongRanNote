@@ -13,7 +13,10 @@ import 'package:lightweight_notes/ui/floating_toolbar.dart';
 import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/toolbar_geometry.dart';
 
-const _out = 'artifacts/reports/verification/toolbar-motion-grid-latest';
+const _out = String.fromEnvironment(
+  'NOTE_RENDER_DIR',
+  defaultValue: 'artifacts/reports/verification/toolbar-motion-grid-latest',
+);
 Finder _key(String key) => find.byKey(ValueKey(key));
 
 void main() {
@@ -103,8 +106,19 @@ void main() {
         await tester.pumpAndSettle();
         final records = <Map<String, Object?>>[];
         final prefix = '${width.toInt()}-${dark ? 'dark' : 'light'}';
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            final file = File('$_out/$prefix-frames.json');
+            await file.parent.create(recursive: true);
+            await file.writeAsString(
+              const JsonEncoder.withIndent('  ').convert(records),
+            );
+          });
+        });
         final grip = _key('toolbar-drag-handle');
         final surface = _key('floating-toolbar');
+        Rect? previousSurface;
+        var previousNotifications = notifications;
         List<double> rect(Rect r) => [r.left, r.top, r.width, r.height];
         List<double> point(Offset p) => [p.dx, p.dy];
         double orientation() {
@@ -136,11 +150,6 @@ void main() {
           final local = geometry.boundsIn(
             root.currentContext!.findRenderObject()! as RenderBox,
           )!;
-          expect(local, rectMoreOrLessEquals(bounds));
-          expect(bounds.left, greaterThanOrEqualTo(8 - .01));
-          expect(bounds.right, lessThanOrEqualTo(width - 8 + .01));
-          expect(bounds.top, greaterThanOrEqualTo(8 - .01));
-          expect(bounds.bottom, lessThanOrEqualTo(836 + .01));
           final secondary = _key('toolbar-secondary-actions');
           final opacity = secondaryProgress();
           final axis = orientation();
@@ -178,6 +187,20 @@ void main() {
                   ],
             'notifications': notifications,
           });
+          expect(local, rectMoreOrLessEquals(bounds));
+          expect(bounds.left, greaterThanOrEqualTo(8 - .01));
+          expect(bounds.right, lessThanOrEqualTo(width - 8 + .01));
+          expect(bounds.top, greaterThanOrEqualTo(8 - .01));
+          expect(bounds.bottom, lessThanOrEqualTo(836 + .01));
+          if (previousSurface != null && previousSurface != bounds) {
+            expect(
+              notifications,
+              greaterThan(previousNotifications),
+              reason: '$phase at ${ms}ms changed the presented surface',
+            );
+          }
+          previousSurface = bounds;
+          previousNotifications = notifications;
           expect(tester.takeException(), isNull);
         }
 
@@ -219,6 +242,19 @@ void main() {
               await shot(phase, frame * 16);
             }
           }
+        }
+
+        Future<void> settleFrames(String phase) async {
+          await tester.pump();
+          record(phase, 0);
+          var ms = 0;
+          while (tester.binding.hasScheduledFrame) {
+            expect(ms, lessThan(2000), reason: '$phase did not settle');
+            await tester.pump(const Duration(milliseconds: 16));
+            ms += 16;
+            record(phase, ms);
+          }
+          await shot(phase, ms);
         }
 
         record('initial', 0);
@@ -267,15 +303,13 @@ void main() {
         await frames('bottom-left');
         // Reverse during the contraction, then reverse again while controls are retired.
         await drag.moveTo(Offset(width - 60, 270));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 48));
+        await frames('fast-reverse-lead', count: 3);
         await drag.moveTo(side);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 32));
+        await frames('fast-reverse-return', count: 2);
         await drag.moveTo(Offset(width - 60, 270));
         await frames('fast-reverse');
         await drag.up();
-        await tester.pumpAndSettle();
+        await settleFrames('fast-reverse-release');
         expect(saved.single.dock, 'right');
         expect(presses, 0);
         final origin = tester.getCenter(grip).dy;
@@ -310,7 +344,7 @@ void main() {
         // still dragging. On a phone this also passes the nearest side edge.
         final continuous = await tester.startGesture(tester.getCenter(grip));
         await continuous.moveTo(Offset(width / 2, 90));
-        await tester.pumpAndSettle();
+        await settleFrames('continuous-start');
         for (var frame = 0; frame <= 42; frame++) {
           final pointer = Offset(width / 2, 90 + frame * 15.0);
           await continuous.moveTo(pointer);
@@ -327,8 +361,7 @@ void main() {
           }
           if ((actual.dy - pointer.dy).abs() > .01) {
             expect(
-              (bounds.top - 8).abs() < .01 ||
-                  (bounds.bottom - 836).abs() < .01,
+              (bounds.top - 8).abs() < .01 || (bounds.bottom - 836).abs() < .01,
               isTrue,
             );
           }
@@ -337,15 +370,9 @@ void main() {
           }
         }
         await continuous.up();
-        await tester.pumpAndSettle();
+        await settleFrames('continuous-release');
         expect(saved.last.dock, 'bottom');
         expect(tester.takeException(), isNull);
-        final f = File('$_out/$prefix-frames.json');
-        await tester.runAsync(
-          () async => f.writeAsString(
-            const JsonEncoder.withIndent('  ').convert(records),
-          ),
-        );
         await tester.pumpWidget(const SizedBox());
         await tester.pumpAndSettle();
         geometry.dispose();

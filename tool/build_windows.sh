@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Historical Electron build only. Current native Windows releases use
+# PowerShell 7: ./tool/build_windows.ps1 (see docs/BUILDING.md).
 # Build the local Electron wrapper around an already-completed Flutter Web
 # release. Does not invoke Flutter, publish artifacts, or require Wine.
+printf '%s\n' '历史 Electron 构建入口；当前原生 Windows 版请使用 PowerShell 7 运行 ./tool/build_windows.ps1，详见 docs/BUILDING.md。' >&2
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 web_input="${WEB_BUILD_DIR:-$project_root/build/web}"
 cd "$project_root/desktop"

@@ -55,7 +55,7 @@ InputDecoration _glassInput({String? label, String? hint}) =>
 Widget _menuValue(String value) => Row(
   mainAxisSize: MainAxisSize.min,
   children: [
-    Flexible(child: Text(value, overflow: TextOverflow.ellipsis)),
+    Flexible(child: Text(value)),
     const SizedBox(width: 4),
     const Icon(LucideIcons.chevronDown, size: 18),
   ],
@@ -238,6 +238,13 @@ class _TextDialogState extends State<_TextDialog> {
                     ),
                     child: NoteMenuButton<String>(
                       tooltip: '字体',
+                      isChoice: true,
+                      currentValue: switch (draft.family) {
+                        noteSansFont => 'sans-serif',
+                        noteSerifFont => 'serif',
+                        noteMonoFont => 'monospace',
+                        _ => draft.family,
+                      },
                       child: _menuValue(fontLabel),
                       itemBuilder: (_) => [
                         const PopupMenuItem(
@@ -259,10 +266,7 @@ class _TextDialogState extends State<_TextDialog> {
                         ].contains(draft.family))
                           PopupMenuItem(
                             value: draft.family,
-                            child: Text(
-                              '${draft.family}（可用时）',
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            child: Text('${draft.family}（可用时）'),
                           ),
                       ],
                       onSelected: (v) => _change(() => draft.family = v),
@@ -304,6 +308,8 @@ class _TextDialogState extends State<_TextDialog> {
                   ),
                   NoteMenuButton<String>(
                     tooltip: '文字对齐',
+                    isChoice: true,
+                    currentValue: draft.align,
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -484,6 +490,7 @@ Future<NoteObject?> showPropertiesDialog(
               ),
               SettingChoice<ShapeKind>(
                 label: '图形类型',
+                currentValue: next.shape,
                 valueLabel: shapeNames[next.shape]!,
                 padding: EdgeInsets.zero,
                 itemBuilder: (_) => [
@@ -1239,6 +1246,7 @@ class _ExportDialogState extends State<_ExportDialog> {
               const SizedBox(height: 14),
               SettingChoice<PaperTheme>(
                 label: '纸张主题',
+                currentValue: paperTheme,
                 padding: EdgeInsets.zero,
                 valueLabel: switch (paperTheme) {
                   PaperTheme.original => '跟随笔记',
@@ -1273,6 +1281,7 @@ class _ExportDialogState extends State<_ExportDialog> {
                 ),
               SettingChoice<String>(
                 label: '导出范围',
+                currentValue: range,
                 valueLabel: rangeLabel,
                 padding: EdgeInsets.zero,
                 itemBuilder: (_) => [
@@ -1312,6 +1321,7 @@ class _ExportDialogState extends State<_ExportDialog> {
               ),
               SettingChoice<double>(
                 label: '图像分辨率',
+                currentValue: scale,
                 valueLabel: scaleLabel,
                 padding: EdgeInsets.zero,
                 itemBuilder: (_) => [

@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/ink.dart';
 import 'package:lightweight_notes/core/models.dart';
 
+import 'support/ink_pixels.dart';
+
 const output = 'artifacts/reports/verification/pencil-refinement';
 
 NoteObject stroke(int version, int shape) => NoteObject(
@@ -39,6 +41,9 @@ Future<Uint8List> render(
   Rect view, {
   bool local = false,
   bool cooperative = false,
+  bool live = false,
+  Duration workBudget = const Duration(milliseconds: 2),
+  void Function(int)? onWorkSlice,
   Rect? materialViewport,
   double viewportPadding = 2,
   double scale = 1,
@@ -51,10 +56,18 @@ Future<Uint8List> render(
     ..scale(scale)
     ..translate(-view.left, -view.top)
     ..clipRect(view);
-  if (cooperative) {
+  if (live) {
+    final builder = InkOutlineBuilder(object.brushPreset);
+    for (final point in object.points) {
+      builder.add(point);
+    }
+    paintInkOutline(canvas, builder, builder.brush);
+  } else if (cooperative) {
     await paintInkCooperatively(
       canvas,
       object,
+      workBudget: workBudget,
+      onWorkSlice: onWorkSlice,
       viewport: local ? materialViewport ?? view : null,
       viewportPadding: viewportPadding,
       geometryCache: geometryCache,
@@ -567,6 +580,61 @@ void main() {
     recorder.endRecording().dispose();
     cache.dispose();
   });
+
+  test(
+    'viewport can interrupt plain ink and historical grain between slices',
+    () async {
+      const view = Rect.fromLTWH(0, 0, 600, 160);
+      for (final kind in [
+        BrushKind.ballpoint,
+        BrushKind.fountain,
+        BrushKind.highlighter,
+        BrushKind.pencil,
+      ]) {
+        final base = stroke(1, 1);
+        final object = base.copyWith(
+          brush: kind,
+          points: [...base.points, base.points.last],
+        );
+        final slices = <int>[];
+        final pixels = await render(
+          object,
+          view,
+          local: true,
+          cooperative: true,
+          workBudget: Duration.zero,
+          onWorkSlice: slices.add,
+        );
+        expect(slices.length, greaterThan(1), reason: kind.name);
+        expect(pixels, orderedEquals(await render(object, view, local: true)));
+      }
+    },
+  );
+
+  test(
+    'recorded strokes build the same final tip as live pointer input',
+    () async {
+      const view = Rect.fromLTWH(0, 0, 600, 160);
+      final base = stroke(currentInkVersion, 1);
+      for (final kind in BrushKind.values) {
+        for (final count in [1, 2, base.points.length]) {
+          final object = base.copyWith(
+            brush: kind,
+            points: [...base.points.take(count), base.points[count - 1]],
+          );
+          final live = await render(object, view, live: true);
+          for (final cooperative in [false, true]) {
+            final recorded = await render(
+              object,
+              view,
+              cooperative: cooperative,
+            );
+            expectSameRgba(recorded, live, '$kind / $count / $cooperative');
+          }
+        }
+      }
+    },
+  );
 
   test('normal cooperative work reports synchronous slices', () async {
     final recorder = PictureRecorder();

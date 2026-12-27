@@ -353,4 +353,122 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+  testWidgets(
+    'retained native session starts and ends once after source disposal; export stays lazy',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final calls = <MethodCall>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(NativeDragRegistry.channel, (
+        call,
+      ) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          NativeDragRegistry.channel,
+          null,
+        ),
+      );
+      var starts = 0, ends = 0, reads = 0;
+      final bytes = Uint8List.fromList([1, 2, 3]);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NativeDragSource(
+            filename: 'original.dlnote',
+            prepareFile: () async {
+              reads++;
+              return bytes;
+            },
+            onStarted: (_) => starts++,
+            onEnded: () => ends++,
+            localTarget: (_, _, _) => true,
+            child: const SizedBox.expand(),
+          ),
+        ),
+      );
+      final press = await tester.startGesture(const Offset(200, 200));
+      await tester.pump();
+      final id = (calls.single.arguments as Map)['id'] as String;
+      NativeDragRegistry.retain(id);
+      NativeDragRegistry.started(id);
+      NativeDragRegistry.started(id);
+      expect(starts, 1);
+      expect(reads, 0);
+      await tester.pumpWidget(const SizedBox());
+      expect(ends, 0);
+      expect(NativeDragRegistry.target(id, Offset.zero, false), true);
+      expect(await NativeDragRegistry.prepare(id), same(bytes));
+      expect(reads, 1);
+      NativeDragRegistry.ended(id);
+      NativeDragRegistry.ended(id);
+      expect(ends, 1);
+      expect(NativeDragRegistry.target(id, Offset.zero, true), false);
+      NativeDragRegistry.started(id);
+      expect(starts, 1);
+      NativeDragRegistry.release(id);
+      await press.up();
+    },
+  );
+  testWidgets(
+    'native session accepts one commit but keeps rejected drops retryable',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final calls = <MethodCall>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(NativeDragRegistry.channel, (
+        call,
+      ) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          NativeDragRegistry.channel,
+          null,
+        ),
+      );
+      var accepts = false, commits = 0, starts = 0, ends = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NativeDragSource(
+            filename: 'single.dlnote',
+            prepareFile: () async => Uint8List.fromList([1]),
+            onStarted: (_) => starts++,
+            onEnded: () => ends++,
+            localTarget: (_, point, commit) {
+              if (commit && accepts) commits++;
+              return accepts && point != null;
+            },
+            child: const SizedBox.expand(),
+          ),
+        ),
+      );
+      final press = await tester.startGesture(
+        const Offset(240, 240),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      final id = (calls.single.arguments as Map)['id'] as String;
+      NativeDragRegistry.retain(id);
+      NativeDragRegistry.started(id);
+      expect(NativeDragRegistry.target(id, Offset.zero, true), false);
+      accepts = true;
+      expect(NativeDragRegistry.target(id, null, false), false);
+      expect(NativeDragRegistry.target(id, Offset.zero, false), true);
+      expect(NativeDragRegistry.target(id, Offset.zero, true), true);
+      expect(NativeDragRegistry.target(id, Offset.zero, true), false);
+      expect(commits, 1);
+      expect(starts, 1);
+      NativeDragRegistry.ended(id);
+      NativeDragRegistry.ended(id);
+      expect(ends, 1);
+      NativeDragRegistry.release(id);
+      await press.up();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

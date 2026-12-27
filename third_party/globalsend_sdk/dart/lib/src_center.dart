@@ -356,6 +356,13 @@ extension GlobalSendCenter on GlobalSendNative {
   bool get supportsCenterDirectory =>
       abiVersion >= 0x00010002 && featureBits & (8 | 1024) == (8 | 1024);
 
+  /// Both local symbols exist; center support is checked on the actual call.
+  /// Older centers may still return NOT_SUPPORTED. No eager lookup on startup.
+  bool get supportsCenterSyncPause =>
+      supportsCenterDirectory &&
+      _library.providesSymbol('gs_center_set_sync_paused') &&
+      _library.providesSymbol('gs_center_sync_pause_remaining');
+
   bool get supportsRankedCenterDirectory =>
       abiVersion >= 0x00010057 && supportsCenterDirectory;
   bool get supportsRankedFileDeviceDirectory =>
@@ -647,7 +654,11 @@ extension GlobalSendCenter on GlobalSendNative {
       }
       if (status != 0) throw NativeCenterException(status, 0, -1);
       try {
-        return NativeCenterClient._(api, output.value);
+        return NativeCenterClient._(
+          api,
+          output.value,
+          '${options.origin}${options.prefix}',
+        );
       } catch (_) {
         api.close(output.value);
         rethrow;
@@ -681,13 +692,28 @@ final class NativeApplicationAuthorization {
   void cancel() {
     _complete(2);
   }
+
+  /// Forget local verification material after expiry or a failed cancellation.
+  /// This does not claim the center processed a cancellation.
+  void discard() {
+    _closed = true;
+    _verifier.fillRange(0, _verifier.length, 0);
+  }
 }
 
 /// Explicitly owned, process-local handle. Keep one host owner and wait for
 /// any borrowed work before closing. The native core owns network I/O and
 /// credential persistence; the host decides when to run it.
 final class NativeCenterClient {
-  NativeCenterClient._(this._api, this._handle);
+  NativeCenterClient._(
+    this._api,
+    this._handle, [
+    this.applicationAuthorizationBase,
+  ]);
+
+  /// Original HTTPS origin + scoped prefix for this owner. JNI tickets do
+  /// not carry a Dart copy; that host supplies its own matching base URI.
+  final String? applicationAuthorizationBase;
   final _CenterApi _api;
   final int _handle;
 
@@ -741,8 +767,13 @@ final class NativeCenterClient {
           .encode(List.generate(32, (_) => random.nextInt(256)))
           .replaceAll('=', ''),
     );
-    final id = _authorization(0, name, platform, verifier);
-    return NativeApplicationAuthorization._(this, id, verifier);
+    try {
+      final id = _authorization(0, name, platform, verifier);
+      return NativeApplicationAuthorization._(this, id, verifier);
+    } catch (_) {
+      verifier.fillRange(0, verifier.length, 0);
+      rethrow;
+    }
   }
 
   String _authorization(

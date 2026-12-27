@@ -35,6 +35,7 @@ class _Share extends SharePlatform {
 
 class _ScreenshotPicker extends FilePicker {
   String? path;
+  Uint8List? savedBytes;
   @override
   Future<String?> saveFile({
     String? dialogTitle,
@@ -44,7 +45,10 @@ class _ScreenshotPicker extends FilePicker {
     List<String>? allowedExtensions,
     Uint8List? bytes,
     bool lockParentWindow = false,
-  }) async => path;
+  }) async {
+    savedBytes = bytes;
+    return path;
+  }
 }
 
 Future<ui.Image> _image([int width = 800, int height = 600]) async {
@@ -235,11 +239,12 @@ void main() {
     final image = (await tester.runAsync(_image))!;
     addTearDown(image.dispose);
     const channel = MethodChannel('lightweight_notes/files');
-    var fail = true;
+    var attempts = 0;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
       _,
     ) async {
-      if (fail) throw PlatformException(code: 'clipboard_busy');
+      if (++attempts == 1) throw MissingPluginException();
+      if (attempts == 2) throw PlatformException(code: 'clipboard_busy');
       return 'copy-revision';
     });
     addTearDown(
@@ -262,7 +267,11 @@ void main() {
     await copy();
     expect(find.byType(NoteScreenshotDialog), findsOneWidget);
     expect(_selection(tester), region);
-    fail = false;
+    expect(find.textContaining('当前版本无法写入系统剪贴板'), findsOneWidget);
+    expect(find.textContaining('MissingPluginException'), findsNothing);
+    await copy();
+    expect(_selection(tester), region);
+    expect(find.textContaining('系统未能写入剪贴板'), findsOneWidget);
     await copy();
     expect(find.byType(NoteScreenshotDialog), findsNothing);
   });
@@ -370,6 +379,31 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('411 dpi drags preserve exact physical pixel boundaries', (
+    tester,
+  ) async {
+    const dpr = 2.5687499046325684; // Android 411 / 160 as a float.
+    const size = Size(1080, 2376);
+    final image = (await tester.runAsync(() => _image(1080, 2376)))!;
+    addTearDown(image.dispose);
+    tester.view.devicePixelRatio = dpr;
+    tester.view.physicalSize = size;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(
+      MaterialApp(home: NoteScreenshotDialog(image: image)),
+    );
+    for (final rect in const [
+      Rect.fromLTRB(120, 380, 900, 1100),
+      Rect.fromLTRB(160, 420, 500, 700),
+    ]) {
+      await _draw(tester, rect.topLeft / dpr, rect.bottomRight / dpr);
+      expect(screenshotPixelRegion(image, _selection(tester)!), rect);
+      await tester.tap(find.byTooltip('重新框选'));
+      await tester.pumpAndSettle();
+    }
+  });
+
   testWidgets('PNG crops original physical pixels with outward rounding', (
     tester,
   ) async {
@@ -383,6 +417,27 @@ void main() {
       () => screenshotPixelRegion(source, const Rect.fromLTWH(2, 2, 1, 1)),
       throwsFormatException,
     );
+    expect(
+      screenshotPixelRegion(
+        source,
+        const Rect.fromLTRB(.4, .25, .40000000001, .5),
+      ),
+      const Rect.fromLTRB(4, 2, 5, 4),
+    );
+    expect(
+      screenshotPixelRegion(
+        source,
+        const Rect.fromLTRB(.399999, .25, .800001, .5),
+      ),
+      const Rect.fromLTRB(3, 2, 9, 4),
+    );
+    final full = await tester.runAsync(
+      () => prepareScreenshot(source, const Rect.fromLTRB(0, 0, 1, 1)),
+    );
+    final original = await tester.runAsync(
+      () => source.toByteData(format: ui.ImageByteFormat.png),
+    );
+    expect(full!.bytes, original!.buffer.asUint8List());
     final file = await tester.runAsync(
       () => prepareScreenshot(source, const Rect.fromLTWH(.4, .25, .4, .5)),
     );
@@ -533,6 +588,21 @@ void main() {
     ]) {
       expect(find.byIcon(icon), findsOneWidget);
     }
+    final picker = _ScreenshotPicker();
+    FilePicker.platform = picker;
+    addTearDown(() => FilePicker.platform = _ScreenshotPicker());
+    await tester.tap(find.byTooltip('保存文件'));
+    await tester.runAsync(
+      () async => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pumpAndSettle();
+    expect(picker.savedBytes, isNotEmpty);
+    sharePlatform.status = ShareResultStatus.dismissed;
+    await tester.tap(find.byTooltip('分享'));
+    await tester.pumpAndSettle();
+    final shared = sharePlatform.calls.single.files!.single;
+    expect(await tester.runAsync(shared.readAsBytes), picker.savedBytes);
+
     final pending = Completer<String>();
     final calls = <MethodCall>[];
     const channel = MethodChannel('lightweight_notes/files');
@@ -562,6 +632,7 @@ void main() {
       () => prepareScreenshot(image, _selection(tester)!),
     );
     expect(payload['png'], expected!.bytes);
+    expect(payload['png'], picker.savedBytes);
     for (final label in ['分享', '复制', '保存文件', '重新框选', '关闭截图']) {
       expect(
         tester

@@ -190,7 +190,7 @@ void main() {
       () => _probe(dll, directory.path, messages),
     );
     expect(result, {
-      'abi': 0x0001007c,
+      'abi': 0x00010086,
       'retryDidNotAppend': true,
       'staleRejected': true,
       'staleAbsent': true,

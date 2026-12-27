@@ -60,6 +60,7 @@ class NoteSyncOutbox {
     required this.store,
     required this.stagingDirectory,
     this.receivedFrom,
+    this.onPending,
     NoteSyncOutboundIndex? index,
   }) : _index = index ?? NoteSyncOutboundIndex(store);
   final NoteSyncOutboundIndex _index;
@@ -67,6 +68,9 @@ class NoteSyncOutbox {
   final NativeBatchStore store;
   final Directory stagingDirectory;
   final Iterable<String> Function(NativeDispatchTarget target)? receivedFrom;
+  // A manual iOS send can extend execution for an already accepted task.
+  // Keep the original batch and targets, without staging or admitting again.
+  final Future<void> Function(String, List<NativeDispatchTarget>)? onPending;
 
   /// Preserve an existing combined delivery across an upgrade. A content hold
   /// is only a hint to try the original whole-library submission: [submit]
@@ -84,8 +88,9 @@ class NoteSyncOutbox {
           route.service != 'syncBatch' ||
           route.instanceId != plan.instanceId ||
           route.groupId != plan.groupId ||
-          !route.targets.any((old) =>
-              plan.targets.any((target) => _sameTarget(old, target)))) {
+          !route.targets.any(
+            (old) => plan.targets.any((target) => _sameTarget(old, target)),
+          )) {
         continue;
       }
       final held = store.contentHold(
@@ -113,10 +118,62 @@ class NoteSyncOutbox {
     return parts;
   }
 
+  /// Plan each installation from its own confirmed revisions. Keep the full
+  /// history while admitting subsets so pre-upgrade combined tasks still match
+  /// their original payload and route after a cold reopen.
+  Stream<NoteSyncSubmission> submitByInstallation(
+    NoteLibraryPreparedOutgoing prepared,
+    NativeDispatchPlan plan, {
+    Future<void> Function(
+      String batchId,
+      int totalBytes,
+      List<NativeDispatchTarget> targets,
+    )?
+    beforeAdmission,
+  }) async* {
+    if (plan.targets.isEmpty) throw StateError('请先选择同步目标');
+    final history = _deliveryHistory(plan, prepared.headContentIds.values);
+    final metadata = prepared.revisionMetadata;
+    final groups = <String, List<NativeDispatchTarget>>{};
+    for (final target in plan.targets) {
+      // Only revisions present in the source can affect snapshot/delta choice.
+      // Other historical receipts must not split otherwise identical baselines.
+      final known = history.$1[target]!.where(metadata.containsKey).toList()
+        ..sort();
+      groups.putIfAbsent(jsonEncode(known), () => []).add(target);
+    }
+    for (final targets in groups.values) {
+      yield await _submit(
+        prepared,
+        _subset(plan, targets),
+        history: history,
+        beforeAdmission: beforeAdmission,
+        independent: true,
+      );
+    }
+  }
+
   Future<NoteSyncSubmission> submit(
     NoteLibraryPreparedOutgoing prepared,
     NativeDispatchPlan plan, {
     Future<void> Function(String batchId, int totalBytes)? beforeAdmission,
+  }) async {
+    return _submit(
+      prepared,
+      plan,
+      beforeAdmission: beforeAdmission == null
+          ? null
+          : (id, bytes, targets) => beforeAdmission(id, bytes),
+    );
+  }
+
+  Future<NoteSyncSubmission> _submit(
+    NoteLibraryPreparedOutgoing prepared,
+    NativeDispatchPlan plan, {
+    Future<void> Function(String, int, List<NativeDispatchTarget>)?
+    beforeAdmission,
+    (Map<NativeDispatchTarget, Set<String>>, List<_PendingDelivery>)? history,
+    bool independent = false,
   }) async {
     if (plan.targets.isEmpty) throw StateError('请先选择同步目标');
     final protection = sdk.supportsContentHolds
@@ -124,7 +181,7 @@ class NoteSyncOutbox {
         : null;
     final heads = prepared.headContentIds;
     protection?.heads({prepared.businessEpoch: heads});
-    final (proofs, pending) = _deliveryHistory(plan, heads.values);
+    final (proofs, pending) = history ?? _deliveryHistory(plan, heads.values);
     // A new recipient can need a full snapshot even if the other recipients
     // already have every head. Do not put those recipients back in the queue.
     final needed = plan.targets
@@ -159,15 +216,20 @@ class NoteSyncOutbox {
     }
     // Skip encoding a standalone transaction already queued for all these
     // installations. Never remove individual objects or infer a delta base.
-    if (message.transactions.length == 1 && beforeAdmission == null) {
+    if (message.transactions.length == 1 &&
+        (beforeAdmission == null || independent)) {
       final transaction = message.transactions.single.id;
       final missing = needed.toSet();
-      for (final (batch, _, recipients) in pending) {
-        if (_index.containsTransaction(
-          batch.batchId,
-          prepared.businessEpoch,
-          transaction,
-        )) {
+      for (final (batch, route, recipients) in pending) {
+        if (recipients.any(missing.contains) &&
+            _index.containsTransaction(
+              batch.batchId,
+              prepared.businessEpoch,
+              transaction,
+            )) {
+          if (onPending != null) {
+            await onPending!(batch.batchId, route.targets);
+          }
           missing.removeAll(recipients);
           if (missing.isEmpty) {
             return NoteSyncSubmission(message, null, 0);
@@ -175,7 +237,13 @@ class NoteSyncOutbox {
         }
       }
       if (missing.length != needed.length) {
-        return submit(prepared, _subset(plan, missing.toList()));
+        return _submit(
+          prepared,
+          _subset(plan, missing.toList()),
+          history: history,
+          independent: independent,
+          beforeAdmission: beforeAdmission,
+        );
       }
     }
     void remember(String id) {
@@ -202,9 +270,12 @@ class NoteSyncOutbox {
       if (cancelled.isEmpty) {
         // The SDK already owns this exact payload and route. A cold automatic
         // publish only needs to wake that task, not stage every attachment again.
-        if (beforeAdmission == null) {
+        if (beforeAdmission == null || independent) {
           for (final (batch, _, _) in pending) {
             if (batch.batchId == batchId) {
+              if (onPending != null) {
+                await onPending!(batchId, original.targets);
+              }
               remember(batchId);
               return NoteSyncSubmission(
                 message,
@@ -219,7 +290,7 @@ class NoteSyncOutbox {
       if (cancelled.length < original.targets.length) {
         // A new attempt belongs only to explicitly reselected, cancelled
         // routes. Never resubmit the other targets of the accepted batch.
-        return submit(
+        return _submit(
           prepared,
           _subset(
             plan,
@@ -231,6 +302,8 @@ class NoteSyncOutbox {
                 .toList(),
           ),
           beforeAdmission: beforeAdmission,
+          history: history,
+          independent: independent,
         );
       }
       // Cancelled SDK IDs stay cancelled. Reuse the first non-cancelled retry
@@ -263,15 +336,20 @@ class NoteSyncOutbox {
         }
         final id = ids[route]!;
         if (batch.batchId == id || batch.batchId.startsWith('$id:r')) {
+          if (onPending != null) {
+            await onPending!(batch.batchId, previous.targets);
+          }
           remaining.removeAll(recipients);
         }
       }
       if (remaining.isEmpty) return NoteSyncSubmission(message, null, 0);
       if (remaining.length != needed.length) {
-        return submit(
+        return _submit(
           prepared,
           _subset(plan, remaining.toList()),
           beforeAdmission: beforeAdmission,
+          history: history,
+          independent: independent,
         );
       }
     }
@@ -299,6 +377,7 @@ class NoteSyncOutbox {
           batchId,
           payload.length +
               attachments.fold<int>(0, (sum, a) => sum + a.byteLength),
+          List.unmodifiable(plan.targets),
         );
       }
       canRelease = false;
@@ -421,7 +500,8 @@ class NoteSyncOutbox {
       final ids = proof['revisionContentIds'];
       if ((proof['format'] == 'dongrannote.library-applied' ||
               proof['format'] == 'dongrannote.applied') &&
-          ids is List && ids.every((id) => id is String)) {
+          ids is List &&
+          ids.every((id) => id is String)) {
         return ids.cast<String>();
       }
     } on FormatException {

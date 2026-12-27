@@ -33,6 +33,40 @@ void request(
 );
 
 void main() {
+  testWidgets('a density bucket change does not invent off-page ink', (
+    t,
+  ) async {
+    final cache = InkRasterCache();
+    addTearDown(cache.dispose);
+    const size = ui.Size(40, 30);
+    void move(double density) => cache.requestVisible(
+      key: 'ink',
+      size: size,
+      pixelScale: density,
+      paperPixelScale: density,
+      viewport: const ui.Rect.fromLTWH(-10, -10, 80, 80),
+      settled: false,
+      draw: fill,
+    );
+
+    // Both edges are integral at rest but not at the first moving bucket.
+    request(cache, 'ink', 1.8);
+    await drain(t, cache);
+    expect(cache.covers('ink', ui.Offset.zero & size), isTrue);
+    move(1.8);
+    expect(cache.pendingCount, 0);
+    expect(cache.pixelScaleFor('ink'), 1.8);
+
+    // A real detail upgrade must still arrive before the fingers lift.
+    move(3);
+    expect(cache.pendingCount, greaterThan(0));
+    await drain(t, cache);
+    expect(cache.pixelScaleFor('ink'), greaterThan(1.8));
+    request(cache, 'ink', 3);
+    await drain(t, cache);
+    expect(cache.pixelScaleFor('ink'), 3);
+  });
+
   testWidgets('pan margin refills before current pixels become uncovered', (
     t,
   ) async {

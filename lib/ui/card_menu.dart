@@ -225,6 +225,8 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
     required List<PopupMenuEntry<T>> entries,
     required String label,
     bool preferBelow = false,
+    bool isChoice = false,
+    T? currentValue,
   }) {
     if (!mounted || entries.isEmpty) return Future.value(null);
     if (_entry != null && !_closing) {
@@ -244,6 +246,8 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
       child: noteCommandMenuEntries<T>(
         entries: entries,
         onSelected: _select,
+        isChoice: isChoice,
+        currentValue: currentValue,
         minimumSingleItemHeight: _singleItem && widget.matchSourceEdge
             ? _restSize.height * cardMenuScale
             : 0,

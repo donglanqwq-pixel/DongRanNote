@@ -9,12 +9,11 @@ class CommittedNoteSyncRead {
     required List<NoteFolder> folders,
     required Map<String, AssetRecord> assets,
     required this.catalogRevision,
-    required int syncSourceRevision,
+    required this._syncSourceRevision,
     required this.restoreEpoch,
     required this._owner,
     required this._entry,
-  }) : _syncSourceRevision = syncSourceRevision,
-       folders = List.unmodifiable(folders),
+  }) : folders = List.unmodifiable(folders),
        assets = Map.unmodifiable(assets);
 
   final Notebook notebook;
@@ -93,7 +92,7 @@ extension LibrarySyncSource on LibraryRepository {
   }) async {
     if (!shouldContinue()) return null;
     final baseline = await _ordered(() async {
-      await _validateRead();
+      await _validateSyncRead();
       final entry = _entries[id];
       if (entry == null) throw const FormatException('笔记不存在');
       return (
@@ -159,8 +158,72 @@ extension LibrarySyncSource on LibraryRepository {
     );
     return _ordered(() async {
       if (!current()) return null;
-      await _validateRead();
+      await _validateSyncRead();
       return current() ? read : null;
+    });
+  }
+
+  /// Builds an owned projection after strict snapshot validation. Attachment
+  /// acquisition checks its checkpoint and length here; fromSnapshot performs
+  /// the sole digest validation before any projection can leave this method.
+  Future<NoteSyncProjection?> readSyncProjection(
+    CommittedNoteSyncRead read, {
+    required bool Function() shouldContinue,
+  }) async {
+    if (!identical(read._owner, this)) {
+      throw ArgumentError('同步读取属于另一个笔记库');
+    }
+    final attachments = <String, Uint8List>{};
+    var attachmentBytes = 0;
+    for (final id in read.assets.keys) {
+      final bytes = await _readSyncAttachment(
+        read,
+        id,
+        shouldContinue: shouldContinue,
+        verifyDigest: false,
+      );
+      if (bytes == null) return null;
+      attachments[id] = bytes;
+      attachmentBytes += bytes.length;
+    }
+    bool current() =>
+        _syncReadCurrent(read, sourceOnly: true) && shouldContinue();
+    if (!current()) return null;
+    final snapshot = LibrarySnapshot(
+      notebooks: [read.notebook],
+      folders: read.folders,
+      settings: const {},
+      assets: read.assets,
+      assetBytes: attachments,
+    );
+    var points = 0;
+    for (final page in read.notebook.pages) {
+      for (final object in page.objects) {
+        points += object.points.length;
+        if (points > 5000) break;
+      }
+      if (points > 5000) break;
+    }
+    final NoteSyncProjection projection;
+    try {
+      // Only the owned snapshot crosses the worker boundary, not this read,
+      // repository or its cancellation callback.
+      projection = attachmentBytes >= 64 * 1024 || points > 5000
+          ? await compute(
+              NoteSyncProjection.fromSnapshot,
+              snapshot,
+              debugLabel: 'notes.sync.project',
+            )
+          : NoteSyncProjection.fromSnapshot(snapshot);
+    } on FormatException catch (error) {
+      throw FormatException(
+        '笔记“${read.notebook.title}”同步准备失败：${error.message}',
+      );
+    }
+    return _ordered(() async {
+      if (!current()) return null;
+      await _validateSyncRead();
+      return current() ? projection : null;
     });
   }
 
@@ -170,6 +233,20 @@ extension LibrarySyncSource on LibraryRepository {
     CommittedNoteSyncRead read,
     String assetId, {
     required bool Function() shouldContinue,
+  }) => _readSyncAttachment(
+    read,
+    assetId,
+    shouldContinue: shouldContinue,
+    verifyDigest: true,
+  );
+
+  // A caller skipping this digest must pass the bytes directly to the strict
+  // projection constructor above, never expose them as a verified attachment.
+  Future<Uint8List?> _readSyncAttachment(
+    CommittedNoteSyncRead read,
+    String assetId, {
+    required bool Function() shouldContinue,
+    required bool verifyDigest,
   }) async {
     if (!identical(read._owner, this)) {
       throw ArgumentError('同步读取属于另一个笔记库');
@@ -183,13 +260,13 @@ extension LibrarySyncSource on LibraryRepository {
     if (!current()) return null;
     if (bytes == null ||
         bytes.length != asset.size ||
-        await contentDigest(bytes) != asset.sha256) {
+        (verifyDigest && await contentDigest(bytes) != asset.sha256)) {
       throw FormatException('资源缺失或摘要校验失败：${asset.filename}');
     }
     if (!current()) return null;
     return _ordered(() async {
       if (!current()) return null;
-      await _validateRead();
+      await _validateSyncRead();
       return current() ? bytes : null;
     });
   }

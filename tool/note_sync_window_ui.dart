@@ -8,7 +8,9 @@ import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
+import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/platform/note_sync_controller.dart';
+import 'package:lightweight_notes/ui/note_canvas.dart';
 
 class NoteSyncWindowUi {
   NoteSyncWindowUi(this.binding, this.controller, this.output);
@@ -18,9 +20,59 @@ class NoteSyncWindowUi {
   final boundary = GlobalKey();
   late final driver = LiveWidgetController(binding);
 
+  // Only for the isolated Windows Runner. Observe the existing tree without
+  // enabling accessibility, changing it or recording user-facing strings.
+  void traceSemantics() {
+    if (!const bool.fromEnvironment('NOTE_TRACE_WINDOW_SEMANTICS')) return;
+    final owner = boundary.currentContext
+        ?.findRenderObject()
+        ?.owner
+        ?.semanticsOwner;
+    if (owner == null) {
+      stderr.writeln('NoteAX: no active tree');
+      return;
+    }
+    var previous = <int, String>{};
+    void inspect() {
+      final nodes = <int, String>{};
+      bool visit(SemanticsNode node) {
+        final r = node.rect;
+        final order = node
+            .debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder)
+            .map((child) => child.id)
+            .join(',');
+        nodes[node.id] =
+            '${node.parent?.id}:${r.width.round()}x${r.height.round()}'
+            ':${node.isMergedIntoParent ? 'merged' : 'own'}:${node.label.length}'
+            ':${node.traversalChildIdentifier != null ? 'portal' : 'local'}'
+            ':[$order]';
+        node.visitChildren(visit);
+        return true;
+      }
+
+      final root = owner.rootSemanticsNode;
+      if (root != null) visit(root);
+      final changes = [
+        for (final id in previous.keys)
+          if (!nodes.containsKey(id)) '-$id',
+        for (final e in nodes.entries)
+          if (previous[e.key] != e.value) '${e.key}=${e.value}',
+      ];
+      if (changes.isNotEmpty) stderr.writeln('NoteAX: ${changes.join(' ')}');
+      previous = nodes;
+    }
+
+    owner.addListener(inspect);
+    inspect();
+  }
+
   Future<void> frame() => driver.pump(const Duration(milliseconds: 400));
 
-  Future<void> waitFor(bool Function() condition, String label) async {
+  Future<void> waitFor(
+    bool Function() condition,
+    String label, {
+    bool settle = true,
+  }) async {
     final deadline = DateTime.now().add(const Duration(seconds: 30));
     while (!condition()) {
       if (DateTime.now().isAfter(deadline)) {
@@ -28,7 +80,7 @@ class NoteSyncWindowUi {
       }
       await driver.pump(const Duration(milliseconds: 50));
     }
-    await frame();
+    if (settle) await frame();
   }
 
   Future<void> tap(Finder finder) async {
@@ -156,10 +208,22 @@ class NoteSyncWindowUi {
   }
 
   Future<void> leaveEditor() async {
-    if (find.byTooltip('返回笔记库').evaluate().isEmpty) {
-      await tap(find.byTooltip('更多工具'));
+    // Automatic saving can insert or remove the sync indicator just as the
+    // user leaves. The toolbar rejects taps only while its cells are moving.
+    // Check the actual hit target immediately before each single tap.
+    Future<void> press(Finder control, String label) async {
+      final hit = control.hitTestable();
+      await waitFor(() => hit.evaluate().length == 1, label, settle: false);
+      await driver.tap(hit);
     }
-    await tap(find.byTooltip('返回笔记库'));
+
+    final back = find.byTooltip('返回笔记库');
+    if (back.evaluate().isEmpty) {
+      final more = find.byTooltip('更多工具');
+      await driver.ensureVisible(more);
+      await press(more, 'more tools ready');
+    }
+    await press(back, 'return to library ready');
     await waitFor(
       () => find.byKey(const ValueKey('note-canvas')).evaluate().isEmpty,
       'saved editor returned to library',
@@ -175,6 +239,62 @@ class NoteSyncWindowUi {
     );
     await capture('received-note-editor');
     await leaveEditor();
+  }
+
+  Object? _parkedEditor;
+
+  NoteCanvas get _activeCanvas =>
+      find.byType(NoteCanvas).evaluate().single.widget as NoteCanvas;
+
+  // Keep the received page mounted through a simulated OS checkpoint. A
+  // successful repository read alone doesn't prove the user can see the edit.
+  Future<Map<String, Object?>> openResumePage(
+    String folder,
+    String note,
+  ) async {
+    await tap(find.byKey(ValueKey('folder-card-$folder')));
+    await tap(find.byKey(ValueKey('note-card-$note')));
+    await waitFor(
+      () => find.byType(NoteCanvas).evaluate().isNotEmpty,
+      'open received page before suspension',
+    );
+    _parkedEditor = _activeCanvas.editor;
+    return readResumePage('before-suspension');
+  }
+
+  Future<Map<String, Object?>> readResumePage(String name) async {
+    await frame();
+    final editor = _activeCanvas.editor;
+    if (!identical(editor, _parkedEditor)) {
+      throw StateError('The foreground editor was replaced');
+    }
+    return {
+      'noteId': editor.notebook.id,
+      'title': editor.notebook.title,
+      'pageId': editor.page.id,
+      'ink': [
+        for (final obj in editor.page.objects)
+          if (obj.type == ObjectType.ink) obj.id,
+      ],
+      'text': editor.page.objects.singleWhere((obj) => obj.id == 'text').text,
+      'assetId': editor.page.objects
+          .singleWhere((obj) => obj.id == 'image')
+          .assetId,
+      'capture': await capture(name),
+    };
+  }
+
+  Future<Map<String, Object?>> continueResumePage() async {
+    final canvas = find.byKey(const ValueKey('note-canvas'));
+    await driver.dragFrom(
+      driver.getCenter(canvas) - const Offset(90, 0),
+      const Offset(160, 70),
+      kind: ui.PointerDeviceKind.stylus,
+    );
+    final result = await readResumePage('after-writing');
+    await leaveEditor();
+    _parkedEditor = null;
+    return result;
   }
 
   Future<String> capture(String name) async {
@@ -199,4 +319,3 @@ class NoteSyncWindowUi {
     }
   }
 }
-

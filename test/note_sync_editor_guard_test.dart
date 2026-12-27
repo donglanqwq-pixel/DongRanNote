@@ -11,6 +11,133 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
+    'opening another note skips admitted unrelated and queued work',
+    () async {
+      final guard = NoteSyncEditorGuard.forRepository(Object());
+      final entered = Completer<void>(), release = Completer<void>();
+      final active = guard.withSavedEditor('a', () async {
+        entered.complete();
+        await release.future;
+      });
+      await entered.future;
+      var queuedApplied = false;
+      final queued = expectLater(
+        guard.withUnopenedNote('b', () async => queuedApplied = true),
+        throwsA(isA<NoteSyncEditorBusyException>()),
+      );
+      final opening = guard.beginOpening('b');
+      var ready = false;
+      final waiting = opening.ready.then((_) => ready = true);
+      try {
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          ready,
+          isTrue,
+          reason: 'Only an admitted writer for B can delay B',
+        );
+        expect(queuedApplied, isFalse);
+      } finally {
+        release.complete();
+        await active;
+        await queued;
+        await waiting;
+        opening.close();
+      }
+      await guard.withUnopenedNote('b', () async => queuedApplied = true);
+      expect(queuedApplied, isTrue);
+    },
+  );
+
+  test(
+    'multi-note admission waits only for covered notes through reload',
+    () async {
+      final guard = NoteSyncEditorGuard.forRepository(Object());
+      final entered = Completer<void>(), release = Completer<void>();
+      final remove = guard.register('a', (apply) async {
+        await apply();
+        entered.complete();
+        await release.future;
+      });
+      final active = guard.withSavedEditors(['a', 'b'], () async {});
+      await entered.future;
+      final a = guard.beginOpening('a');
+      final b = guard.beginOpening('b');
+      final c = guard.beginOpening('c');
+      var aReady = false, bReady = false, cReady = false;
+      final waits = [
+        a.ready.then((_) => aReady = true),
+        b.ready.then((_) => bReady = true),
+        c.ready.then((_) => cReady = true),
+      ];
+      try {
+        await Future<void>.delayed(Duration.zero);
+        expect(aReady, isFalse);
+        expect(bReady, isFalse);
+        expect(cReady, isTrue);
+      } finally {
+        release.complete();
+        await active;
+        await Future.wait(waits);
+        a.close();
+        b.close();
+        c.close();
+        remove();
+      }
+      expect(aReady, isTrue);
+      expect(bReady, isTrue);
+    },
+  );
+
+  test(
+    'all-editor admission drains before opening even an unmounted note',
+    () async {
+      final guard = NoteSyncEditorGuard.forRepository(Object());
+      final entered = Completer<void>(), release = Completer<void>();
+      final active = guard.withAllSavedEditors(() async {
+        entered.complete();
+        await release.future;
+      });
+      await entered.future;
+      final opening = guard.beginOpening('unmounted');
+      var ready = false;
+      final waiting = opening.ready.then((_) => ready = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(ready, isFalse);
+      release.complete();
+      await active;
+      await waiting;
+      expect(ready, isTrue);
+      opening.close();
+    },
+  );
+
+  test(
+    'failed admission releases its opening scope and the write queue',
+    () async {
+      final guard = NoteSyncEditorGuard.forRepository(Object());
+      final entered = Completer<void>(), release = Completer<void>();
+      final failure = expectLater(
+        guard.withSavedEditor('a', () async {
+          entered.complete();
+          await release.future;
+          throw StateError('write failed');
+        }),
+        throwsStateError,
+      );
+      await entered.future;
+      final opening = guard.beginOpening('a');
+      release.complete();
+      await failure;
+      await opening.ready;
+      opening.close();
+      final nextOpening = guard.beginOpening('b');
+      await nextOpening.ready;
+      nextOpening.close();
+      expect(await guard.withSavedEditor('a', () async => 1), 1);
+    },
+  );
+
+  test(
     'publication watches are scoped to one barrier on a mounted editor',
     () async {
       final guard = NoteSyncEditorGuard.forRepository(Object());

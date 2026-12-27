@@ -13,20 +13,29 @@ bool _isSdkBusy(Object? error) =>
 /// installation, also matched by its applied batch. Recovery is not a turn.
 NativeLinkEndpoint? noteSyncConfirmedDirectPeer({
   required Iterable<NativeLinkEndpoint> peers,
+  String? localInstallationId,
   required Iterable<NoteSyncInboundResult> results,
   required NativeInboundBatchSource? Function(String, String) sourceFor,
 }) {
   final identities = {
+    // The TLS trust callback checks our own certificate as well as the
+    // remote one. A local check is neither a peer nor a second sender.
     for (final peer in peers)
-      (peer.deviceId, peer.applicationId, peer.installationId): peer,
+      if (peer.installationId != localInstallationId)
+        (peer.deviceId, peer.applicationId, peer.installationId): peer,
   };
   if (identities.length != 1) return null;
   final peer = identities.values.single;
   for (final result in results) {
     if (result.error != null || result.receipt == null) continue;
     final source = sourceFor(result.sourceReplicaId, result.batchId);
+    // The SDK persists a transport tag for ordinary files, but not for
+    // syncBatch. The current authenticated listener's RECEIVE identifies
+    // that exchange; an untagged record by itself proves nothing.
     if (source != null &&
-        source.transport == NativeInboundTransport.direct &&
+        (source.transport == NativeInboundTransport.direct ||
+            (source.transport == NativeInboundTransport.unknown &&
+                result.receivedOnListener)) &&
         source.replicaId == result.sourceReplicaId &&
         source.batchId == result.batchId &&
         source.deviceId == peer.deviceId &&
@@ -50,6 +59,7 @@ class NoteSyncReceiverExecution {
     required this.onError,
     this.onTransferError,
     this.onDirectPeer,
+    this.localInstallationId,
     this.acceptTimeoutMs = 100,
     this.ioTimeoutMs = 5000,
   });
@@ -60,6 +70,7 @@ class NoteSyncReceiverExecution {
   final void Function(Object, StackTrace) onError;
   final void Function(NativeCallStatus)? onTransferError;
   final void Function(NativeLinkEndpoint)? onDirectPeer;
+  final String? localInstallationId;
   final int acceptTimeoutMs, ioTimeoutMs;
   final _deferred = <(String, String), ({int next, int delay})>{};
   final _clock = Stopwatch()..start();
@@ -158,6 +169,7 @@ class NoteSyncReceiverExecution {
           try {
             direct = noteSyncConfirmedDirectPeer(
               peers: peers,
+              localInstallationId: localInstallationId,
               results: results,
               sourceFor: (source, batch) => receiver.store.inboundSource(
                 sourceReplicaId: source,

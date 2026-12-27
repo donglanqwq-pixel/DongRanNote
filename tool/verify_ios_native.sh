@@ -19,13 +19,18 @@ fi
 [[ "$(uname -s)" == Darwin ]] || { echo 'Native iOS tests require macOS/Xcode; no tests ran.' >&2; exit 2; }
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd -- "$project_dir"
+tool_temp="$project_dir/build/tool-temp"
+mkdir -p "$tool_temp"
+export TEMP="$tool_temp" TMP="$tool_temp" TMPDIR="$tool_temp"
 flutter_bin="${FLUTTER_BIN:-flutter}"
 for required in "$flutter_bin" xcodebuild xcrun python3; do
   command -v "$required" >/dev/null 2>&1 || { printf 'Missing tool: %s\n' "$required" >&2; exit 2; }
 done
 export CI=true FLUTTER_SUPPRESS_ANALYTICS=true
-run_dir="artifacts/reports/verification/ios-native-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-mkdir -p "$run_dir"
+run_id="ios-native-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+run_dir="artifacts/reports/verification/$run_id"
+derived_data="$project_dir/build/$run_id/DerivedData"
+mkdir -p "$run_dir" "$derived_data"
 xcodebuild -version | tee "$run_dir/xcode-version.log"
 "$flutter_bin" --version | tee "$run_dir/flutter-version.log"
 xcrun simctl list devices available --json > "$run_dir/simulators.json"
@@ -81,7 +86,7 @@ xcodebuild \
   -sdk iphonesimulator \
   -destination "platform=iOS Simulator,id=$simulator_id" \
   -destination-timeout 120 \
-  -derivedDataPath "$run_dir/DerivedData" \
+  -derivedDataPath "$derived_data" \
   -resultBundlePath "$run_dir/RunnerTests.xcresult" \
   -parallel-testing-enabled NO \
   -only-testing:RunnerTests \

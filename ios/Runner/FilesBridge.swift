@@ -122,6 +122,8 @@ final class NotesFilesBridge: NSObject, FlutterPlugin {
       Self.pending.removeAll()
       Self.pendingBytes = 0
       result(files)
+    case "writeClipboard":
+      Self.writeClipboard(call.arguments, to: .general, result: result)
     case "clipboardRevision":
       result("ios:\(UIPasteboard.general.changeCount)")
     case "clipboardContent", "clipboardImage":
@@ -170,6 +172,23 @@ final class NotesFilesBridge: NSObject, FlutterPlugin {
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  static func writeClipboard(_ arguments: Any?, to board: UIPasteboard, result: FlutterResult) {
+    let args = arguments as? [String: Any]
+    var item: [String: Any] = [:]
+    if let png = args?["png"] as? FlutterStandardTypedData, !png.data.isEmpty {
+      item["public.png"] = png.data
+    }
+    if let text = args?["text"] as? String, !text.isEmpty {
+      item["public.utf8-plain-text"] = text
+    }
+    guard !item.isEmpty else {
+      result(FlutterError(code: "clipboard_empty", message: "没有可复制的内容", details: nil))
+      return
+    }
+    board.items = [item]
+    result("ios:\(board.changeCount)")
   }
 
   private struct ClipboardFailure: Error {

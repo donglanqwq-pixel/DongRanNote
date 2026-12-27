@@ -31,12 +31,12 @@ class NativeDragRegistry {
   static Future<Uint8List?> prepare(String id, [int? index]) async =>
       await _sources[id]?.prepare(index);
 
-  static void started(String id) => _sources[id]?.start?.call();
+  static void started(String id) => _sources[id]?.started();
 
-  static void ended(String id) => _sources[id]?.end?.call();
+  static void ended(String id) => _sources[id]?.ended();
 
   static bool target(String id, Offset? point, bool commit) =>
-      _sources[id]?.target?.call(point, commit) ?? false;
+      _sources[id]?.targetAt(point, commit) ?? false;
 
   static void retain(String id) {
     if (_sources.containsKey(id)) _retained.add(id);
@@ -74,6 +74,26 @@ class _NativeDragOffer {
   final VoidCallback? start, end;
   final LocalDragTarget? target;
   Future<Uint8List?>? _reading;
+
+  bool _started = false, _ended = false, _committed = false;
+  void started() {
+    if (_started || _ended) return;
+    _started = true;
+    start?.call();
+  }
+
+  void ended() {
+    if (!_started || _ended) return;
+    _ended = true;
+    end?.call();
+  }
+
+  bool targetAt(Offset? point, bool commit) {
+    if (_ended || _committed) return false;
+    final accepted = target?.call(point, commit) ?? false;
+    if (commit && accepted) _committed = true;
+    return accepted;
+  }
 
   Future<Uint8List?>? prepare(int? index) {
     if (files.isNotEmpty) {

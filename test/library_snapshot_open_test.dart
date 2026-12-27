@@ -15,6 +15,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
+import 'package:lightweight_notes/ui/floating_toolbar.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
@@ -413,9 +414,17 @@ void main() {
         await pressEscape();
         expect(workspace.hitTestable(), findsNothing);
         expect(editor, findsOneWidget);
-        expect(find.byTooltip('返回笔记库'), findsOneWidget);
+        final toolbarBack = find.descendant(
+          of: find.byType(FloatingToolbar),
+          matching: find.byTooltip('返回笔记库'),
+        );
+        expect(toolbarBack.hitTestable(), findsOneWidget);
         await pressEscape();
-        expect(find.byTooltip('返回笔记库'), findsNothing);
+        expect(toolbarBack.hitTestable(), findsNothing);
+        expect(
+          find.byKey(const ValueKey('tablet-entry-back')).hitTestable(),
+          findsOneWidget,
+        );
         expect(editor, findsOneWidget);
 
         final canvas = tester.widget<NoteCanvas>(find.byType(NoteCanvas));

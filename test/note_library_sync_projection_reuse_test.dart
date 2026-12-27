@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
+import 'package:lightweight_notes/data/note_sync_commit.dart';
 import 'package:lightweight_notes/data/note_sync_message.dart';
 import 'package:lightweight_notes/data/note_sync_revision.dart';
 import 'package:lightweight_notes/platform/native_sync_sdk.dart';
@@ -117,6 +118,115 @@ void main() {
     await expectLater(send('two', fail: true), throwsStateError);
     expect((await send('two')).keys, containsAll(full.keys));
   }, skip: !Platform.isWindows);
+  test(
+    'missing historical bodies do not block a valid notebook and folder',
+    () async {
+      final raw = _ReadCountingStore();
+      final source = await LibraryRepository.openCatalog(store: raw);
+      final target = await LibraryRepository.openCatalog(
+        store: MemoryKeyValueStore(),
+      );
+      addTearDown(source.close);
+      addTearDown(target.close);
+      final sdk = loadNoteSyncSdk(
+        packagedLibraryPath: File(
+          'third_party/globalsend_sdk/windows/globalsend_sdk.dll',
+        ).absolute.path,
+      );
+      NoteSyncBusiness owner(LibraryRepository repo, String id) =>
+          NoteSyncBusiness(
+            repository: repo,
+            sdk: sdk,
+            replicaId: id,
+            applicationId: 'note-app',
+            spaceId: 'library',
+          );
+      final writer = owner(source, 'source');
+      final reader = owner(target, 'target');
+      Future<NoteLibraryPreparedOutgoing> prepare() =>
+          writer.withPreparedLibrary((p) async => p, saveEditors: false);
+      final folder = await source.createFolder('资料');
+      final original = _note('a').copyWith(folderId: folder.id);
+      await source.saveNotebook(original);
+      final first = await prepare();
+      bool hadVersion(String id, Map<String, int> version) =>
+          first.revisionMetadata.values.any(
+            (revision) =>
+                revision.objectId == id &&
+                sdk.compare(revision.version, version) ==
+                    NativeCausalOrder.equal,
+          );
+      Future<void> deliver(NoteLibraryPreparedOutgoing p, int batch) async {
+        final message = p.message(
+          targetHasVersion: batch == 1 ? null : hadVersion,
+        );
+        await reader.apply(
+          NoteSyncIncomingBatch(
+            key: NoteSyncCommitKey(
+              applicationId: 'note-app',
+              spaceId: 'library',
+              replicaId: 'target',
+              businessEpoch: await reader.currentEpoch(),
+              sourceReplicaId: 'source',
+              batchId: 'batch$batch',
+              contentDigest: Uint8List.fromList(List.filled(32, batch)),
+            ),
+            sourceDeviceId: 'source-device',
+            payload: message.encode(),
+            attachments: p.attachments(message),
+          ),
+        );
+      }
+
+      await deliver(first, 1);
+      await source.renameFolder(folder.id, '课件');
+      final edited = _note(
+        'a',
+        x: 22,
+      ).copyWith(folderId: folder.id, title: '修订稿');
+      await source.saveNotebook(edited);
+      final current = await prepare();
+      expect(
+        current
+            .message(targetHasVersion: hadVersion)
+            .transactions
+            .single
+            .notebooks
+            .single
+            .kind,
+        NoteSyncMessageKind.delta,
+      );
+
+      // Keep both version indexes intact: only the old immutable bodies are
+      // gone. A receiver that saw the first revisions can still use a snapshot.
+      String bodyKey(String contentId) {
+        final prefix = contentId.startsWith('folder-') ? 'folder-' : '';
+        return 'sync/${prefix}revisions-v1/${contentId.split(':').last}/body';
+      }
+
+      for (final id in first.headContentIds.values) {
+        expect(raw.records.remove(bodyKey(id)), isNotNull);
+      }
+      final resumed = await prepare();
+      expect(resumed.headContentIds, current.headContentIds);
+      final tx = resumed
+          .message(targetHasVersion: hadVersion)
+          .transactions
+          .single;
+      expect(tx.notebooks.single.kind, NoteSyncMessageKind.snapshot);
+      expect(tx.folders.single.folder!.name, '课件');
+      await deliver(resumed, 2);
+      expect((await target.loadNotebook('a')).toJson(), edited.toJson());
+      expect(target.folder(folder.id)!.name, '课件');
+      expect(target.catalogEntries, hasLength(1));
+
+      // A missing current revision is different: never invent a replacement.
+      final liveFolder = current.headContentIds['folder/${folder.id}']!;
+      expect(raw.records.remove(bodyKey(liveFolder)), isNotNull);
+      await expectLater(prepare(), throwsFormatException);
+    },
+    skip: !Platform.isWindows,
+  );
   test(
     'a superseded capture stops before reading unrelated large revisions',
     () async {

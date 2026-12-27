@@ -11,6 +11,7 @@ import { isIPv4 } from 'node:net';
 import { spawn } from 'node:child_process';
 import { basename, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { approveFixtureApplications } from './note_fixture_approval.mts';
 
 function der(tag: number, ...parts: Buffer[]) {
   const value = Buffer.concat(parts), size = value.length;
@@ -32,7 +33,7 @@ function certificate(pair: ReturnType<typeof keys>, subject: string, issuer: str
     extensions.push(extension('0603551d0f', true, der(3, Buffer.from([1, 6]))));
   }
   if (server) {
-    extensions.push(extension('0603551d11', false, der(0x30, der(0x82, Buffer.from('localhost')), der(0x87, Buffer.from([127, 0, 0, 1])), der(0x87, Buffer.from([10, 0, 2, 2])))));
+    extensions.push(extension('0603551d11', false, der(0x30, der(0x82, Buffer.from('localhost')), der(0x87, Buffer.from([127, 0, 0, 1])))));
     extensions.push(extension('0603551d25', false, der(0x30, Buffer.from('06082b06010505070301', 'hex'))));
   }
   const serial = randomBytes(8); serial[0] &= 0x7f; serial[0] |= 1;
@@ -53,7 +54,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, message: string):
   } finally {clearTimeout(timer);}
 }
 
-// Usage: node --import <GS tsx loader> tool/note_sync_mixed_fixture.mts <GS_ROOT> <DART_EXE>
+// Usage: node <GS server/node_modules/tsx/dist/cli.mjs> tool/note_sync_mixed_fixture.mts <GS_ROOT> <DART_EXE>
 // Stage 1 publishes fixture-ready.json. The caller builds/configures its owned
 // emulator, then writes start-windows.json. stop.json drains this process's host.
 const [gsRoot, dart] = process.argv.slice(2);
@@ -66,9 +67,17 @@ assert.ok(androidPublishedIp && isIPv4(androidPublishedIp) && !androidPublishedI
   'NOTE_SYNC_FIXTURE_ANDROID_PUBLISHED_IP must be an existing non-loopback host address for the opaque test NAT forwarder');
 assert.ok(Object.values(networkInterfaces()).flat().some(row => row?.address === androidPublishedIp), 'Android test NAT IP is not assigned to this host');
 const parent = resolve('build/verification/note-sync-android-mixed');
-const reportParent = resolve('artifacts/reports/verification/note-sync-android-mixed');
+const reportParent = resolve('build/verification/note-sync-android-mixed/reports');
 await mkdir(parent, {recursive:true});
 await mkdir(reportParent, {recursive:true});
+const previous = await jsonIfPresent(join(parent,'active-fixture.json'));
+if (previous) {
+  assert.ok(typeof previous.dir === 'string' && resolve(previous.dir).startsWith(parent+sep),
+    'Existing active pointer is outside this fixture root');
+  const result = await jsonIfPresent(join(previous.dir,'coordinator-result.json'));
+  assert.ok(result?.coordinatorStoppedCleanly && !result?.cleanupError,
+    'Existing fixture has not drained cleanly; do not replace its active pointer');
+}
 const runId = randomUUID();
 const dir = join(parent, 'case-' + runId);
 await mkdir(dir);
@@ -109,6 +118,7 @@ async function untilFile(path: string, milliseconds: number, requireHost = false
 try {
   const {buildApp} = await import(pathToFileURL(join(gsRoot,'server/src/server.ts')).href);
   app = await buildApp({dataDir:join(dir,'center'),publicBaseUrl:'https://fixture.invalid/gs',diskReserve:0,log:false});
+  await approveFixtureApplications(app,gsRoot,['com.donglan.dongrannote']);
   await app.ready();
   const ca=keys(), pair=keys();
   const caPem=certificate(ca,'note-mixed-test-ca','note-mixed-test-ca',ca.privateKey,true);
@@ -120,42 +130,54 @@ try {
       const reply=await app.inject({method:req.method,url:req.url!,headers:req.headers,
         ...(chunks.length?{payload:Buffer.concat(chunks)}:{})});
       report.centerRequestCount=(report.centerRequestCount??0)+1;
+      if (req.url === '/gs/api/sdk/v1/directory/publish' && reply.statusCode === 200) {
+        const published=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (published.service === 'syncBatch' && published.addresses?.length) {
+          const sequence=report.publicationCount=(report.publicationCount??0)+1;
+          await atomicJson(join(dir,`publication-${sequence}.json`),{
+            service:published.service,audience:published.audience,
+            ports:published.addresses.map((a:any)=>a.port),accepted:true,
+          });
+        }
+      }
       res.writeHead(reply.statusCode,{'Content-Type':'application/json'});res.end(reply.body);
     } catch {res.writeHead(500);res.end('{}');}
   });
   await new Promise<void>((done,reject)=>{server!.once('error',reject);server!.listen(0,'127.0.0.1',done);});
   const address=server.address();assert.ok(address&&typeof address!=='string');
   const origin='https://127.0.0.1:'+address.port;
-  const androidOrigin='https://10.0.2.2:'+address.port;
+  const androidOrigin=origin;
   const caPath=join(dir,'android-res/raw/note_sync_test_ca.pem');
   const networkSecurityConfig=join(dir,'android-res/xml/note_sdk_acceptance_network.xml');
   await writeFile(caPath,caPem,'utf8');
   await writeFile(networkSecurityConfig,`<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
   <domain-config cleartextTrafficPermitted="false">
-    <domain includeSubdomains="false">10.0.2.2</domain>
+    <domain includeSubdomains="false">127.0.0.1</domain>
     <trust-anchors><certificates src="@raw/note_sync_test_ca" /></trust-anchors>
   </domain-config>
 </network-security-config>\n`,'utf8');
-  const common={runId,prefix:'/gs'};
+  const common={runId,prefix:'/gs',independentLogin:true,loginTestOrigin:origin};
   const windowsConfig=join(windowsRoot,'config.json');
-  // Explicit test-only NAT: guest reaches host loopback as 10.0.2.2. Android
+  // Account HTTPS uses an owned ADB reverse on the same loopback origin. Android
   // publishes an existing host address forwarded opaquely to the ADB sockets.
   // Loopback advertisements are intentionally rejected by the real directory.
-  await atomicJson(windowsConfig,{...common,origin,name:'Note-Windows',bindIp,caPem,
+  await atomicJson(windowsConfig,{...common,origin,bindIp,caPem,
     testPublishedIp:'10.0.2.2',controlPort:61003,attachmentPort:61004,
     dataRoot:join(windowsRoot,'data'),controlRoot,sdk:resolve('third_party/globalsend_sdk/windows/globalsend_sdk.dll')});
   const androidConfig=join(dir,'android-config.json');
-  await atomicJson(androidConfig,{...common,origin:androidOrigin,name:'Note-Android',bindIp:'127.0.0.1',
+  await atomicJson(androidConfig,{...common,origin:androidOrigin,bindIp:'127.0.0.1',
     testPublishedIp:androidPublishedIp,controlPort:61001,attachmentPort:61002});
-  const ready={...common,dir,origin,androidOrigin,windowsConfig,androidConfig,caPath,networkSecurityConfig,
+  const ready={...common,dir,origin,androidOrigin,centerPort:address.port,windowsConfig,androidConfig,caPath,networkSecurityConfig,
     windowsControlRoot:controlRoot,androidHostControlRoot:join(dir,'control-host/Android'),
     startWindows:join(dir,'start-windows.json'),stop:join(dir,'stop.json'),
     windowsBindIp:bindIp,androidReadyMirror:join(dir,'android-ready-host.json'),
     testNat:{windows:{bindIp,publishedIp:'10.0.2.2',controlPort:61003,attachmentPort:61004},
       android:{bindIp:'127.0.0.1',publishedIp:androidPublishedIp,controlPort:61001,attachmentPort:61002,requiresAdbForward:true}},
     commandProtocol:'request-N.json {id:N,op,...} -> response-N.json {id:N,ok,value/error}; sequential per boot; shutdown drains original owner',
-    operations:['catalog','selectApprove','seed','synchronize','inspect','rename','status','shutdown'],
+    sdkAbi:'1.134',androidPackage:'com.donglan.dongrannote.sdkacceptance',
+    androidActivity:'com.donglan.dongrannote.SdkAcceptanceActivity',
+    operations:['catalog','selectTarget','allowMobile','listenerReady','approveTarget','seed','synchronize','inspect','rename','status','openNote','readPage','closeNote','shutdown'],
     androidBridge:'Caller mirrors Android files unchanged; this tool never calls ADB or starts an AVD.'};
   await atomicJson(join(dir,'fixture-ready.json'),ready);
   await atomicJson(join(parent,'active-fixture.json'),ready);

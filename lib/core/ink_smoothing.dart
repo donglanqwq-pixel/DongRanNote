@@ -342,12 +342,13 @@ class InkBezierSegment {
 }
 
 List<InkDisplaySample> _rawSamples(NoteObject object) {
+  final brush = object.brushPreset;
   final result = <InkDisplaySample>[];
   for (var i = 0; i < object.points.length; i++) {
     final point = inkGeometryPoint(
       object.points[i],
       result.isEmpty ? null : result.last.point,
-      object.brushPreset,
+      brush,
     );
     if (result.isNotEmpty && sameInkGeometrySample(result.last.point, point)) {
       // A pointer-up event commonly repeats the last sample with a later time.
@@ -358,11 +359,7 @@ List<InkDisplaySample> _rawSamples(NoteObject object) {
     result.add(
       InkDisplaySample(
         point,
-        inkPointWidth(
-          point,
-          i == 0 ? null : object.points[i - 1],
-          object.brushPreset,
-        ),
+        inkPointWidth(point, i == 0 ? null : object.points[i - 1], brush),
       ),
     );
   }

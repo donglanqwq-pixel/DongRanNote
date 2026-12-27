@@ -493,6 +493,8 @@ class _EraseDatasetScreenState extends State<EraseDatasetScreen>
                       ),
                       NoteMenuButton<BrushKind>(
                         tooltip: '原迹笔型',
+                        isChoice: true,
+                        currentValue: brush.kind,
                         child: _testMenuLabel(
                           '原迹：${_testBrushNames[brush.kind]}',
                         ),
@@ -526,6 +528,8 @@ class _EraseDatasetScreenState extends State<EraseDatasetScreen>
                       ),
                       NoteMenuButton<EraseTestMode>(
                         tooltip: '右格操作',
+                        isChoice: true,
+                        currentValue: expectedMode,
                         child: _testMenuLabel(_testModeNames[expectedMode]!),
                         itemBuilder: (_) => [
                           for (final entry in _testModeNames.entries)

@@ -81,7 +81,9 @@ void main() {
       }
     }
     expect(seen.length, decisions['normal_count']);
-    for (final hits in modelHits.values) expect(hits.difference(seen), isEmpty);
+    for (final hits in modelHits.values) {
+      expect(hits.difference(seen), isEmpty);
+    }
     output.writeAsStringSync(jsonEncode({'schema_version': 1,
       'role': decisions['role'], 'context': 'objects before the current stroke only',
       'totals': totals, 'triggered': cases}));

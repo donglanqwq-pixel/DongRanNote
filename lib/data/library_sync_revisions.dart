@@ -34,7 +34,8 @@ Map<String, int> _syncCanonicalVersion(Map input) {
   return {for (final key in keys) key: result[key]!};
 }
 
-const _syncRevisionComputeMinBytes = 512 * 1024;
+// A sub-megabyte snapshot may still reconstruct thousands of ink samples.
+const _syncRevisionComputeMinBytes = 128 * 1024;
 
 /// Keep admitted entries stable during scans, even when the working set
 /// exceeds the budget. A hit still rereads and compares all custody bytes.
@@ -191,7 +192,7 @@ extension LibrarySyncRevisions on LibraryRepository {
   ) {
     final canonical = _syncCanonicalVersion(version);
     return _ordered(() async {
-      await _validateRead();
+      await _validateSyncRead();
       final bytes = await store.read(
         await _syncRevisionVersionKey(noteId, canonical),
       );
@@ -227,8 +228,7 @@ extension LibrarySyncRevisions on LibraryRepository {
   // Preserve its place in the writer queue and its restore barrier, but
   // don't cancel the in-progress cache build on every accept timeout.
   Future<NoteSyncEpochLease> acquireSyncEpochLease() => _serialized(() async {
-    await _validateRead();
-    final epoch = await _readSyncEpoch();
+    final epoch = await _checkedSyncEpoch();
     if (_syncEpochLeaseCount++ == 0) {
       _syncEpochLeasesDrained = Completer<void>();
     }
@@ -269,7 +269,7 @@ extension LibrarySyncRevisions on LibraryRepository {
 
   Future<NoteSyncRevision?> readSyncRevision(String contentId) =>
       _ordered(() async {
-        await _validateRead();
+        await _validateSyncRead();
         return _readSyncRevision(contentId);
       });
 

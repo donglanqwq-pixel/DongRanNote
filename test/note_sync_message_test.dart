@@ -45,6 +45,9 @@ void main() {
       note.toJson(),
     );
     expect(() => decoded.version['x'] = 1, throwsUnsupportedError);
+    expect(decoded.upserts.clear, throwsUnsupportedError);
+    expect(() => decoded.upserts.values.first[0] = 0, throwsUnsupportedError);
+    expect(decoded.outgoingAttachments.clear, throwsUnsupportedError);
   });
   test('delta transmits only edited object and requires exact baseline', () {
     final note = fixtures.fixture();
@@ -177,6 +180,15 @@ void main() {
         version: {},
       );
       expect(delta.outgoingAttachments[asset.id], bytes);
+      bytes[0] = 0;
+      expect(delta.outgoingAttachments[asset.id]!.first, 9);
+      expect(delta.upserts.clear, throwsUnsupportedError);
+      expect(() => delta.upserts.values.first[0] = 0, throwsUnsupportedError);
+      expect(delta.outgoingAttachments.clear, throwsUnsupportedError);
+      expect(
+        () => delta.outgoingAttachments[asset.id]![0] = 0,
+        throwsUnsupportedError,
+      );
       expect(delta.upserts.keys.any((e) => e.id == 'ink1'), isFalse);
       final reverse = NoteSyncMessage.delta(
         base: next,

@@ -40,6 +40,18 @@ class _BatchMemory extends MemoryKeyValueStore implements BatchKeyValueReader {
   }
 }
 
+// Only serve the codec's original, unmodified records on the verified path.
+class _EncodedPage extends _BatchMemory implements PageScopedBatchReader {
+  _EncodedPage(Map<String, Uint8List> source) {
+    records.addAll(source);
+    readOnly = true;
+  }
+
+  @override
+  Future<Map<String, Uint8List?>> Function(Iterable<String>)
+  newVerifiedPageReader() => readMany;
+}
+
 NoteObject _stroke(String id, {int count = 32, int seed = 0}) => NoteObject(
   id: id,
   type: ObjectType.ink,
@@ -95,6 +107,33 @@ void main() {
       codec.encode(decoded.page, previous: decoded.state).records,
       isEmpty,
     );
+  });
+
+  test('native maintenance combines short strokes only within one window', () async {
+    for (final mixed in [false, true]) {
+      final page = NotePage(
+        id: 'short',
+        objects: [
+          for (var i = 0; i < 12; i++)
+            _stroke('s$i', count: mixed && i == 5 ? 512 : 128, seed: i),
+        ],
+      );
+      final encoded = codec.encode(page);
+      final raw = _EncodedPage(encoded.records);
+      final decoded = await codec.decode(
+        encoded.manifest,
+        raw.read,
+        verifiedSource: raw,
+        shouldContinue: () => true,
+      );
+      final columns = raw.groups.where((g) => g.first.contains('/points/'));
+      // A 512-point stroke can split earlier at a content boundary. The
+      // mixed window must keep the old four-chunk (24-column) bound.
+      final chunks = encoded.encodedPointChunks;
+      expect(columns, hasLength(mixed ? (chunks + 3) ~/ 4 : 1));
+      if (mixed) expect(columns.every((group) => group.length <= 24), isTrue);
+      expect(decoded.page.toJson(), page.toJson());
+    }
   });
 
   test('a single large stroke streams bounded column batches', () async {

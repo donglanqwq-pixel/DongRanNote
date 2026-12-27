@@ -11,6 +11,21 @@ export 'note_file_delivery.dart';
 
 const noteSyncDirectEvidenceLifetime = Duration(seconds: 15);
 
+enum NoteSyncRouteKind {
+  direct,
+  relay,
+  attachmentUnreachable,
+  directAttemptFailed,
+}
+
+/// A current constraint or option on an undelivered task, not a past exchange.
+enum NoteSyncQueueCondition { servicePaused, relayAvailable }
+
+typedef NoteSyncRouteObservation = ({
+  NoteSyncRouteKind kind,
+  DateTime observedAt,
+});
+
 class NoteLoginRequest {
   const NoteLoginRequest(this.id, this.center);
   final String id;
@@ -249,8 +264,6 @@ abstract class NoteSyncController extends ChangeNotifier
   /// File-capable installations from this session's last completed catalog.
   List<NoteFileRecipient> get cachedFileRecipients => const [];
 
-  VoidCallback? beginFileSelection() => null;
-
   @override
   Future<List<NoteFileRecipient>> fileRecipients() =>
       Future.error(UnsupportedError('当前平台尚无文件发送入口'));
@@ -299,9 +312,9 @@ abstract class NoteSyncController extends ChangeNotifier
   String? get failure;
   List<NoteSyncDevice> get devices;
 
-  /// Live, exact-installation direct receive evidence, never journal recovery.
-  /// Null also covers platforms that cannot identify the live peer.
-  DateTime? lastDirectConnectionFor(NoteSyncDevice device) => null;
+  /// Last verified exchange or failed attempt for the exact installation.
+  NoteSyncRouteObservation? recentRouteFor(NoteSyncDevice device) => null;
+  NoteSyncQueueCondition? pendingConditionFor(NoteSyncDevice device) => null;
   List<NoteSyncDevice> get savedPeers => const [];
   List<NoteSyncDevice> get removedDevices => const [];
   String? aliasFor(NoteSyncDevice device) => null;
@@ -367,7 +380,10 @@ abstract class NoteSyncController extends ChangeNotifier
 
   /// A real app foreground transition is an execution opportunity even when
   /// the last protected task finished while its OS assertion was expiring.
-  Future<void> foregroundExecutionOpportunity() async {}
+  /// [afterSuspension] distinguishes hidden/paused from a short interruption.
+  Future<void> foregroundExecutionOpportunity({
+    bool afterSuspension = false,
+  }) async {}
   Future<void> configure({
     required String origin,
     required String prefix,

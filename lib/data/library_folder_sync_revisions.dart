@@ -42,7 +42,7 @@ extension LibraryFolderSyncRevisions on LibraryRepository {
 
   Future<NoteFolderSyncRevision?> readSyncFolderRevision(String contentId) =>
       _ordered(() async {
-        await _validateRead();
+        await _validateSyncRead();
         return _readSyncFolderRevision(contentId);
       });
 
@@ -67,7 +67,7 @@ extension LibraryFolderSyncRevisions on LibraryRepository {
   ) {
     final canonical = _folderSyncCanonicalVersion(version);
     return _ordered(() async {
-      await _validateRead();
+      await _validateSyncRead();
       final bytes = await store.read(
         await _folderSyncRevisionVersionKey(folderId, canonical),
       );

@@ -413,8 +413,11 @@ void main() {
       await tester.pump();
       final leaving = first.leave() as Future<void>;
       await tester.pump();
-      expect(first.canLeave, false);
       expect(find.byType(EditorScreen), findsOneWidget);
+      expect(
+        ModalRoute.of(tester.element(find.byType(EditorScreen)))?.popDisposition,
+        RoutePopDisposition.doNotPop,
+      );
       metadata.complete(clipboard.revision);
       clipboard.metadata = null;
       await tester.pumpAndSettle();

@@ -5,8 +5,8 @@
   "profile": "full-transfer-identity-center-link",
   "sdkComplete": false,
   "javaRelease": 17,
-  "abiVersion": "1.128",
+  "abiVersion": "1.134",
   "featureBits": "0x6ec1ffffc3fdfeff",
-  "nativeCandidate": "native-sdk-20261225-002843-792-Windows-full-transfer-identity-center-link.json",
-  "nativeCandidateFinished": "2026-12-25T00:29:27.4614800+08:00"
+  "nativeCandidate": "native-sdk-20261227-163959-765-Windows-full-transfer-identity-center-link.json",
+  "nativeCandidateFinished": "2026-12-27T16:44:07.2141415+08:00"
 }

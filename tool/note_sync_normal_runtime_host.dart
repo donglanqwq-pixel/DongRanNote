@@ -3,7 +3,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/main.dart' show NotesApp;
 import 'package:lightweight_notes/core/models.dart';
@@ -22,6 +25,32 @@ Future<void> jsonFile(String path, Object? value) async {
   final stage = File('$path.writing');
   await stage.writeAsString(jsonEncode(value), encoding: utf8, flush: true);
   await stage.rename(path);
+}
+
+Future<Uint8List> _fixtureImage() async => Uint8List.sublistView(
+  await rootBundle.load('assets/branding/app-icon.png'),
+);
+
+Future<Map<String, int>> _readImage(LibraryRepository repo, String id) async {
+  final data = await repo.readAsset(id);
+  if (data == null || !listEquals(data, await _fixtureImage())) {
+    throw StateError('The received image differs from the original');
+  }
+  final codec = await ui.instantiateImageCodec(data);
+  try {
+    final frame = await codec.getNextFrame();
+    try {
+      return {
+        'bytes': data.length,
+        'width': frame.image.width,
+        'height': frame.image.height,
+      };
+    } finally {
+      frame.image.dispose();
+    }
+  } finally {
+    codec.dispose();
+  }
 }
 
 Future<void> main(List<String> args) async {
@@ -50,6 +79,8 @@ Future<void> main(List<String> args) async {
     ),
   );
   Map<String, dynamic> runtimeStatus = {};
+  final resumeTrace = <Map<String, Object?>>[];
+  Future<void> Function()? checkpoint;
   final libraryPath = File(
     'third_party/globalsend_sdk/windows/globalsend_sdk.dll',
   ).absolute.path;
@@ -59,7 +90,26 @@ Future<void> main(List<String> args) async {
     centerCaPem: Uint8List.fromList(utf8.encode(config['caPem'] as String)),
     bindIp: config['bindIp'] as String?,
     loginTestOrigin: config['origin'] as String,
-    onRuntimeStatus: (value) => runtimeStatus = value,
+    onRuntimeStatus: (value) {
+      runtimeStatus = value;
+      if (config['resumeTest'] != true) return;
+      // Observe the ordinary status callback without polling or waking a pump.
+      resumeTrace.add({
+        'atMs': DateTime.now().millisecondsSinceEpoch,
+        for (final key in [
+          'localDiscovery',
+          'boundEndpoints',
+          'dispatchReport',
+          'sentCount',
+          'receivedCount',
+          'routeObservations',
+        ])
+          key: value[key],
+      });
+    },
+    onCheckpointReady: config['resumeTest'] == true
+        ? (action) => checkpoint = action
+        : null,
   );
   final ui = NoteSyncWindowUi(binding, controller, Directory(control));
   Map<String, Object?> status() => {
@@ -74,6 +124,15 @@ Future<void> main(List<String> args) async {
     'centerState': runtimeStatus['centerState'],
     'dispatchReport': runtimeStatus['dispatchReport'],
     'lastSourceFailure': runtimeStatus['lastSourceFailure'],
+    'boundEndpoints': runtimeStatus['boundEndpoints'],
+    if (config['resumeTest'] == true) ...{
+      'routes': runtimeStatus['routeObservations'],
+      'sentCount': runtimeStatus['sentCount'],
+      'pendingBatches': [
+        for (final row in runtimeStatus['outgoing'] as List? ?? const [])
+          row['batchId'],
+      ],
+    },
     'targets': [
       for (final t in controller.targets)
         {
@@ -84,15 +143,25 @@ Future<void> main(List<String> args) async {
     ],
   };
   try {
+    final init = Stopwatch()..start();
     await controller.initialize();
-    if (!controller.registered && !windowUi) {
-      await controller.configure(
-        origin: config['origin'] as String,
-        prefix: '/gs',
-        mode: NoteSyncEnrollment.newDevice,
-        name: config['name'] as String,
-        secret: 'sdk-native-center-group',
+    if (const bool.fromEnvironment('NOTE_TRACE_SYNC_START')) {
+      debugPrint(
+        'NoteFixture init ${init.elapsedMilliseconds}ms '
+        'registered=${controller.registered} attached=${runtimeStatus['attached'] == true}',
       );
+    }
+    if (!controller.registered && !windowUi) {
+      if (config['createIdentity'] != true) {
+        throw StateError('Expected the original Note installation to reopen');
+      }
+      // The isolated center completes the normal account approval before
+      // returning the challenge. A restart must use that same identity.
+      final login = await controller.beginLogin();
+      if (login == null || !await controller.pollLogin(login.id)) {
+        throw StateError('Test account did not approve this installation');
+      }
+      await controller.renameDevice(config['name'] as String);
     }
     runApp(
       RepaintBoundary(
@@ -104,6 +173,7 @@ Future<void> main(List<String> args) async {
       ),
     );
     await binding.waitUntilFirstFrameRasterized;
+    if (config['resumeTest'] == true) ui.traceSemantics();
     if (windowUi) {
       await ui.open();
       if (!controller.registered) {
@@ -131,6 +201,9 @@ Future<void> main(List<String> args) async {
       }
       final request = jsonDecode(await file.readAsString()) as Map;
       if (request['id'] != next) throw StateError('unexpected command order');
+      if (const bool.fromEnvironment('NOTE_TRACE_WINDOW_SEMANTICS')) {
+        stderr.writeln('NoteAX op: $next ${request['op']}');
+      }
       var stopping = false;
       try {
         Object? value;
@@ -143,13 +216,21 @@ Future<void> main(List<String> args) async {
             if (!windowUi) throw StateError('visible window required');
             await ui.openNote(request['title'] as String);
             value = <String, dynamic>{};
+          case 'openResumePage':
+            value = await ui.openResumePage(
+              request['folderId'] as String,
+              request['noteId'] as String,
+            );
+          case 'inspectResumePage':
+            value = await ui.readResumePage('after-resume');
+          case 'continueResumePage':
+            value = await ui.continueResumePage();
+          case 'readImage':
+            value = await _readImage(repository, request['assetId'] as String);
           case 'seed':
             final folder = await repository.createFolder('同步资料');
-            final png = base64Decode(
-              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQ1sAAAAASUVORK5CYII=',
-            );
             final asset = await repository.putAsset(
-              png,
+              await _fixtureImage(),
               filename: '原图.png',
               mimeType: 'image/png',
             );
@@ -187,11 +268,18 @@ Future<void> main(List<String> args) async {
                       NoteObject(
                         id: 'text',
                         type: ObjectType.text,
+                        position: request['spaceObjects'] == true
+                            ? const Offset(120, 92)
+                            : Offset.zero,
+                        width: request['spaceObjects'] == true ? 260 : 100,
                         text: '完整中文正文',
                       ),
                       NoteObject(
                         id: 'image',
                         type: ObjectType.image,
+                        position: request['spaceObjects'] == true
+                            ? const Offset(44, 160)
+                            : Offset.zero,
                         assetId: asset.id,
                       ),
                     ],
@@ -230,6 +318,9 @@ Future<void> main(List<String> args) async {
                                         text: request['text'] as String,
                                       )
                                     : object,
+                              if (request['addInk'] == true &&
+                                  page.id == 'page')
+                                ..._crossStrokes(),
                             ],
                           ),
                       ]
@@ -316,6 +407,27 @@ Future<void> main(List<String> args) async {
             value = status();
           case 'status':
             value = status();
+          case 'checkpoint':
+            if (checkpoint == null) {
+              throw StateError('resume acceptance must be explicitly enabled');
+            }
+            await checkpoint!();
+            value = status();
+          case 'foregroundAfterSuspension':
+            if (config['resumeTest'] != true) {
+              throw StateError('resume acceptance must be explicitly enabled');
+            }
+            final traceStart = resumeTrace.length;
+            await controller.foregroundExecutionOpportunity(
+              afterSuspension: true,
+            );
+            value = {
+              ...status(),
+              'foregroundEndpoints': [
+                for (final row in resumeTrace.skip(traceStart))
+                  ...?row['boundEndpoints'] as List?,
+              ],
+            };
           case 'send':
             if (windowUi) {
               await ui.synchronize();
@@ -343,6 +455,9 @@ Future<void> main(List<String> args) async {
             await controller.close();
             await repository.flushOrThrow();
             await repository.close();
+            if (resumeTrace.isNotEmpty) {
+              await jsonFile('$control/resume-trace.json', resumeTrace);
+            }
             stopping = true;
             value = {};
           default:
@@ -370,5 +485,21 @@ Future<void> main(List<String> args) async {
     await controller.close();
     await repository.close();
     exit(1);
+  }
+}
+
+// Two unmistakable new strokes on the original page, not a second notebook.
+Iterable<NoteObject> _crossStrokes() sync* {
+  for (final (id, from, to) in [
+    ('locked-ink-1', 190.0, 278.0),
+    ('locked-ink-2', 278.0, 190.0),
+  ]) {
+    yield NoteObject(
+      id: id,
+      type: ObjectType.ink,
+      color: 0xff7353c5,
+      strokeWidth: 5,
+      points: [InkPoint(245, from, time: 10), InkPoint(333, to, time: 18)],
+    );
   }
 }

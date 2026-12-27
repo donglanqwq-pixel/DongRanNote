@@ -3,10 +3,21 @@ part of 'library_repository.dart';
 const _syncEpochKey = 'sync/business-epoch-v1';
 
 extension LibrarySyncApplication on LibraryRepository {
-  Future<String> syncBusinessEpoch() => _ordered(() async {
-    await _validateRead();
+  Future<String> syncBusinessEpoch() => _ordered(_checkedSyncEpoch);
+
+  // Ordered reads on a pinned generation cannot see another writer's
+  // catalog. Keep the full checks at capture and commit, not per object.
+  Future<void> _validateSyncRead() async {
+    final provider = store;
+    if (provider is! PageBlockStore || !provider.hasPinnedGeneration) {
+      await _validateRead();
+    }
+  }
+
+  Future<String> _checkedSyncEpoch() async {
+    await _validateSyncRead();
     return _readSyncEpoch();
-  });
+  }
 
   Future<String> _readSyncEpoch() async {
     final bytes = await store.read(_syncEpochKey);

@@ -86,6 +86,7 @@ class LibraryNoteDragCoordinator {
     required this.onStart,
     required this.onEnd,
     required this.onHover,
+    this.onTouchHoldChanged,
     this.pointTarget,
   }) {
     bridge = BrowserNoteDragImplementation(
@@ -120,31 +121,28 @@ class LibraryNoteDragCoordinator {
     );
   }
 
-  void _startNative(_LibraryNoteDragSourceState source) {
+  void _startNative(_LibraryNoteDragSourceState source, [String? id]) {
+    if (_disposed || nativeActive) return;
     nativeActive = true;
-    _nativeSource = source;
-    if (source._flutterActive) {
-      source._handedOff = true;
-    } else {
-      onStart(source.widget.id);
-    }
+    _nativeId = id ?? source.widget.id;
+    source._handedOff = true;
+    if (!source._flutterActive) onStart(_nativeId!);
   }
 
   void _endNative() {
     if (!nativeActive) return;
     nativeActive = false;
-    _nativeSource = null;
+    _nativeId = null;
     onHover(null);
     onEnd();
   }
 
   bool _targetAt(String id, Offset? point, bool commit) {
-    final source = _nativeSource;
-    if (enabled() &&
+    if (!_disposed &&
+        enabled() &&
         point != null &&
-        source != null &&
-        source.widget.id == id &&
-        sources.contains(source)) {
+        nativeActive &&
+        _nativeId == id) {
       final pointTarget = this.pointTarget;
       if (pointTarget != null) return pointTarget(id, point, commit);
       for (final target in targets.toList()) {
@@ -163,6 +161,20 @@ class LibraryNoteDragCoordinator {
   final ValueChanged<String> onStart;
   final VoidCallback onEnd;
   final ValueChanged<Object?> onHover;
+  final VoidCallback? onTouchHoldChanged;
+  final _touchHolds = <int>{};
+  bool get touchHeld => _touchHolds.isNotEmpty;
+
+  void _touchHold(int pointer, bool held) {
+    if (_disposed) return;
+    final before = touchHeld;
+    if (held) {
+      _touchHolds.add(pointer);
+    } else {
+      _touchHolds.remove(pointer);
+    }
+    if (before != touchHeld) onTouchHoldChanged?.call();
+  }
 
   /// Paper targets need the pointer position as well as the source identity.
   /// Flutter callers use a DragTarget; this is the native/browser counterpart.
@@ -187,10 +199,16 @@ class LibraryNoteDragCoordinator {
   late final BrowserNoteDragImplementation bridge;
   final sources = <_LibraryNoteDragSourceState>{};
   final targets = <_LibraryNativeDropTargetState>{};
-  _LibraryNoteDragSourceState? _nativeSource;
+  String? _nativeId;
+  bool _disposed = false;
   bool nativeActive = false;
   void cancel() => bridge.cancel();
-  void dispose() => bridge.dispose();
+  void dispose() {
+    _disposed = true;
+    _touchHolds.clear();
+    bridge.dispose();
+    _endNative();
+  }
 }
 
 class LibraryNativeDropTarget extends StatefulWidget {
@@ -400,9 +418,7 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
   void dispose() {
     _generation++;
     widget.coordinator.sources.remove(this);
-    if (identical(widget.coordinator._nativeSource, this)) {
-      widget.coordinator.cancel();
-    } else if (_flutterActive) {
+    if (_flutterActive && !_handedOff && !widget.coordinator.nativeActive) {
       if (_pointer != null) GestureBinding.instance.cancelPointer(_pointer!);
       widget.coordinator.onEnd();
     }
@@ -463,90 +479,96 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
   }
 
   @override
-  Widget build(BuildContext context) => Listener(
-    key: _sourceKey,
-    onPointerDown: (event) {
-      _pointer = event.pointer;
-    },
-    child: NativeDragSource(
-      moveAfterHold: libraryItemLift,
-      dragSlop: libraryItemDragSlop,
-      filename: widget.file?.name,
-      mimeType: widget.file?.mime,
-      prepareFile: widget.file?.read,
-      prepareFiles: widget.prepareFiles,
-      count: widget.count,
-      hitTest: (point) =>
-          (!widget.localOnly ||
-                  (widget.prepareFiles != null &&
-                      NativeDragRegistry.supportsMultipleFiles)) &&
-              _canStart(point)
-          ? _rect(_sourceKey)
-          : null,
-      preview: (origin) {
-        final bytes = _nativePreview, rect = _rect(_previewKey);
-        if (bytes == null || rect == null) return null;
-        final size = previewSize;
-        return (bytes: bytes, size: size, hotspot: dragAnchor(origin, rect));
+  Widget build(BuildContext context) {
+    final coordinator = widget.coordinator;
+    final sourceId = widget.id;
+    return Listener(
+      key: _sourceKey,
+      onPointerDown: (event) {
+        _pointer = event.pointer;
       },
-      onStarted: (_) => widget.coordinator._startNative(this),
-      onEnded: widget.coordinator._endNative,
-      localTarget: (_, point, commit) =>
-          widget.coordinator._targetAt(widget.id, point, commit),
-      child: _LibraryNoteDraggable(
-        data: widget.id,
-        maxSimultaneousDrags:
-            (widget.enabled && (widget.localOnly || _snapshot != null)) ||
-                widget.file != null
-            ? 1
-            : 0,
-        // Arming file export does not mean the OS has taken this gesture.
-        // Keep touch moves local until a native drag actually starts.
-        allowPointer: (event) =>
-            !(event.kind == PointerDeviceKind.mouse &&
-                NativeDragRegistry.supported &&
-                widget.file != null) &&
-            _canStart(event.position),
-        dragAnchorStrategy: (_, _, point) => _hotspot = dragAnchor(
-          point,
-          _rect(_previewKey) ?? (point & previewSize),
-        ),
-        onDragStarted: () {
-          // A cover may finish loading while the drag is still active.
-          // Return the same visual that left the card, not the new cover.
-          _dragPreview = (image: _snapshot?.clone(), size: previewSize);
-          _liftProgress = .9;
-          _flutterActive = true;
-          _handedOff = widget.coordinator.nativeActive;
-          widget.coordinator._flutterPointAccepted = null;
-          if (!widget.coordinator.nativeActive) {
-            widget.coordinator.onStart(widget.id);
-          }
+      child: NativeDragSource(
+        moveAfterHold: libraryItemLift,
+        dragSlop: libraryItemDragSlop,
+        filename: widget.file?.name,
+        mimeType: widget.file?.mime,
+        prepareFile: widget.file?.read,
+        prepareFiles: widget.prepareFiles,
+        count: widget.count,
+        hitTest: (point) =>
+            (!widget.localOnly ||
+                    (widget.prepareFiles != null &&
+                        NativeDragRegistry.supportsMultipleFiles)) &&
+                _canStart(point)
+            ? _rect(_sourceKey)
+            : null,
+        preview: (origin) {
+          final bytes = _nativePreview, rect = _rect(_previewKey);
+          if (bytes == null || rect == null) return null;
+          final size = previewSize;
+          return (bytes: bytes, size: size, hotspot: dragAnchor(origin, rect));
         },
-        onDragEnd: (details) {
-          _flutterActive = false;
-          if (!mounted) return;
-          if (!_handedOff && !widget.coordinator.nativeActive) {
-            final accepted =
-                widget.coordinator._flutterPointAccepted ?? details.wasAccepted;
+        onStarted: (_) => coordinator._startNative(this, sourceId),
+        onEnded: coordinator._endNative,
+        localTarget: (_, point, commit) =>
+            coordinator._targetAt(sourceId, point, commit),
+        child: _LibraryNoteDraggable(
+          onTouchHoldChanged: coordinator._touchHold,
+          data: widget.id,
+          maxSimultaneousDrags:
+              (widget.enabled && (widget.localOnly || _snapshot != null)) ||
+                  widget.file != null
+              ? 1
+              : 0,
+          // Arming file export does not mean the OS has taken this gesture.
+          // Keep touch moves local until a native drag actually starts.
+          allowPointer: (event) =>
+              !(event.kind == PointerDeviceKind.mouse &&
+                  NativeDragRegistry.supported &&
+                  widget.file != null) &&
+              _canStart(event.position),
+          dragAnchorStrategy: (_, _, point) => _hotspot = dragAnchor(
+            point,
+            _rect(_previewKey) ?? (point & previewSize),
+          ),
+          onDragStarted: () {
+            // A cover may finish loading while the drag is still active.
+            // Return the same visual that left the card, not the new cover.
+            _dragPreview = (image: _snapshot?.clone(), size: previewSize);
+            _liftProgress = .9;
+            _flutterActive = true;
+            _handedOff = widget.coordinator.nativeActive;
             widget.coordinator._flutterPointAccepted = null;
-            if (!accepted) _returnPreview(details.offset);
-            widget.coordinator.onEnd();
-          }
-          _dragPreview?.image?.dispose();
-          _dragPreview = null;
-        },
-        feedback: _SnapshotFeedback(
-          count: widget.count,
-          image: _snapshot,
-          size: previewSize,
-          hotspot: () => _hotspot,
-          onProgress: (value) => _liftProgress = value,
+            if (!widget.coordinator.nativeActive) {
+              widget.coordinator.onStart(widget.id);
+            }
+          },
+          onDragEnd: (details) {
+            _flutterActive = false;
+            if (!mounted) return;
+            if (!_handedOff && !widget.coordinator.nativeActive) {
+              final accepted =
+                  widget.coordinator._flutterPointAccepted ??
+                  details.wasAccepted;
+              widget.coordinator._flutterPointAccepted = null;
+              if (!accepted) _returnPreview(details.offset);
+              widget.coordinator.onEnd();
+            }
+            _dragPreview?.image?.dispose();
+            _dragPreview = null;
+          },
+          feedback: _SnapshotFeedback(
+            count: widget.count,
+            image: _snapshot,
+            size: previewSize,
+            hotspot: () => _hotspot,
+            onProgress: (value) => _liftProgress = value,
+          ),
+          child: widget.builder(_previewKey, _ready),
         ),
-        child: widget.builder(_previewKey, _ready),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class _SnapshotFeedback extends StatefulWidget {
@@ -683,17 +705,22 @@ class _LibraryNoteDraggable extends Draggable<String> {
     super.onDragStarted,
     super.onDragEnd,
     required this.allowPointer,
+    required this.onTouchHoldChanged,
   });
   final bool Function(PointerDownEvent) allowPointer;
+  final void Function(int pointer, bool held) onTouchHoldChanged;
   @override
   MultiDragGestureRecognizer createRecognizer(
     GestureMultiDragStartCallback onStart,
-  ) => _LibraryNoteDragRecognizer(allowPointer)..onStart = onStart;
+  ) =>
+      _LibraryNoteDragRecognizer(allowPointer, onTouchHoldChanged)
+        ..onStart = onStart;
 }
 
 class _LibraryNoteDragRecognizer extends ImmediateMultiDragGestureRecognizer {
-  _LibraryNoteDragRecognizer(this.allowPointer);
+  _LibraryNoteDragRecognizer(this.allowPointer, this.onTouchHoldChanged);
   final bool Function(PointerDownEvent) allowPointer;
+  final void Function(int pointer, bool held) onTouchHoldChanged;
 
   @override
   bool isPointerAllowed(PointerDownEvent event) =>
@@ -702,7 +729,12 @@ class _LibraryNoteDragRecognizer extends ImmediateMultiDragGestureRecognizer {
   @override
   MultiDragPointerState createNewPointerState(PointerDownEvent event) {
     if (event.kind == PointerDeviceKind.touch) {
-      return _LibraryTouchDrag(event.position, event.kind, gestureSettings);
+      return _LibraryTouchDrag(
+        event.position,
+        event.kind,
+        gestureSettings,
+        (held) => onTouchHoldChanged(event.pointer, held),
+      );
     }
     return super.createNewPointerState(event);
   }
@@ -715,13 +747,22 @@ const libraryItemDragSlop = 12.0;
 // Resolve on deliberate movement, not the timer: a stationary release
 // must still reach the card's tap or context menu.
 class _LibraryTouchDrag extends MultiDragPointerState {
-  _LibraryTouchDrag(super.initialPosition, super.kind, super.gestureSettings) {
+  _LibraryTouchDrag(
+    super.initialPosition,
+    super.kind,
+    super.gestureSettings,
+    this.onHoldChanged,
+  ) {
     _timer = Timer(libraryItemLift, () {
       _held = true;
+      // Exclude a held source from the full-width drawer swipe before moving.
+      // Taps and the stationary menu still participate in the gesture arena.
+      onHoldChanged(true);
       _startIfMoved();
     });
   }
 
+  final ValueChanged<bool> onHoldChanged;
   late final Timer _timer;
   bool _held = false;
   GestureMultiDragStartCallback? _starter;
@@ -759,6 +800,7 @@ class _LibraryTouchDrag extends MultiDragPointerState {
   @override
   void dispose() {
     _timer.cancel();
+    if (_held) onHoldChanged(false);
     super.dispose();
   }
 }

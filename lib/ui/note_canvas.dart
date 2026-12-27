@@ -110,12 +110,14 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _canvases[editor]?.any((canvas) => canvas.hasPendingPencilInput) ?? false;
 
   final InkRenderCache _cache = InkRenderCache();
+  Set<String>? _retainedInkPages;
   final GestureAudit _audit = GestureAudit.instance;
   late final int _auditCanvas = _audit.createCanvas();
   final Map<int, Offset> _auditTouches = {};
   bool _auditTrackpad = false;
 
   void _auditFrame(List<FrameTiming> frames) {
+    if (!_audit.enabled) return;
     for (final frame in frames) {
       _audit.frame(
         buildMicros: frame.buildDuration.inMicroseconds,
@@ -3429,10 +3431,16 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     if (moving && indices.remove(editor.pageIndex)) {
       indices.add(editor.pageIndex);
     }
-    _cache.retainPages({
+    final retainedPages = {
       for (final index in indices) editor.notebook.pages[index].id,
       ..._departingPages.keys,
-    });
+    };
+    // This canvas owns the cache. Content edits prune each page separately;
+    // viewport updates only need global pruning when page membership changes.
+    if (!setEquals(_retainedInkPages, retainedPages)) {
+      _cache.retainPages(retainedPages);
+      _retainedInkPages = retainedPages;
+    }
     _paperKeys.removeWhere((_, key) => key.currentState == null);
     return [
       for (final entry in _departingPages.entries)
@@ -4007,14 +4015,9 @@ class _OverlayPainter extends CustomPainter {
     this.edgeResizeFrame,
     required this.locked,
     required this.eraserRadius,
-  }) : super(
-         repaint: Listenable.merge([
-           preview,
-           viewport,
-           waiting,
-           controlOpacity,
-         ]),
-       );
+    // The canvas AnimatedBuilder already rebuilds this delegate for viewport
+    // changes. A second repaint subscription also invalidates an empty overlay.
+  }) : super(repaint: Listenable.merge([preview, waiting, controlOpacity]));
   final Animation<double> controlOpacity;
   final _Preview preview;
   final _WaitingInk waiting;
@@ -4030,8 +4033,17 @@ class _OverlayPainter extends CustomPainter {
   final SelectionFrame? edgeResizeFrame;
   final bool locked;
   final double eraserRadius;
+  bool _paintedContent = false;
+  bool get _hasContent =>
+      preview.points.isNotEmpty ||
+      preview.shape != null ||
+      waiting.strokes.any((stroke) => stroke.visible) ||
+      selection != null;
+
   @override
   void paint(Canvas canvas, Size size) {
+    _paintedContent = _hasContent;
+    if (!_paintedContent) return;
     canvas.save();
     canvas.transform(viewport.matrix.storage);
     canvas.translate(pageOffset.dx, pageOffset.dy);
@@ -4180,7 +4192,8 @@ class _OverlayPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_OverlayPainter oldDelegate) => true;
+  bool shouldRepaint(_OverlayPainter oldDelegate) =>
+      _hasContent || oldDelegate._paintedContent;
 }
 
 class _WaitingStroke {

@@ -172,8 +172,10 @@ class NoteSyncDiscovery {
     _timer = Timer.periodic(const Duration(seconds: 10), (_) {
       unawaited(_announce());
     });
-    unawaited(_announce());
-    unawaited(_receive());
+    // The joined socket already queues incoming datagrams. Publish the new
+    // port before borrowing it for a blocking receive; otherwise the first
+    // announcement has to wait out our own one-second read on a quiet LAN.
+    unawaited(_announce().whenComplete(_receive));
   }
 
   /// A newly arrived peer may have missed our previous multicast. Only

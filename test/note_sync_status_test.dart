@@ -76,6 +76,7 @@ class _Sync extends FakeSyncController {
 }
 
 void main() {
+  final visualRun = DateTime.now().microsecondsSinceEpoch;
   for (final (layout, size, scale) in [
     ('phone', const Size(390, 844), 1.0),
     ('narrow', const Size(320, 712), 1.6),
@@ -158,7 +159,7 @@ void main() {
               );
               final bitmap = image.decodePng(png!.buffer.asUint8List())!;
               final file = File(
-                'artifacts/reports/verification/sync-status/$layout-${brightness.name}-$state.jpg',
+                'artifacts/reports/verification/dev80/sdk132/visual/status-$visualRun/$layout-${brightness.name}-$state.jpg',
               );
               await file.parent.create(recursive: true);
               await file.writeAsBytes(image.encodeJpg(bitmap, quality: 92));
@@ -240,7 +241,9 @@ void main() {
               find
                   .ancestor(
                     of: find.byTooltip(name),
-                    matching: find.byType(IconButton),
+                    matching: find.byType(
+                      name == '新建笔记' ? FloatingActionButton : IconButton,
+                    ),
                   )
                   .first,
             );
@@ -253,7 +256,12 @@ void main() {
             expect(bounds.height, closeTo(rect.height, 1), reason: id);
           }
 
-          matchStatus('create');
+          expect(
+            tester.getSize(
+              find.byKey(const ValueKey('library-create-surface')),
+            ),
+            const Size.square(56),
+          );
           matchStatus('import');
           if (size.width < 600) matchStatus('tools');
           final select = find.byKey(const ValueKey('library-select'));
@@ -298,6 +306,10 @@ void main() {
           expect(find.text('待发 3'), findsNothing);
           final entry = find.byTooltip('同步状态');
           expect(entry, findsOneWidget);
+          // The phone pins More while the preceding tools scroll at full size.
+          await tester.ensureVisible(entry);
+          await tester.pumpAndSettle();
+          expect(entry.hitTestable(), findsOneWidget);
           expect(
             tester.getCenter(entry).dx,
             lessThan(tester.getCenter(find.byTooltip('更多工具')).dx),
@@ -513,6 +525,29 @@ void main() {
         );
         checkHeader();
         await capture('relay');
+        for (final (condition, label) in [
+          (NoteSyncQueueCondition.relayAvailable, '可用中继'),
+          (NoteSyncQueueCondition.servicePaused, '对端暂停'),
+        ]) {
+          sync.pendingConditions[phone.route] = condition;
+          sync.update();
+          await tester.pump();
+          await capture('${condition.name}-home-motion-000ms');
+          await tester.pump(const Duration(milliseconds: 110));
+          await capture('${condition.name}-home-motion-110ms');
+          await tester.pumpAndSettle();
+          expect(readout(label), findsOneWidget);
+          expect(readout(phone.name), findsOneWidget);
+          expect(noteSyncStatus(sync), label);
+          checkHeader();
+          await capture('${condition.name}-home-static');
+        }
+        sync.pendingConditions.clear();
+        sync.update();
+        await tester.pumpAndSettle();
+        expect(readout('等待直连'), findsOneWidget);
+        expect(readout('可用中继'), findsNothing);
+        expect(readout('对端暂停'), findsNothing);
         const ipad = NoteSyncDevice(
           name: 'iPad',
           platform: 'ios',
@@ -567,6 +602,8 @@ void main() {
           await tester.tap(find.text('课堂笔记'));
           await tester.pumpAndSettle();
           final icon = find.byTooltip('同步状态');
+          await tester.ensureVisible(icon);
+          await tester.pumpAndSettle();
           await tester.longPress(icon);
           await tester.pumpAndSettle();
           expect(find.textContaining('DongLan · Android'), findsOneWidget);
@@ -585,8 +622,48 @@ void main() {
         expect(find.byType(NoteSyncPanel), findsOneWidget);
         expect(find.text('批次 127'), findsOneWidget);
         expect(find.text('待恢复 1'), findsOneWidget);
-        expect(find.text('等待直连'), findsOneWidget);
+        void checkRelayDestination() {
+          for (final key in [
+            const ValueKey('note-sync-command'),
+            ValueKey(('note-sync-target', phone.route)),
+          ]) {
+            expect(
+              find.descendant(of: find.byKey(key), matching: find.text('等待直连')),
+              findsOneWidget,
+            );
+          }
+        }
+
+        checkRelayDestination();
         await capture('relay-recovery');
+        for (final (condition, label) in [
+          (NoteSyncQueueCondition.relayAvailable, '可用中继'),
+          (NoteSyncQueueCondition.servicePaused, '对端暂停'),
+        ]) {
+          sync.pendingConditions[phone.route] = condition;
+          sync.update();
+          await tester.pump();
+          await capture('${condition.name}-panel-motion-000ms');
+          await tester.pump(const Duration(milliseconds: 110));
+          await capture('${condition.name}-panel-motion-110ms');
+          await tester.pumpAndSettle();
+          for (final key in [
+            const ValueKey('note-sync-command'),
+            ValueKey(('note-sync-target', phone.route)),
+          ]) {
+            expect(
+              find.descendant(of: find.byKey(key), matching: find.text(label)),
+              findsOneWidget,
+            );
+          }
+          expect(sync.relayApprovals, isEmpty);
+          expect(find.widgetWithText(FilledButton, '中继'), findsOneWidget);
+          await capture('${condition.name}-panel-static');
+        }
+        sync.pendingConditions.clear();
+        sync.update();
+        await tester.pumpAndSettle();
+        checkRelayDestination();
         expect(sync.relayApprovals, isEmpty);
         sync
           ..waitingRecovery = 0
@@ -631,7 +708,7 @@ void main() {
           expect(tester.getRect(panel).left, 8);
         }
         expect(surface, findsNothing);
-        expect(find.text('等待直连'), findsOneWidget);
+        checkRelayDestination();
         final relayTarget = find.byKey(
           const ValueKey('note-sync-relay-target'),
         );

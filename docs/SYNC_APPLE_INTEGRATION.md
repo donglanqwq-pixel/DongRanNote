@@ -2,7 +2,9 @@
 
 ## 当前状态
 
-Note 随源码提供 GlobalSend Apple SDK **ABI 1.126**。原生代码来自官方 `GlobalSend-AppleSDK-source-20261221-223006-93cb9e9e.zip`（含安装最近活动查询、账号授权管理、Keychain 查询修正、中继大帧签名修正及同目标多批调度修复）；本项目合包保留既有源码包随附的 curl 8.23.0 与 Mbed TLS 4.1.2 离线源码归档（含 TF-PSA-Crypto 和 framework），其余条目均来自本次官方包。iPad 和 iPhone 通过扫码或系统浏览器独立登录；本机 GlobalSend 不参与构建和独立登录。Apple 没有可用的本机关联入口时不显示该按钮。
+Note 随源码提供 GlobalSend Apple SDK **ABI 1.134**。原生代码来自官方 `GlobalSend-AppleSDK-source-20261227-164034-b323634d.zip`（含 Runtime Dart 适配层、普通文件并行派发、大批次元数据缓存修正、安装最近活动查询、账号授权管理、Keychain 查询修正、中继大帧签名修正及同目标多批调度修复）；本项目合包保留既有源码包随附的 curl 8.23.0 与 Mbed TLS 4.1.2 离线源码归档（含 TF-PSA-Crypto 和 framework），`apple_peer_tls.mm` 中的 `objc_precise_lifetime` 使用显式类型 `dispatch_data_t const`。iPad 和 iPhone 通过扫码或系统浏览器独立登录；本机 GlobalSend 不参与构建和独立登录。Apple 没有可用的本机关联入口时不显示该按钮。
+
+普通文件与笔记同步共用原安装和队列。发送截图时，Note 使用 `gs_batch_dispatch_pump_file_apple` 单独推进对应请求，不等待在途笔记传完。Mac 构建时会检查这个导出符号；真机验收以接收端能打开图片为准。
 
 从 0.4.2+33 起，iPad 与 Windows、Android 使用相同的同步选路。先尝试局域网和公网直连；直连未通时继续发现，点「中继」只批准当前显示的批次与目标。原批次已变化时需重新选择。发送使用 SDK 的 Apple 受限中继调度和原安装钥匙串签名，收件使用同一同步空间的签名轮询，按游标续取，落盘后复用原批次回执。收件方无需另批一次。Xcode 在链接后检查调度、审批、签名轮询与停止轮询的导出符号。
 
@@ -10,7 +12,15 @@ ABI 1.125 增加当前账号与本应用安装授权管理。1.126 扩展安装�
 
 中心通过原有请求按安装覆盖记录最近一次成功建立 SDK 会话或使用有效会话访问中心的 UTC 时间，不补历史、不保存活动轨迹；SDK 只读 `lastActiveAt`。Note 将已知时间转为本地时间显示，未知时隐藏，当前安装标为「本机」。后台联网也会更新时间，该值不表示设备在线或前台操作。未传 `includeActivity` 的旧请求与响应保持不变。GS 已于 2026-12-21 22:45 上线该接口。
 
-ABI 1.124 的 `NativeBatchStore.waitingSyncRelayDetails` 从同一 store 原子读取 `token`、`batchId` 和 `targetDeviceId`，无等待项返回 null；读取不批准中继，点击仍仅使用界面当时的原 token 调用 `approveSyncRelay`。旧 ABI 不作为无等待处理。Runner 链接检查包含对应的 `gs_batch_sync_relay_details` 导出。
+ABI 1.134 的 `runtimeSyncActivity` 从原任务库读取候选批次、目标和批准令牌，并核对目标活动、中心实例和组。读取不批准中继；点击时保留界面当时的令牌、批次与原目标，`approveWhenIdle` 等待在途直连结束再复核。若对端已经收下就不再批准；身份、授权或批次已变化则不代为批准下一条。Runner 链接检查包含 `gs_center_discovery_receive_target`、`gs_batch_dispatch_signal_nearby`、`gs_batch_dispatch_signal_directory`、`gs_batch_sync_relay_details`、`gs_batch_dispatch_evidence` 和 ABI 1.131 新增的 `gs_batch_sync_dispatch_changes`；新接口查询逐安装派发变化，沿用原 store 与任务。Apple 最终链接符号由 Mac 构建后的逐架构检查确认。
+
+iOS / iPadOS 从隐藏或暂停恢复时，即使系统没有触发传输检查点、局域网地址也没变，Note 仍在同一会话内等待两条派发通道归还，重新建立收件监听、附件服务和局域网发现，随后刷新中心目录。短暂失焦不触发重绑。关停返回 BUSY 时保留原句柄，由下一次地址检查重试，不清理原任务。
+
+Flutter 和原生端的恢复请求共用一条队列。即使前台通知早于通道连接，也先处理连接时的检查点快照。原生恢复已要求本轮更换监听时，随后到达的 Flutter 前台刷新沿用新端口。下次挂起重新判断；即使没有传输检查点，也要重建监听。
+
+恢复失败时保留原任务，分别在 0.5、2 和 5 秒后自动重试。如果 SDK 仍明确返回忙（`BUSY`），且应用保持在前台，此后每 15 秒再试一次，直到成功或状态改变。其他错误不继续定时重试。新的检查点、离开前台和关闭执行者都会撤销旧的重试。
+
+触发过传输检查点时，旧端口保持停用，直到新监听接手。新端口先发送局域网公告，再开始阻塞式读包。中心暂时不可达时，只要本地监听有效，前台恢复继续沿用上次目录和已授权的原目标。手动刷新仍会报告中心故障；认证、证书和存储错误按原流程处理。
 
 本地已覆盖分页、重复通知、恢复后的回执隔离及构建脚本。最终链接和 iPad 运行仍需 Mac 与原机验证。
 
@@ -52,7 +62,7 @@ ABI 1.124 的 `NativeBatchStore.waitingSyncRelayDetails` 从同一 store 原子�
 
 Keychain 使用 after-first-unlock、this-device-only，不新增共享 access group。无效或不一致的原安装记录应按 SDK 恢复错误处理，不能暗建新设备或替换原密钥。
 
-`NoteSyncKeyStoreIdentity` 复用原 Windows 身份实现，通过同一公开 `gs_keystore_*` API 支持系统密钥，显式接收宿主 `engineOwnerScope` 并原样传给持久 center。`NoteSyncRuntimeIdentity` 在 Apple 上要求有效的宿主 scope，并选择 `appleTrust`；Windows 原无 scope／系统信任路径及 Android 原 Java Work 路径保持。安装身份、证书与配置仍逐项匹配，失败关闭只释放句柄，不替换原密钥。真实 Windows DLL 的普通／scoped 两条检查均通过：scope 关闭重建后仍用原安装密钥和原 journal 批次；这证明共享层及 C scope 转交，不证明 Keychain 或 Apple TLS。见 `build/apple-sdk-contract/scoped-identity-tests.log`。
+`NoteSyncKeyStoreIdentity` 复用原 Windows 身份实现，通过同一公开 `gs_keystore_*` API 支持系统密钥，显式接收宿主 `engineOwnerScope` 并原样传给持久 center。`NoteSyncRuntimeIdentity` 在 Apple 上要求有效的宿主 scope，并选择 `appleTrust`；Windows 原无 scope／系统信任路径及 Android 原 Java Work 路径保持。安装身份、证书与配置仍逐项匹配，失败关闭只释放句柄，不替换原密钥。真实 Windows DLL 的普通／scoped 两条检查均通过：scope 关闭重建后仍用原安装密钥和原 journal 批次；这证明共享层及 C scope 转交，不证明 Keychain 或 Apple TLS。
 
 收件业务入口复用原 `NoteSyncWindowsReceiver` 的 epoch pin、同步凭据快照、业务提交及补确认链；Apple listener 使用公开 `serveAppleBatchOnce`，只交出普通 download Work，serve 返回并释放业务 pin 后再下载和应用。附件源、下载与 dispatcher 的 worker 根据实际平台调用 Apple 接口；每个 isolate 在同一进程通过 `linked()` 使用原核心，不另开中心或队列。Windows 继续保留原 job wrapper 的关闭合同，Android 继续使用原短准入屏障。上述 Apple 分支仍等待实际目标系统验收。
 
@@ -72,17 +82,16 @@ Keychain 使用 after-first-unlock、this-device-only，不新增共享 access g
 
 ### 发送后台执行保护（2026-12-10 源码候选）
 
-当前使用 1.126 源包，保留 1.116 的执行保护合同。`third_party/globalsend_sdk/apple-transfer/`原样保存官方 `TransferExecution.swift` 和 `AppleTransferExecution.swift`，来源记录在同目录`origin.json`；Runner直接编译这两份薄适配，不链接第二套同步核心。
+当前使用 1.134 源包，保留 1.116 的执行保护合同。`third_party/globalsend_sdk/apple-transfer/`原样保存官方 `TransferExecution.swift` 和 `AppleTransferExecution.swift`，来源记录在同目录`origin.json`；Runner直接编译这两份薄适配，不链接第二套同步核心。
 
 - AppDelegate在启动返回前构造并保留单个`GlobalSendTransferExecution`。前缀为本iOS Bundle的`.sdk.transfer`；Info.plist声明`processing`及`com.donglan.dongrannote.sdk.transfer.*`，最低iOS15不变，编译需要Xcode26+。
 - `TransferExecutionBridge.swift`只保管OS lease。原actor通过根isolate转发begin／finish；文件使用原`note-export_`请求ID，手动资料库同步使用原路由和正文决定的batch ID，在SDK接纳／dispatch前取得lease。自动后台排队不伪装成用户发起的新系统任务。
 - 普通切后台不关闭worker、engine、center、store、密钥或附件源。RECEIVE／NEED_ATTACHMENTS和待应用不结束lease；只有原所有目标的持久applied／cancelled结果，且dispatcher与当前附件服务调用已排空，才释放。
 - 系统过期通过原actor的管理门暂停dispatcher、收件和附件源准入，排空当前有界调用；保留listener、业务仓库、原journal和原ID。回前台恢复同一执行者；正常关闭在实际排空后结束剩余OS lease，不取消持久批次。
+- 原生过期回调只通知 Flutter，不等任务排空。暂停与前台恢复使用上述同一队列。
 - 这条路独立于本机GS。没有增加静音音频、定位、APNs或蓝牙，也没有改变正文／应用凭据的一次业务提交。
 
 GS已补1.116公开字节观测，Note按原batch、device及installation每秒采样原store的`outboundByteProgress`，不进入管理门、访问中心或唤醒调度。只汇总真实TLS正文区间的`sentUniqueBytes`；任一原目标未知则保持未知，不用重传wire字节、文件长度或attempt次数代替。100%仍等待原applied／cancelled及工作排空；过期和空闲停止采样，关闭先等待在途采样。该指标覆盖直连附件HTTPS源，不覆盖inline或relay。SDK的后台URLSession下载和系统择机`BGProcessing`仍是另外的宿主接缝；本轮没有把原native下载假称为OS托管，也没有自动创建冷后台engine。
-
-检查记录位于`artifacts/reports/verification/apple-background-20261210/`：Dart私有桥／过期通知顺序、原收件者暂停恢复及原dispatcher／engine桥共15项通过；真实Windows DLL的原批次前置准入、拒绝后原ID重试、保护与一次业务提交5项通过；受影响8文件分析干净。它们不证明Swift编译或iPad后台可用。独立审查发现的自唤醒循环、最后lease结束后的暂停残留和pin等待期间过期准入窗口均已修正；前台机会测试及100ms原retry=-1探针通过。1.116的14项消费者检查、真实FFI未知值／不改journal／原任务重开1项及最终分析通过；最初新增测试缺参数的编译失败已被修正后的独立通过覆盖。无Mac／Swift／Xcode，官方`cmake/Test-AppleTransferExecution.ps1`、三个Apple切片的类型检查及实际发送中切后台／锁屏尚未运行。
 
 Flutter 的[插件清理回调](https://api.flutter.dev/ios-embedder/protocol_flutter_plugin-p.html)针对插件从 engine 移除，通常发生在 engine 析构，并要求通过 `publish` 注册实例。它不能作为普通页面关闭或 ViewController 重挂的资源回收信号。原[FlutterEngine 公共合同](https://api.flutter.dev/ios-embedder/_flutter_engine_8h_source.html)还允许显式 `destroyContext`；目标版本必须验证这条路径实际停止后，才能回收 scope，不直接照搬 Android 的 engine 查询办法。
 

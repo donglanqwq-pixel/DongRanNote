@@ -32,3 +32,33 @@ if(NOTES_FLUTTER_EPHEMERAL)
   target_link_libraries(notes_window_host_test PRIVATE shell32 ole32 user32 dwmapi
     "${NOTES_FLUTTER_EPHEMERAL}/flutter_windows.dll.lib")
 endif()
+
+# Exercise the real anonymous Target by including desktop_bridge.cpp from the
+# fixture. A baseline source is optional and never substitutes for the current.
+if(NOTES_FLUTTER_EPHEMERAL)
+  foreach(version IN ITEMS current baseline)
+    if(version STREQUAL "baseline" AND NOT NOTES_DRAG_BASELINE_SOURCE)
+      continue()
+    endif()
+    set(target notes_drag_target_${version}_test)
+    set(bridge_runner "${CMAKE_CURRENT_SOURCE_DIR}/../../windows/runner")
+    if(version STREQUAL "baseline")
+      get_filename_component(bridge_runner "${NOTES_DRAG_BASELINE_SOURCE}" DIRECTORY)
+    endif()
+    add_executable(${target} drag_target_test.cpp
+      "${bridge_runner}/transfer_data.cpp" "${bridge_runner}/system_ocr.cpp"
+      "${NOTES_FLUTTER_EPHEMERAL}/cpp_client_wrapper/standard_codec.cc"
+      "${NOTES_FLUTTER_EPHEMERAL}/cpp_client_wrapper/core_implementations.cc")
+    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX)
+    if(version STREQUAL "baseline")
+      target_compile_definitions(${target} PRIVATE "NOTES_BRIDGE_SOURCE=\"${NOTES_DRAG_BASELINE_SOURCE}\"")
+    endif()
+    target_compile_options(${target} PRIVATE /utf-8 /EHsc /W4 /WX /wd4100)
+    target_include_directories(${target} PRIVATE
+      "${NOTES_FLUTTER_EPHEMERAL}" "${NOTES_FLUTTER_EPHEMERAL}/cpp_client_wrapper/include"
+      "${bridge_runner}")
+    target_link_libraries(${target} PRIVATE ole32 shell32 shlwapi windowscodecs gdi32 user32 windowsapp
+      "${NOTES_FLUTTER_EPHEMERAL}/flutter_windows.dll.lib")
+  endforeach()
+endif()

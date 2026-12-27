@@ -13,6 +13,7 @@ import 'toolbar_metrics.dart';
 import 'toolbar_geometry.dart';
 import 'toolbar_hold.dart';
 import 'toolbar_connected_glass.dart';
+import 'library_controls.dart';
 
 const _propertyGap = 28.0;
 const _axisCellFadeMargin = 6.0;
@@ -611,6 +612,7 @@ class _FloatingToolbarState extends State<FloatingToolbar>
   final _secondaryScroll = ScrollController();
   final _secondaryViewportKey = GlobalKey();
   final _primaryGridKey = GlobalKey();
+  Object? _phoneSelectionPosition;
   final _gripGeometryKey = GlobalKey();
   late final AnimationController _orientation;
   late final AnimationController _dockTravel;
@@ -861,9 +863,15 @@ class _FloatingToolbarState extends State<FloatingToolbar>
       _geometryPulse.stop();
       return;
     }
-    _invalidateGeometry();
-
+    // Setting the start value already notifies the geometry listener.
     _geometryPulse.forward(from: 0);
+  }
+
+  void _trackDragGeometry() {
+    // One pulse invalidates siblings before every layout. Keep processing
+    // each pointer's position and edge crossing, without restarting the
+    // animation for every sample received between frames.
+    if (!_geometryPulse.isAnimating) _trackGeometry();
   }
 
   void _setDock(String dock) {
@@ -1423,7 +1431,7 @@ class _FloatingToolbarState extends State<FloatingToolbar>
 
   void _moveDrag(Offset point, Size available, double buttonExtent) {
     if (!_dragging) return;
-    _trackGeometry();
+    _trackDragGeometry();
     final current = _position ?? _defaultPosition;
     setState(() {
       _lastDragPoint = point;
@@ -1865,15 +1873,73 @@ class _FloatingToolbarState extends State<FloatingToolbar>
                     ? viewport.maxHeight
                     : viewport.maxWidth;
                 final contentExtent = vertical ? height : width;
+                if (!secondaryRow &&
+                    LibraryControls.phone(context) &&
+                    !_axisMorph &&
+                    !_primaryActionsMoving &&
+                    !_rowRelocating) {
+                  final selected = items
+                      .whereType<InputToolButton>()
+                      .where((item) => item.pencilSelected)
+                      .firstOrNull;
+                  final sourceKey = widget.propertyAnchorKey ?? selected?.key;
+                  final position = (sourceKey, widget.reversed, vertical);
+                  if (_phoneSelectionPosition != position) {
+                    _phoneSelectionPosition = position;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      final key = sourceKey;
+                      if (mounted &&
+                          _phoneSelectionPosition == position &&
+                          key is GlobalKey &&
+                          key.currentContext != null &&
+                          _primaryScroll.hasClients) {
+                        final source = key.currentContext!.findRenderObject();
+                        final viewport = source == null
+                            ? null
+                            : RenderAbstractViewport.maybeOf(source);
+                        if (source is RenderBox && viewport is RenderBox) {
+                          final viewportBox = viewport as RenderBox;
+                          final sourceBounds = MatrixUtils.transformRect(
+                            source.getTransformTo(viewport),
+                            Offset.zero & source.size,
+                          );
+                          final visible = Offset.zero & viewportBox.size;
+                          if (sourceBounds.left < visible.left - .1 ||
+                              sourceBounds.top < visible.top - .1 ||
+                              sourceBounds.right > visible.right + .1 ||
+                              sourceBounds.bottom > visible.bottom + .1) {
+                            _primaryScroll.position.ensureVisible(
+                              source,
+                              alignment: .5,
+                            );
+                          }
+                        }
+                      }
+                    });
+                  }
+                } else if (!secondaryRow) {
+                  _phoneSelectionPosition = null;
+                }
                 final leading = secondaryRow
                     ? math.max(0.0, viewportExtent - contentExtent)
                     : 0.0;
                 final controller = secondaryRow
                     ? _secondaryScroll
                     : _primaryScroll;
+                final pinnedIndex = widget.reversed ? 0 : items.length - 1;
+                final pinLast =
+                    !secondaryRow &&
+                    LibraryControls.phone(context) &&
+                    !_axisMorph &&
+                    !_primaryLayoutAnimation.isAnimating &&
+                    items.length > 1 &&
+                    items[pinnedIndex].key == const ValueKey('toolbar-more') &&
+                    contentExtent > viewportExtent + .01 &&
+                    viewportExtent >= buttonExtent * 2;
                 double slot(int i) =>
                     _slot(from, ids[i], i) +
-                    (i == items.length - 1 ? spare : 0);
+                    (i == items.length - 1 ? spare : 0) -
+                    (pinLast && widget.reversed ? 1 : 0);
                 final scrollView = SingleChildScrollView(
                   key: ValueKey(key),
                   primary: false,
@@ -1885,59 +1951,66 @@ class _FloatingToolbarState extends State<FloatingToolbar>
                   scrollDirection: vertical ? Axis.vertical : Axis.horizontal,
                   child: SizedBox(
                     key: key == 'toolbar-actions' ? _primaryGridKey : null,
-                    width: width + spare * buttonExtent * (1 - t),
-                    height: height + spare * buttonExtent * t,
+                    width:
+                        width +
+                        spare * buttonExtent * (1 - t) -
+                        (pinLast ? buttonExtent * (1 - t) : 0),
+                    height:
+                        height +
+                        spare * buttonExtent * t -
+                        (pinLast ? buttonExtent * t : 0),
                     child: Stack(
                       children: [
                         for (var i = 0; i < items.length; i++)
-                          Positioned(
-                            left: slot(i) * buttonExtent * (1 - t),
-                            top: slot(i) * buttonExtent * t,
-                            width: buttonExtent,
-                            height: buttonExtent,
-                            // Loosen the grid cell's tight 44/48 constraints.
-                            // Otherwise IconButton's internal 32px Material is
-                            // expanded to the full hit cell and touches peers.
-                            child: _ToolbarAxisCell(
-                              key: key == 'toolbar-actions'
-                                  ? ValueKey('toolbar-primary-morph-cell-$i')
-                                  : null,
-                              resolveOpacity:
-                                  key == 'toolbar-actions' &&
-                                      (_axisMorph ||
-                                          _primaryLayoutAnimation.isAnimating)
-                                  ? (cell) => _axisCellOpacity(cell, t)
-                                  : null,
-                              child: Opacity(
-                                opacity: from.containsKey(ids[i])
-                                    ? 1
-                                    : const Interval(
-                                        .5,
-                                        1,
-                                      ).transform(_primaryProgress),
-                                child: Transform.scale(
-                                  // The diagonal grid pitch contracts during an
-                                  // axis morph. Match the visual envelope to that
-                                  // pitch so adjacent 32px highlights never touch
-                                  // or overlap.
-                                  scale: math.sqrt((1 - t) * (1 - t) + t * t),
-                                  child: Center(
-                                    child: scaleButton(
-                                      items[i] is InputToolButton ||
-                                              items[i] is ToolButton ||
-                                              (items[i] is NoteMenuButton &&
-                                                  (items[i] as NoteMenuButton)
-                                                      .connected)
-                                          ? items[i]
-                                          : _ToolbarPressFeedback(
-                                              child: items[i],
-                                            ),
+                          if (!pinLast || i != pinnedIndex)
+                            Positioned(
+                              left: slot(i) * buttonExtent * (1 - t),
+                              top: slot(i) * buttonExtent * t,
+                              width: buttonExtent,
+                              height: buttonExtent,
+                              // Loosen the grid cell's tight 44/48 constraints.
+                              // Otherwise IconButton's internal 32px Material is
+                              // expanded to the full hit cell and touches peers.
+                              child: _ToolbarAxisCell(
+                                key: key == 'toolbar-actions'
+                                    ? ValueKey('toolbar-primary-morph-cell-$i')
+                                    : null,
+                                resolveOpacity:
+                                    key == 'toolbar-actions' &&
+                                        (_axisMorph ||
+                                            _primaryLayoutAnimation.isAnimating)
+                                    ? (cell) => _axisCellOpacity(cell, t)
+                                    : null,
+                                child: Opacity(
+                                  opacity: from.containsKey(ids[i])
+                                      ? 1
+                                      : const Interval(
+                                          .5,
+                                          1,
+                                        ).transform(_primaryProgress),
+                                  child: Transform.scale(
+                                    // The diagonal grid pitch contracts during an
+                                    // axis morph. Match the visual envelope to that
+                                    // pitch so adjacent 32px highlights never touch
+                                    // or overlap.
+                                    scale: math.sqrt((1 - t) * (1 - t) + t * t),
+                                    child: Center(
+                                      child: scaleButton(
+                                        items[i] is InputToolButton ||
+                                                items[i] is ToolButton ||
+                                                (items[i] is NoteMenuButton &&
+                                                    (items[i] as NoteMenuButton)
+                                                        .connected)
+                                            ? items[i]
+                                            : _ToolbarPressFeedback(
+                                                child: items[i],
+                                              ),
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
                       ],
                     ),
                   ),
@@ -1967,7 +2040,52 @@ class _FloatingToolbarState extends State<FloatingToolbar>
                       },
                     );
                   },
-                  child: scrollView,
+                  child: pinLast
+                      ? Stack(
+                          children: [
+                            Positioned.fill(
+                              left: !vertical && widget.reversed
+                                  ? buttonExtent
+                                  : 0,
+                              top: vertical && widget.reversed
+                                  ? buttonExtent
+                                  : 0,
+                              right: !vertical && !widget.reversed
+                                  ? buttonExtent
+                                  : 0,
+                              bottom: vertical && !widget.reversed
+                                  ? buttonExtent
+                                  : 0,
+                              child: MediaQuery.removePadding(
+                                context: context,
+                                removeTop: true,
+                                removeBottom: true,
+                                removeLeft: true,
+                                removeRight: true,
+                                child: RawScrollbar(
+                                  controller: controller,
+                                  interactive: false,
+                                  thumbVisibility: true,
+                                  thickness: 2,
+                                  radius: const Radius.circular(1),
+                                  child: scrollView,
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              left: widget.reversed ? 0 : null,
+                              top: widget.reversed ? 0 : null,
+                              right: widget.reversed ? null : 0,
+                              bottom: widget.reversed ? null : 0,
+                              width: buttonExtent,
+                              height: buttonExtent,
+                              child: Center(
+                                child: scaleButton(items[pinnedIndex]),
+                              ),
+                            ),
+                          ],
+                        )
+                      : scrollView,
                 );
               },
             ),
@@ -2089,7 +2207,15 @@ class _FloatingToolbarState extends State<FloatingToolbar>
             ),
           );
           final actualToolbar = bounds(surface);
-          final center = actualToolbar.topLeft + Offset(anchorX, anchorY);
+          var center = actualToolbar.topLeft + Offset(anchorX, anchorY);
+          if (LibraryControls.phone(context) &&
+              !_propertySwitchAnimation.isAnimating) {
+            final source = widget.propertyAnchorKey?.currentContext
+                ?.findRenderObject();
+            if (source is RenderBox && source.attached && source.hasSize) {
+              center = bounds(source).center;
+            }
+          }
           return ConnectedToolbarGeometry(
             center,
             bounds(panel),
@@ -2607,7 +2733,7 @@ class _FloatingToolbarState extends State<FloatingToolbar>
                                                     _trackGeometry();
                                                   },
                                                   onPanUpdate: (event) => setState(() {
-                                                    _trackGeometry();
+                                                    _trackDragGeometry();
                                                     _bubblePosition = Offset(
                                                       travel.dx == 0
                                                           ? 1

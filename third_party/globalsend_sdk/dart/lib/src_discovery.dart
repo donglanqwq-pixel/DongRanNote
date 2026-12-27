@@ -18,10 +18,68 @@ typedef _DiscoverySinkC = Int32 Function(
   UintPtr,
 );
 
+final class _DiscoveryTarget extends Struct {
+  external _IdentityView instanceId;
+  external _IdentityView groupId;
+  external _IdentityView deviceId;
+  external _IdentityView applicationId;
+  external _IdentityView installationId;
+  external _IdentityView service;
+}
+
+typedef _DiscoveryTargetSinkC = Int32 Function(
+  Pointer<Void>,
+  Pointer<_DiscoveryTarget>,
+);
+
+/// Identity from one accepted nearby announcement. It is not a grant, a
+/// connection result or an address to persist. Link announcements have no
+/// batch service and cannot wake a batch.
+final class NativeDiscoveryTarget {
+  NativeDiscoveryTarget._(_DiscoveryTarget value)
+    : instanceId = _copyLinkId(value.instanceId),
+      groupId = _copyLinkId(value.groupId),
+      deviceId = _copyLinkId(value.deviceId),
+      applicationId = _copyLinkId(value.applicationId),
+      installationId = _copyLinkId(value.installationId),
+      service = value.service.length == 0 ? '' : _copyLinkId(value.service);
+
+  final String instanceId,
+      groupId,
+      deviceId,
+      applicationId,
+      installationId,
+      service;
+
+  @override
+  bool operator ==(Object other) =>
+      other is NativeDiscoveryTarget &&
+      instanceId == other.instanceId &&
+      groupId == other.groupId &&
+      deviceId == other.deviceId &&
+      applicationId == other.applicationId &&
+      installationId == other.installationId &&
+      service == other.service;
+
+  @override
+  int get hashCode => Object.hash(
+    instanceId,
+    groupId,
+    deviceId,
+    applicationId,
+    installationId,
+    service,
+  );
+}
+
 extension GlobalSendLocalDiscovery on GlobalSendNative {
   bool get supportsLocalDiscovery =>
       abiVersion >= 0x00010021 &&
       featureBits & (8 | 4294967296) == (8 | 4294967296);
+
+  bool get supportsDiscoveryTarget =>
+      supportsLocalDiscovery &&
+      _library.providesSymbol('gs_center_discovery_receive_target');
 }
 
 T _withDiscoveryRevocation<T>(
@@ -180,43 +238,120 @@ extension NativeCenterLocalDiscovery on NativeCenterClient {
     required String actualSourceIp,
     required Uint8List datagram,
     required NativeKnownRevoked knownRevoked,
+  }) =>
+      _receiveDiscovery(groupId, actualSourceIp, datagram, knownRevoked, null);
+
+  /// ABI 1.133. Use *instead of* receiveDiscovery for a datagram. A second
+  /// receive of the same signed announcement is a replay and returns null.
+  NativeDiscoveryTarget? receiveDiscoveryTarget({
+    required String groupId,
+    required String actualSourceIp,
+    required Uint8List datagram,
+    required NativeKnownRevoked knownRevoked,
   }) {
+    _requireLive();
+    if (!_api.core.supportsDiscoveryTarget) {
+      throw const NativeCenterException(4, 0, -1);
+    }
+    late NativeDiscoveryTarget result;
+    final sink = NativeCallable<_DiscoveryTargetSinkC>.isolateLocal((
+      Pointer<Void> _,
+      Pointer<_DiscoveryTarget> value,
+    ) {
+      result = NativeDiscoveryTarget._(value.ref);
+      return NativeCallStatus.ok.index;
+    }, exceptionalReturn: 3);
+    try {
+      final accepted = _receiveDiscovery(
+        groupId,
+        actualSourceIp,
+        datagram,
+        knownRevoked,
+        sink.nativeFunction,
+      );
+      return accepted ? result : null;
+    } finally {
+      sink.close();
+    }
+  }
+
+  bool _receiveDiscovery(
+    String groupId,
+    String actualSourceIp,
+    Uint8List datagram,
+    NativeKnownRevoked knownRevoked,
+    Pointer<NativeFunction<_DiscoveryTargetSinkC>>? sink,
+  ) {
     _requireDiscovery();
     final group = _identityEncoded(groupId, 128);
     final source = _identityEncoded(actualSourceIp, 128);
     _identityLength(datagram.length, 16384);
-    final receive = _api.core._library
-        .lookupFunction<
-          Int32 Function(
-            Uint64,
-            _IdentityView,
-            _IdentityView,
-            _IdentityView,
-            Pointer<Void>,
-            Pointer<NativeFunction<_KnownRevokedC>>,
-          ),
-          int Function(
-            int,
-            _IdentityView,
-            _IdentityView,
-            _IdentityView,
-            Pointer<Void>,
-            Pointer<NativeFunction<_KnownRevokedC>>,
-          )
-        >('gs_center_discovery_receive');
+    final library = _api.core._library;
     _sendingListedLink = true;
     try {
       return _withDiscoveryRevocation(
         knownRevoked,
         (revoked, rethrowFailure) => using((arena) {
-          final status = receive(
-            _handle,
-            _identityBytes(group, arena),
-            _identityBytes(source, arena),
-            _identityBytes(datagram, arena),
-            nullptr,
-            revoked,
-          );
+          final groupView = _identityBytes(group, arena);
+          final ip = _identityBytes(source, arena);
+          final bytes = _identityBytes(datagram, arena);
+          final int status;
+          if (sink == null) {
+            final receive = library
+                .lookupFunction<
+                  Int32 Function(
+                    Uint64,
+                    _IdentityView,
+                    _IdentityView,
+                    _IdentityView,
+                    Pointer<Void>,
+                    Pointer<NativeFunction<_KnownRevokedC>>,
+                  ),
+                  int Function(
+                    int,
+                    _IdentityView,
+                    _IdentityView,
+                    _IdentityView,
+                    Pointer<Void>,
+                    Pointer<NativeFunction<_KnownRevokedC>>,
+                  )
+                >('gs_center_discovery_receive');
+            status = receive(_handle, groupView, ip, bytes, nullptr, revoked);
+          } else {
+            final receive = library
+                .lookupFunction<
+                  Int32 Function(
+                    Uint64,
+                    _IdentityView,
+                    _IdentityView,
+                    _IdentityView,
+                    Pointer<Void>,
+                    Pointer<NativeFunction<_KnownRevokedC>>,
+                    Pointer<Void>,
+                    Pointer<NativeFunction<_DiscoveryTargetSinkC>>,
+                  ),
+                  int Function(
+                    int,
+                    _IdentityView,
+                    _IdentityView,
+                    _IdentityView,
+                    Pointer<Void>,
+                    Pointer<NativeFunction<_KnownRevokedC>>,
+                    Pointer<Void>,
+                    Pointer<NativeFunction<_DiscoveryTargetSinkC>>,
+                  )
+                >('gs_center_discovery_receive_target');
+            status = receive(
+              _handle,
+              groupView,
+              ip,
+              bytes,
+              nullptr,
+              revoked,
+              nullptr,
+              sink,
+            );
+          }
           rethrowFailure();
           if (status == NativeCallStatus.noContent.index) return false;
           _check(status);
@@ -297,5 +432,4 @@ extension NativeCenterLocalDiscovery on NativeCenterClient {
       _sendingListedLink = false;
     }
   }
-
 }

@@ -8,10 +8,6 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     Invoke-ProjectEnvironment -ProjectRoot $root -Action {
-        $process = [Diagnostics.Process]::GetCurrentProcess()
-        if ($process.PriorityClass -notin @('Idle', 'BelowNormal')) {
-            $process.PriorityClass = 'BelowNormal'
-        }
         $buildRoot = [IO.Path]::GetFullPath((Join-Path $root 'build')) + [IO.Path]::DirectorySeparatorChar
         $releaseRoot = [IO.Path]::GetFullPath((Join-Path $root 'artifacts/releases')) + [IO.Path]::DirectorySeparatorChar
         function Test-ProjectPackagePath([string]$Path) {

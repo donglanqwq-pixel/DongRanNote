@@ -140,7 +140,9 @@ class NoteSyncBusinessPort {
       reply.send({'id': id, 'ok': false, 'error': _encodeFailure(error)});
     } finally {
       // Only operation names, never identifiers, receipt contents or paths.
-      if (elapsed.elapsedMilliseconds >= 1000) {
+      if (elapsed.elapsedMilliseconds >= 1000 ||
+          (const bool.fromEnvironment('NOTE_TRACE_SYNC_START') &&
+              message['method'] == 'content-protection')) {
         debugPrint('NoteRX business ${message['method']} ${elapsed.elapsedMilliseconds}ms');
       }
       if (--_active == 0) {

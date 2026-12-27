@@ -20,6 +20,7 @@ import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/note_square_palette.dart';
 import 'package:lightweight_notes/ui/paper_style_controls.dart';
+import 'package:lightweight_notes/ui/utility_section.dart';
 
 import 'support/font_fixtures.dart';
 
@@ -59,6 +60,61 @@ void main() {
       await (FontLoader(
         entry.key,
       )..addFont(loadFontFixture(entry.value))).load();
+    }
+  });
+
+  testWidgets('retained HSL controls leave no orphaned slider portals', (
+    tester,
+  ) async {
+    final palette = NoteColorControls(
+      keyPrefix: 'test',
+      color: 0xff3170bc,
+      initialColor: 0xff3170bc,
+      onChanged: (_) {},
+    );
+    for (final open in [false, true, false]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RetainedUtilityContent(
+              prebuild: true,
+              expanded: open,
+              child: palette,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(Slider, skipOffstage: false), findsNWidgets(3));
+      expect(find.byType(Slider), open ? findsNWidgets(3) : findsNothing);
+
+      // A portal can be attached to the window's raw tree but missing from
+      // the traversal order sent to the native accessibility bridge.
+      final root = tester
+          .binding
+          .renderViews
+          .single
+          .owner!
+          .semanticsOwner!
+          .rootSemanticsNode!;
+      final reachable = <int>{};
+      void visit(SemanticsNode node) {
+        reachable.add(node.id);
+        node
+            .debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder)
+            .forEach(visit);
+      }
+
+      visit(root);
+      bool checkPortal(SemanticsNode node) {
+        if (node.traversalChildIdentifier != null) {
+          expect(reachable, contains(node.id), reason: 'expanded: $open');
+        }
+        node.visitChildren(checkPortal);
+        return true;
+      }
+
+      checkPortal(root);
     }
   });
 

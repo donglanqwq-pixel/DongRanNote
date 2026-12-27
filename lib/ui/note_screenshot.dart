@@ -96,16 +96,36 @@ Rect screenshotPixelRegion(ui.Image image, Rect normalized) {
   if (!normalized.isFinite) throw const FormatException('截图区域无效');
   final crop = normalized.intersect(const Rect.fromLTWH(0, 0, 1, 1));
   if (crop.isEmpty) throw const FormatException('请先框选截图区域');
-  return Rect.fromLTRB(
-    (crop.left * image.width).floorToDouble(),
-    (crop.top * image.height).floorToDouble(),
-    (crop.right * image.width).ceilToDouble(),
-    (crop.bottom * image.height).ceilToDouble(),
+  // A physical edge can round-trip through logical coordinates as e.g.
+  // 700.0000000000001. Keep real fractional coverage, including tiny crops.
+  double edge(double value) {
+    final nearest = value.roundToDouble();
+    return (nearest - value).abs() < 1e-9 ? nearest : value;
+  }
+
+  (double, double) bounds(double start, double end) {
+    final low = edge(start).floorToDouble(), high = edge(end).ceilToDouble();
+    return low < high
+        ? (low, high)
+        : (start.floorToDouble(), end.ceilToDouble());
+  }
+
+  final (left, right) = bounds(
+    crop.left * image.width,
+    crop.right * image.width,
   );
+  final (top, bottom) = bounds(
+    crop.top * image.height,
+    crop.bottom * image.height,
+  );
+  return Rect.fromLTRB(left, top, right, bottom);
 }
 
 Future<PreparedNoteFile> prepareScreenshot(ui.Image source, Rect crop) async {
   final pixels = screenshotPixelRegion(source, crop);
+  if (pixels.width == source.width && pixels.height == source.height) {
+    return _encodeScreenshot(source);
+  }
   final recorder = ui.PictureRecorder();
   Canvas(recorder).drawImageRect(
     source,
@@ -117,18 +137,22 @@ Future<PreparedNoteFile> prepareScreenshot(ui.Image source, Rect crop) async {
   ui.Image? image;
   try {
     image = await picture.toImage(pixels.width.toInt(), pixels.height.toInt());
-    final data = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (data == null) throw StateError('无法生成截图');
-    final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
-    return PreparedNoteFile(
-      bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-      filename: '截图-$stamp.png',
-      mimeType: 'image/png',
-    );
+    return await _encodeScreenshot(image);
   } finally {
     image?.dispose();
     picture.dispose();
   }
+}
+
+Future<PreparedNoteFile> _encodeScreenshot(ui.Image image) async {
+  final data = await image.toByteData(format: ui.ImageByteFormat.png);
+  if (data == null) throw StateError('无法生成截图');
+  final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
+  return PreparedNoteFile(
+    bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    filename: '截图-$stamp.png',
+    mimeType: 'image/png',
+  );
 }
 
 class NoteScreenshotDialog extends StatefulWidget {

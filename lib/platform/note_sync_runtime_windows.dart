@@ -18,7 +18,15 @@ import 'note_sync_android_transport_bridge.dart';
 import 'note_sync_business_port.dart';
 import 'note_sync_delivery_errors.dart';
 import 'note_sync_dispatch_wakeup.dart';
-import 'note_file_dispatch_wakeup.dart';
+
+import 'package:globalsend_native/globalsend_runtime.dart'
+    show
+        RuntimePublication,
+        RuntimePublicationDeferred,
+        RuntimeReachabilitySource,
+        RuntimeRelayApproval,
+        runtimeSyncActivity;
+
 import 'note_sync_discovery.dart';
 import 'note_sync_addresses.dart';
 import 'note_sync_directory_audience.dart';
@@ -30,7 +38,11 @@ import 'note_sync_merge_metadata.dart';
 import 'note_sync_target_plan.dart';
 import 'note_sync_managed_peers.dart';
 import 'note_sync_receiver_execution.dart';
-import 'note_sync_controller.dart' show noteSyncDirectEvidenceLifetime;
+import 'note_sync_controller.dart'
+    show
+        NoteSyncQueueCondition,
+        NoteSyncRouteKind,
+        noteSyncDirectEvidenceLifetime;
 import 'note_sync_relay_page.dart';
 import 'note_sync_business.dart';
 import '../data/store_contract.dart';
@@ -197,8 +209,7 @@ Future<void> noteSyncWindowsRuntime(
 
     // Both views come from the same authenticated, paginated catalogue.
     // Retain file capabilities, not just Note installations, on the first read.
-    Future<_DeviceCatalog> readCatalog() async {
-      await identity!.refresh();
+    _DeviceCatalog currentCatalog() {
       refreshPublicIdentity();
       final rows = <Map<String, dynamic>>[];
       final recipients = <Map<String, dynamic>>[];
@@ -257,6 +268,17 @@ Future<void> noteSyncWindowsRuntime(
       return (notes: rows, files: recipients);
     }
 
+    Future<_DeviceCatalog> readCatalog() async {
+      await identity!.refresh();
+      return currentCatalog();
+    }
+
+    Map<String, dynamic> catalogPage(_DeviceCatalog listing) => {
+      'groupId': group(),
+      'installations': listing.notes,
+      'fileRecipients': listing.files,
+    };
+
     Future<_DeviceCatalog> catalog() async {
       final active = session;
       return active == null
@@ -307,17 +329,16 @@ Future<void> noteSyncWindowsRuntime(
       }
     }
 
-    void emitStatus() {
+    Map<String, dynamic> currentStatus() => {
+      ...publicIdentity(),
+      'targets': targets,
+      'managedPeers': managedPeers.rows,
+      if (session != null) ...session.status(),
+    };
+
+    void emitStatus([Map<String, dynamic>? snapshot]) {
       if (draining) return;
-      reply.send({
-        'event': 'status',
-        'value': {
-          ...publicIdentity(),
-          'targets': targets,
-          'managedPeers': managedPeers.rows,
-          if (session != null) ...session.status(),
-        },
-      });
+      reply.send({'event': 'status', 'value': snapshot ?? currentStatus()});
     }
 
     Future<void> prepareIdentity(String origin, String prefix) async {
@@ -694,12 +715,7 @@ Future<void> noteSyncWindowsRuntime(
             });
             value = name;
           case 'catalog':
-            final listing = await catalog();
-            value = {
-              'groupId': group(),
-              'installations': listing.notes,
-              'fileRecipients': listing.files,
-            };
+            value = catalogPage(await catalog());
           case 'account-authorizations':
             value = await session!.withCenter(() async {
               await identity!.refresh();
@@ -737,10 +753,6 @@ Future<void> noteSyncWindowsRuntime(
               }
               return {'username': username, 'installations': rows};
             }, trackSyncError: false);
-          case 'file-selection':
-            if (Platform.isWindows && session?.fileDriver == null) {
-              session?.driver?.selectingFileTarget(args == true);
-            }
           case 'file-recipients':
             throw StateError('请先配置同步身份');
           case 'file-submit':
@@ -896,26 +908,32 @@ Future<void> noteSyncWindowsRuntime(
             await saveTargets(selected);
             try {
               await session?.refresh(targets);
-            } catch (_) {
-              session?.errors['center'] = '同步状态刷新失败';
+            } catch (error) {
+              session?.recordCenterFailure(error);
             }
             value = targets;
           case 'refresh':
-            session?.discovery?.announceNow();
+            final rebind = args is Map && args['rebindAfterSuspension'] == true;
+            if (!rebind) session?.discovery?.announceNow();
+            Map<String, dynamic>? page;
             if (session == null) {
               await identity!.refresh();
               refreshPublicIdentity();
               refreshPeers();
+              page = catalogPage(currentCatalog());
+            } else {
+              await session.refresh(
+                targets,
+                restartReceiver: true,
+                rebindAfterSuspension: rebind,
+                onRefreshed: () => page = catalogPage(currentCatalog()),
+              );
             }
-            await session?.refresh(targets, restartReceiver: true);
-            value = publicIdentity();
+            value = {...publicIdentity(), 'catalog': page};
           case 'status':
-            value = {
-              ...publicIdentity(),
-              'targets': targets,
-              'managedPeers': managedPeers.rows,
-              if (session != null) ...session.status(),
-            };
+            final snapshot = currentStatus();
+            emitStatus(snapshot);
+            value = snapshot;
           case 'attach':
             if (identitySnapshot['registered'] != true) {
               throw StateError('请先登记同步安装');
@@ -944,9 +962,13 @@ Future<void> noteSyncWindowsRuntime(
             if (draining) session.beginDrain();
             try {
               session.isRemovedPeer = managedPeers.removed;
-              await session.refresh(targets);
-            } catch (_) {
-              session.errors['center'] = '同步状态刷新失败';
+              session.selected = List.of(targets);
+              // The startup publication just reconciled durable holds and
+              // opened each listener with its attachment scopes. Only the
+              // directory handoff remains; later refreshes still reconcile.
+              if (!draining) await session.withCenter(session.refreshDirectory);
+            } catch (error) {
+              session.recordCenterFailure(error);
             }
             if (!draining) session.relay = _RelayInbox(session)..schedule();
             value = {
@@ -969,32 +991,53 @@ Future<void> noteSyncWindowsRuntime(
             session.emitStatus();
           case 'mobile-policy':
             final active = session!;
-            await active.withCenter(() async {
+            await active.manageRuntime(() async {
               active.mobileAuto = args == true;
               await active.updateNetworkMode();
-            }, centerOperation: false);
+            });
             value = active.status();
           case 'receive-now':
             final active = session!;
-            await active.withCenter(
-              active.manualMobileSync,
-              centerOperation: false,
-            );
+            await active.manageRuntime(() async {
+              await active.updateNetworkMode();
+              if (active.androidTransport?.mobile.restricted == true) {
+                await active.publishManual();
+              }
+            });
             value = active.status();
           case 'approve-sync-relay':
             final active = session!;
-            await active.withCenter(() async {
+            await active.manageRuntime(() async {
               await active.updateNetworkMode();
-              final token = args as int;
-              if (active.store.waitingSyncRelay != token) {
+              final selection =
+                  args as ({int token, String batchId, String deviceId});
+              final plan = active.outbound.plan(selection.batchId);
+              final target = plan?.targets
+                  .where((t) => t.deviceId == selection.deviceId)
+                  .singleOrNull;
+              if (target == null || plan?.service != 'syncBatch') {
                 throw StateError('同步任务已变化，请重新查看');
               }
-              active.store.approveSyncRelay(token);
-              if (active.androidTransport?.mobile.awaitingTap == true) {
-                await active.manualMobileSync();
+              final approval = await active.driver!.session.approveWhenIdle(
+                token: selection.token,
+                batchId: selection.batchId,
+                target: target,
+              );
+              switch (approval) {
+                case RuntimeRelayApproval.approved:
+                  if (active.androidTransport?.mobile.awaitingTap == true) {
+                    await active.publishManual();
+                  }
+                case RuntimeRelayApproval.alreadyReceived:
+                  return;
+                case RuntimeRelayApproval.stale:
+                  throw StateError('同步任务已变化，请重新查看');
+                case RuntimeRelayApproval.blocked:
+                  throw StateError('当前批次暂时无法使用中继，请稍后重试');
+                case RuntimeRelayApproval.interrupted:
+                  throw StateError('连接状态已变化，请重新确认');
               }
-              active.driver?.signal(NativeDispatchSignal.reconciled);
-            }, centerOperation: false);
+            });
             value = active.status();
           case 'submit':
             final prepared = args is Map ? args['prepared'] : args;
@@ -1002,6 +1045,7 @@ Future<void> noteSyncWindowsRuntime(
               prepared as NoteLibraryPreparedOutgoing,
               targets,
               userInitiated: args is Map && args['userInitiated'] == true,
+              reconcile: args is Map && args['reconcile'] == true,
             );
           case 'execution-checkpoint':
             await session?.checkpointExecution();
@@ -1034,10 +1078,10 @@ Future<void> noteSyncWindowsRuntime(
         // rescanning and publishing that state on every poll or selection.
         if (!const {
           'close',
+          'status',
           'approve',
           'file-transfer',
           'file-transfers',
-          'file-selection',
         }.contains(request['op'])) {
           emitStatus();
         }
@@ -1095,10 +1139,20 @@ Future<void> noteSyncWindowsRuntime(
             : error is FormatException
             ? error.message
             : '同步操作未完成；原安装和任务已保留';
+        // On resume a live local receiver can keep accepting authenticated
+        // peers even when the optional center refresh has to wait. Keep auth,
+        // TLS, storage and listener failures on the ordinary error path.
+        final centerUnavailable =
+            (request['op'] == 'refresh' || request['op'] == 'catalog') &&
+            session?.canContinueLocally(error) == true;
+        if (centerUnavailable) session?.emitStatus();
         reply.send({
           'id': request['id'],
           'ok': false,
-          'error': accountError ?? managementError ?? safe,
+          'error': centerUnavailable
+              ? '暂时无法刷新设备目录，请稍后重试'
+              : accountError ?? managementError ?? safe,
+          if (centerUnavailable) 'centerUnavailable': true,
           if (error is NoteSyncIdentityError && identity == null)
             'identityFailure': true,
           'busy':
@@ -1344,6 +1398,8 @@ bool _workDenied(
   }
 }
 
+typedef _DeviceRoute = (String, String, String, String);
+
 class _Session {
   _Session(
     this.core,
@@ -1365,7 +1421,6 @@ class _Session {
   List<Set<String>> startupSnapshots = const [];
   late NoteSyncBusinessClient client;
   NoteSyncDispatchWakeup? driver;
-  NoteFileDispatchWakeup? fileDriver;
   _RelayInbox? relay;
   NoteSyncAppleTransferClient? transfers;
   final transferTargets = <String, List<NativeDispatchTarget>>{};
@@ -1384,32 +1439,141 @@ class _Session {
   String? testPublishedIp;
   int discoveryDatagrams = 0;
   NativeDispatchReport? report;
-  final _directConnections = <(String, String, String), int>{};
-  Timer? _directExpiry;
+  final _routes =
+      <
+        _DeviceRoute,
+        ({NoteSyncRouteKind kind, DateTime observedAt, bool inbound})
+      >{};
+  // A preflight is scoped to one queued batch; a reply on another batch
+  // cannot create or extend it, even for the same installation.
+  final _conditions =
+      <
+        (String, _DeviceRoute),
+        ({NoteSyncQueueCondition kind, DateTime until})
+      >{};
+  Timer? _routeExpiry;
+
+  void _clearRoutes() {
+    _routes.clear();
+    _conditions.clear();
+    _routeExpiry?.cancel();
+  }
+
+  StreamSubscription<void>? _dispatchChanges;
+  int _dispatchCursor = 0;
+  bool _routesDirty = false;
+
+  void _readDispatchChanges() {
+    if (!_routesDirty || managing || executionPaused || draining || closing) {
+      return;
+    }
+    final session = driver?.session;
+    if (session == null) return;
+    try {
+      final page = session.syncDispatchChanges(after: _dispatchCursor);
+      // A reset invalidates SDK dispatch observations, not an independent
+      // authenticated receipt on our local listener.
+      if (page.reset) {
+        _routes.removeWhere((_, value) => !value.inbound);
+        _conditions.clear();
+      }
+      for (final row in page.targets) {
+        _observeDispatch(row.batchId, row.target);
+      }
+      // Even an empty page advances past unrelated file and group activity.
+      _dispatchCursor = page.cursor;
+      _routesDirty = false;
+      if (page.reset || page.targets.isNotEmpty) _expireRoutes();
+    } on GlobalSendNativeException {
+      // Retry on the next status opportunity, without delaying delivery.
+    }
+  }
 
   void observeDirectPeer(NativeLinkEndpoint peer) {
     if (closing || draining || executionPaused) return;
-    _directConnections[(
-          peer.deviceId,
-          peer.applicationId,
-          peer.installationId,
-        )] =
-        DateTime.now().millisecondsSinceEpoch;
-    _expireDirectConnections();
+    _routes[(
+      peer.deviceId,
+      peer.applicationId,
+      peer.installationId,
+      _space,
+    )] = (
+      kind: NoteSyncRouteKind.direct,
+      observedAt: DateTime.now(),
+      inbound: true,
+    );
+    _expireRoutes();
     emitStatus();
   }
 
-  void _expireDirectConnections() {
-    _directExpiry?.cancel();
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final lifetime = noteSyncDirectEvidenceLifetime.inMilliseconds;
-    _directConnections.removeWhere(
-      (_, observed) => observed > now || now - observed >= lifetime,
-    );
-    if (_directConnections.isEmpty || closing || draining) return;
-    final oldest = _directConnections.values.reduce((a, b) => a < b ? a : b);
-    _directExpiry = Timer(Duration(milliseconds: oldest + lifetime - now), () {
-      _expireDirectConnections();
+  // Read only the original target. Never reinterpret a queue-level pump
+  // result as a reply from a particular installation.
+  void _observeDispatch(String batchId, NativeDispatchTarget target) {
+    if (executionPaused || draining || closing) return;
+    try {
+      final now = DateTime.now();
+      final reply = driver?.session.targetReachability(
+        batchId: batchId,
+        target: target,
+      );
+      if (reply == null) return;
+      final route = (
+        target.deviceId,
+        target.applicationId,
+        target.installationId,
+        target.spaceId,
+      );
+      final key = (batchId, route);
+      if (reply.servicePausedValidFor case final lifetime?) {
+        _conditions[key] = (
+          kind: NoteSyncQueueCondition.servicePaused,
+          until: now.add(lifetime),
+        );
+      } else if (reply.relayAvailableValidFor case final lifetime?) {
+        _conditions[key] = (
+          kind: NoteSyncQueueCondition.relayAvailable,
+          until: now.add(lifetime),
+        );
+      } else {
+        _conditions.remove(key);
+      }
+      final age = reply.age;
+      if (age == null || age >= noteSyncDirectEvidenceLifetime) return;
+      final kind = switch (reply.source) {
+        RuntimeReachabilitySource.directReply => NoteSyncRouteKind.direct,
+        RuntimeReachabilitySource.relayReply => NoteSyncRouteKind.relay,
+        RuntimeReachabilitySource.attachmentUnreachable =>
+          NoteSyncRouteKind.attachmentUnreachable,
+        RuntimeReachabilitySource.directAttemptFailed =>
+          NoteSyncRouteKind.directAttemptFailed,
+        RuntimeReachabilitySource.unknown => null,
+      };
+      if (kind == null) return;
+      final observed = now.subtract(age);
+      final previous = _routes[route];
+      if (previous == null || observed.isAfter(previous.observedAt)) {
+        _routes[route] = (kind: kind, observedAt: observed, inbound: false);
+      }
+    } on GlobalSendNativeException {
+      // Missing observations must not block the queue or its receipts.
+    }
+  }
+
+  void _expireRoutes() {
+    _routeExpiry?.cancel();
+    final now = DateTime.now();
+    _routes.removeWhere((_, value) {
+      final age = now.difference(value.observedAt);
+      return age.isNegative || age >= noteSyncDirectEvidenceLifetime;
+    });
+    _conditions.removeWhere((_, fact) => !fact.until.isAfter(now));
+    if (closing || draining) return;
+    final deadlines = _routes.values
+        .map((e) => e.observedAt.add(noteSyncDirectEvidenceLifetime))
+        .followedBy(_conditions.values.map((e) => e.until));
+    if (deadlines.isEmpty) return;
+    final first = deadlines.reduce((a, b) => a.isBefore(b) ? a : b);
+    _routeExpiry = Timer(first.difference(now), () {
+      _expireRoutes();
       emitStatus();
     });
   }
@@ -1443,6 +1607,18 @@ class _Session {
     if (_applying.add((source, batch))) emitStatus();
   }
 
+  bool canContinueLocally(Object error) =>
+      error is NativeCenterException &&
+      (error.callStatus == NativeCallStatus.networkError ||
+          error.callStatus == NativeCallStatus.deadlineExceeded) &&
+      bindings.values.any((binding) => binding.canReceive);
+
+  // A directory request can fail while LAN delivery still works. Return
+  // failures to the caller, but don't mark unrelated edits as failed.
+  void recordCenterFailure(Object error) {
+    if (!canContinueLocally(error)) errors['center'] = '同步中心操作未完成';
+  }
+
   String? get lastError =>
       errors.values.firstOrNull ??
       (identity.declarationPending ? '发送文件能力声明待重试' : null);
@@ -1468,8 +1644,10 @@ class _Session {
     refreshTimer?.cancel();
     addressTimer?.cancel();
     publicationTimer?.cancel();
-    unawaited(driver?.pause());
-    unawaited(fileDriver?.pause());
+    // Fence both lanes immediately. close() also joins the active publication.
+    driver?.session.pause().catchError((Object _) {
+      errors['shutdown'] = '正在等待同步任务结束';
+    });
     for (final binding in bindings.values) {
       unawaited(binding.receiving?.pauseAtCheckpoint());
     }
@@ -1477,14 +1655,36 @@ class _Session {
 
   bool hasStore = false, hasClient = false;
   Future<void>? refreshing;
+  bool _rebindAfterSuspensionPending = false;
   Future<void> management = Future<void>.value();
   bool managing = false;
   Future<T> withCenter<T>(
     FutureOr<T> Function() operation, {
     bool centerOperation = true,
     bool trackSyncError = true,
-  }) {
-    final result = management.catchError((Object _) {}).then((_) async {
+  }) => manageRuntime(() async {
+    Future<T> run() async {
+      try {
+        if (centerOperation) await relay?.yieldCenter();
+        final value = await operation();
+        if (centerOperation) onIdentityRefreshed();
+        if (centerOperation && trackSyncError) errors.remove('center');
+        return value;
+      } catch (error) {
+        if (centerOperation && trackSyncError) recordCenterFailure(error);
+        rethrow;
+      }
+    }
+
+    final runtime = driver?.session;
+    return runtime == null ? run() : runtime.withDispatcherIdle(run);
+  });
+
+  // The SDK serializes its own publications, policy changes and dispatcher
+  // loans. Only the Android receive bridge and Note's prepared snapshot are
+  // owned by this outer lane. Never re-enter it from an SDK callback.
+  Future<T> manageRuntime<T>(Future<T> Function() operation) {
+    final result = management.then((_) async {
       if (closing) throw StateError('同步执行者正在关闭');
       managing = true;
       final inbox = androidTransport;
@@ -1494,25 +1694,12 @@ class _Session {
           await inbox.pauseReceives();
           receivesPaused = true;
         }
-        await driver?.pause();
-        await fileDriver?.pause();
-        if (centerOperation) await relay?.yieldCenter();
-        final value = await operation();
-        if (centerOperation) onIdentityRefreshed();
-        if (centerOperation && trackSyncError) errors.remove('center');
-        return value;
-      } catch (_) {
-        if (centerOperation && trackSyncError) {
-          errors['center'] = '同步中心操作未完成';
-        }
-        rethrow;
+        return await operation();
       } finally {
         if (receivesPaused) inbox!.resumeReceives();
         managing = false;
-        if (!closing && !draining && !executionPaused) {
-          fileDriver?.resume();
-          driver?.resume();
-        }
+        // The SDK withholds target observations until its policy is restored.
+        if (_routesDirty && !executionPaused) emitStatus();
       }
     });
     management = result.then<void>(
@@ -1637,16 +1824,8 @@ class _Session {
       s.hasClient = true;
       // The drain port cannot see this session until start returns.
       if (drainRequested()) return s;
-      await s.reconcileContentProtection();
+      await s.startDriver(drainRequested);
       if (drainRequested()) return s;
-      // Read the already-reconciled holds before any listener can borrow
-      // this store. Omit hints on older SDKs without content protection.
-      if (core.supportsContentHolds) {
-        s.startupSnapshots = s.outbound.pendingSnapshotHolds();
-      }
-      await s.sourceVersions.restore(s.client, noteSyncSourcePages(s.store));
-      if (drainRequested()) return s;
-      await s.reconcileBindings();
       if (s.boundAddress == '0.0.0.0') {
         s.addressTimer = Timer.periodic(const Duration(seconds: 3), (_) {
           unawaited(s.checkAddresses());
@@ -1654,8 +1833,8 @@ class _Session {
       }
       s.refreshTimer = Timer.periodic(const Duration(seconds: 60), (_) {
         if (!s.closing && !s.executionPaused && s.refreshing == null) {
-          s.refresh(null).catchError((Object _) {
-            s.errors['center'] = '同步状态刷新失败';
+          s.refresh(null).catchError((Object error) {
+            s.recordCenterFailure(error);
             s.emitStatus();
           });
         }
@@ -1704,11 +1883,13 @@ class _Session {
   /// listeners, immutable sources, the journal and its unique owner open.
   Future<void> checkpointExecution() {
     executionPaused = true;
-    unawaited(fileDriver?.pause());
+    _clearRoutes();
+    final pause = driver?.session.pause();
     transferProgressTimer?.cancel();
     transferProgressTimer = null;
     publicationTimer?.cancel();
-    return withCenter(() async {
+    return manageRuntime(() async {
+      await pause;
       await relay?.pause();
       await discovery?.close();
       discovery = null;
@@ -1717,7 +1898,7 @@ class _Session {
         await binding.receiving?.pauseAtCheckpoint();
         await binding.pauseAttachments(true);
       }
-    }, centerOperation: false);
+    });
   }
 
   Future<void> protectTransfer(
@@ -1779,23 +1960,28 @@ class _Session {
 
   Future<void> resumeExecution() {
     if (!executionPaused) return Future<void>.value();
-    return withCenter(() async {
-      for (final binding in bindings.values) {
-        await binding.pauseAttachments(false);
-        // A checkpoint may resume a healthy run, never a fatal receiver.
-        if (binding.receiverRunning) {
-          binding.receiving?.resumeFromCheckpoint();
-        }
+    return manageRuntime(() async {
+      final mobile = androidTransport?.mobile;
+      if (mobile != null) {
+        mobile.updateNetwork(await networkPolicy(), reset: true);
       }
+      // A checkpoint parks the handles, not their reachability. Re-admitting
+      // the old port here briefly advertised it before the foreground refresh
+      // retired it. Leave both services parked until the same-session rebind.
+      // The address check also consumes this request if Flutter is still busy.
+      _rebindAfterSuspensionPending = true;
+      for (final binding in bindings.values) {
+        binding.active = false;
+      }
+      await driver!.session.resume(
+        allowAutomaticSync: mobile?.restricted != true,
+      );
       executionPaused = false;
+      // reconcileBindings wakes the dispatcher and publishes only new ports.
       relay?.schedule();
       startTransferProgressSampling();
       nextPublishAt = 0;
-      await reconcileDiscovery();
-      schedulePeerPublication();
-      // Reuse the native journal's original targets and deadlines.
-      driver?.signal(NativeDispatchSignal.reconciled);
-    }, centerOperation: false);
+    });
   }
 
   Map<String, bool> settledTransfers() {
@@ -1831,7 +2017,7 @@ class _Session {
       await withCenter(() async {
         final terminal = settledTransfers();
         if (terminal.isEmpty) return;
-        final sources = bindings.values.toList();
+        final sources = bindings.values.where((b) => b.active).toList();
         try {
           for (final source in sources) {
             await source.pauseAttachments(true);
@@ -1931,17 +2117,27 @@ class _Session {
   }
 
   bool mobileAuto = false;
+  bool _policyPending = false;
 
   Future<int> networkPolicy() async =>
       mobileAuto ? -1 : await androidTransport!.mobileNetwork();
 
-  // Called before starting work, before an Android pump, or with the driver
-  // paused. CURRENT is only set by a user action, never by a timer or retry.
+  // Only an explicit user action may open CURRENT. Rebinding a listener or
+  // borrowing the center must never move that cutoff forward.
   Future<void> updateNetworkMode() async {
     final mobile = androidTransport?.mobile;
     if (mobile == null) return;
     final network = await networkPolicy();
-    if (closing || !mobile.updateNetwork(network, store.setSyncMode)) return;
+    if (closing || draining) return;
+    final runtime = driver?.session;
+    if (runtime != null &&
+        (_policyPending || network != mobile.permittedNetwork)) {
+      _policyPending = true;
+      await runtime.networkChanged(allowAutomaticSync: network <= 0);
+      _policyPending = false;
+    }
+    if (!mobile.updateNetwork(network)) return;
+    _clearRoutes();
     relay?.restart();
     if (hasClient) {
       schedulePeerPublication();
@@ -1949,20 +2145,71 @@ class _Session {
     }
   }
 
-  Future<void> manualMobileSync() async {
-    await updateNetworkMode();
+  Future<Map<String, dynamic>> publishManual() async {
     final mobile = androidTransport?.mobile;
-    if (mobile == null || !mobile.restricted) return;
-    status(); // Include tasks recovered from the original provider journal.
-    mobile.beginManual(_awaitingProof.keys, store.setSyncMode);
-    relay?.restart();
-    schedulePeerPublication();
-    driver?.signal(NativeDispatchSignal.reconciled);
-    emitStatus();
+    if (mobile?.restricted == true) status(); // Include recovered tasks.
+    try {
+      final result = await driver!.session.syncNow();
+      errors.remove('manual');
+      if (mobile != null &&
+          mobile.restricted &&
+          !draining &&
+          !executionPaused) {
+        mobile.beginManual(_awaitingProof.keys);
+        relay?.restart();
+        schedulePeerPublication();
+        emitStatus();
+      }
+      return result;
+    } on RuntimePublicationDeferred<Map<String, dynamic>> catch (deferred) {
+      // Already admitted. Do not invent a second request or recapture CURRENT.
+      // A failed mode change fences both lanes. Restore the ordinary network
+      // policy on the next check; only another tap may open a manual window.
+      _policyPending = true;
+      errors['manual'] = '修改已入队，等待再次手动同步';
+      emitStatus();
+      return deferred.result;
+    }
   }
 
+  static const _traceFiles = bool.fromEnvironment('NOTE_TRACE_FILE_DISPATCH');
+
+  // Correlate a test tap with the native turns without logging any payload,
+  // filename, request ID or recipient identity.
+  static void _fileTrace(String stage) {
+    if (_traceFiles) {
+      debugPrint(
+        'NoteFileTrace ${DateTime.now().millisecondsSinceEpoch} $stage',
+      );
+    }
+  }
+
+  static const _idle = NativeDispatchReport(
+    attempted: false,
+    transportStatus: 0,
+    peerStatus: 0,
+    directoryCacheStatus: 0,
+    retryAfterMs: -1,
+    waitingAuthorization: 0,
+    waitingRecovery: 0,
+    unplanned: 0,
+    moreToScan: false,
+  );
+  bool get _canDispatch =>
+      !draining &&
+      !executionPaused &&
+      bindings.values.any((binding) => binding.active);
+
   Future<NativeDispatchReport> pumpAndroid() async {
-    await updateNetworkMode();
+    if (await networkPolicy() != androidTransport!.mobile.permittedNetwork) {
+      // networkChanged waits for this very pump. Return before joining it.
+      unawaited(
+        manageRuntime(updateNetworkMode).catchError((Object _) {
+          if (!closing) errors['network'] = '网络状态刷新失败';
+        }),
+      );
+      return _idle;
+    }
     return androidTransport!.pump(
       store.createDispatchWork(center: identity.center),
       group,
@@ -1974,16 +2221,15 @@ class _Session {
     try {
       // Only explicit cancellation or the original targets' application
       // receipts release task references, never a change in selection.
-      NoteSyncContentHolds(store).outbound(const [], index: outbound);
+      NoteSyncContentHolds(store)
+          .outbound(const [], index: outbound, releaseOnly: true);
       errors.remove('content-protection');
     } catch (_) {
       errors['content-protection'] = '正文保护等待对账，原正文已保留';
     }
   }
 
-  void startDriver() {
-    if (executionPaused) return;
-    if (closing || draining || !bindings.values.any((b) => b.active)) return;
+  Future<void> startDriver(bool Function() drainRequested) async {
     Future<NativeDispatchReport> dispatch(int connectMs) => _dispatchWorker(
       dll,
       store.createDispatchWork(center: identity.center),
@@ -1993,61 +2239,69 @@ class _Session {
       connectMs,
     );
     final bridge = androidTransport;
-    final separateFiles = bridge != null
-        ? core.abiVersion >= (1 << 16 | 128)
-        : Platform.isIOS
-        ? core.supportsAppleFileDispatch
-        : core.supportsWindowsFileDispatch;
-    if (separateFiles) {
-      fileDriver = NoteFileDispatchWakeup(
-        pump: (id) {
-          final work = store.createDispatchWork(center: identity.center);
-          return bridge != null
-              ? bridge.pumpFile(work, group, sourcePort, id)
-              : _dispatchWorker(
-                  dll,
-                  work,
-                  sourcePort,
-                  group,
-                  profile.installationId,
-                  _firstFileConnectMs,
-                  id,
-                );
-        },
-        pending: (id) {
-          final plan = store.dispatchPlan(id);
-          if (plan == null ||
-              plan.service != 'fileTransfer' ||
-              plan.targets.length != 1) {
-            return false;
-          }
-          final p = store.progress(id, plan.targets.single.deviceId);
-          return p != null &&
-              !p.cancelled &&
-              p.stage != NativeBatchStage.applied;
-        },
-        release: () {
-          if (closing || draining || executionPaused) return;
-          driver?.start();
-          emitStatus();
-        },
-      );
-    }
     driver = NoteSyncDispatchWakeup(
-      // Android's network policy owns PAUSED/CURRENT and may change networks
-      // while a worker runs. Only lend AUTO on the other hosts.
-      fileMode:
-          !separateFiles &&
-              androidTransport == null &&
-              core.abiVersion >= (1 << 16 | 120)
-          ? store.setSyncMode
-          : null,
-      pump: () =>
-          androidTransport != null ? pumpAndroid() : dispatch(_ioTimeout),
-      firstFilePump: Platform.isWindows
-          ? () => dispatch(_firstFileConnectMs)
-          : null,
-      signalNative: store.signalDispatch,
+      core: core,
+      store: store,
+      instanceId: profile.instanceId,
+      groupId: group,
+      allowAutomaticSync: bridge?.mobile.restricted != true,
+      publish: (reason) async {
+        if (reason == RuntimePublication.startup) {
+          await reconcileContentProtection();
+          if (core.supportsContentHolds) {
+            startupSnapshots = outbound.pendingSnapshotHolds();
+          }
+          if (!drainRequested()) {
+            final through = store.metadataSequence;
+            await sourceVersions.restore(
+              client,
+              noteSyncSourcePages(store, through),
+              throughSequence: through,
+            );
+          }
+          if (!drainRequested()) await reconcileBindings();
+          return {'pendingSnapshots': startupSnapshots};
+        }
+        final source = _publication;
+        if (source == null) {
+          // Receive-only manual round, no local snapshot to admit.
+          if (reason != RuntimePublication.manual) throw StateError('缺少同步快照');
+          return {'noChanges': true, 'batchIds': const <String>[]};
+        }
+        return _submit(
+          source.prepared,
+          source.targets,
+          reason == RuntimePublication.manual,
+        );
+      },
+      pump: () {
+        if (!_canDispatch) return Future.value(_idle);
+        return bridge != null ? pumpAndroid() : dispatch(_ioTimeout);
+      },
+      pumpFile: (id) {
+        if (!_canDispatch) return Future.value(_idle);
+        _fileTrace('pump');
+        final work = store.createDispatchWork(center: identity.center);
+        final turn = bridge != null
+            ? bridge.pumpFile(work, group, sourcePort, id)
+            : _dispatchWorker(
+                dll,
+                work,
+                sourcePort,
+                group,
+                profile.installationId,
+                _firstFileConnectMs,
+                id,
+              );
+        if (!_traceFiles) return turn;
+        return turn.then((report) {
+          _fileTrace(
+            'settled attempted=${report.attempted} transport=${report.transportStatus} '
+            'peer=${report.peerStatus} retryMs=${report.retryAfterMs}',
+          );
+          return report;
+        });
+      },
       onReport: (r) {
         report = r;
         _deliveryErrors.dispatched(r);
@@ -2078,12 +2332,15 @@ class _Session {
         emitStatus();
       },
     );
-    if (managing) {
-      unawaited(fileDriver?.pause());
-      unawaited(driver!.pause());
-    } else {
-      driver!.start();
+    final session = driver!.session;
+    if (core.supportsSyncDispatchChanges) {
+      _routesDirty = true;
+      _dispatchChanges = session.changes.listen((_) {
+        _routesDirty = true;
+        emitStatus();
+      });
     }
+    await session.recovered;
   }
 
   // Look only at local addresses. A network change wakes the existing SDK
@@ -2100,11 +2357,9 @@ class _Session {
     try {
       final bridge = androidTransport;
       if (bridge != null &&
-          await networkPolicy() != bridge.mobile.permittedNetwork) {
-        await withCenter(() async {
-          await updateNetworkMode();
-          driver?.signal(NativeDispatchSignal.networkChanged);
-        }, centerOperation: false);
+          (_policyPending ||
+              await networkPolicy() != bridge.mobile.permittedNetwork)) {
+        await manageRuntime(updateNetworkMode);
       }
       if (closing || draining) return;
       final addresses = await localAddresses();
@@ -2115,7 +2370,8 @@ class _Session {
       final now = DateTime.now().millisecondsSinceEpoch;
       final retryBindings =
           bindingRetry.due(now) &&
-          (addresses.any((address) => !bindings.containsKey(address)) ||
+          (_rebindAfterSuspensionPending ||
+              addresses.any((address) => !bindings.containsKey(address)) ||
               bindings.values.any(
                 (binding) =>
                     !binding.active || binding.attachmentFailed?.call() == true,
@@ -2142,9 +2398,11 @@ class _Session {
             .join(',');
         if (changed || before != after) await refresh(null);
       }
-    } catch (_) {
+    } catch (error) {
       if (!closing) {
-        errors['network'] = '网络变化后未能恢复监听';
+        if (!canContinueLocally(error)) {
+          errors['network'] = '网络变化后未能恢复监听';
+        }
         emitStatus();
       }
     } finally {
@@ -2164,13 +2422,31 @@ class _Session {
         addresses.length != observedAddresses.length ||
         !addresses.containsAll(observedAddresses);
     observedAddresses = addresses;
-    if (addressChanged) {
-      _directConnections.clear();
-      _directExpiry?.cancel();
+    final rebindAfterSuspension = _rebindAfterSuspensionPending;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (addressChanged || rebindAfterSuspension) {
+      _clearRoutes();
       bindingRetry.reset();
       discoveryRetry.reset();
     }
-    final now = DateTime.now().millisecondsSinceEpoch;
+    if (rebindAfterSuspension) {
+      // iOS may retire a socket while suspended without changing the IP or
+      // yielding a failed accept. Retire every old handle before closing any,
+      // so BUSY leaves the remaining bindings queued for normal recovery.
+      for (final binding in bindings.values) {
+        binding.active = false;
+      }
+      discoveryGeneration++;
+      try {
+        await discovery?.close();
+      } catch (_) {
+        bindingRetry.failed(now);
+        rethrow;
+      }
+      discovery = null;
+      discoveryBindings = '';
+      _rebindAfterSuspensionPending = false;
+    }
     final changed =
         bindingRetry.due(now) &&
         (bindings.keys.toSet().difference(addresses).isNotEmpty ||
@@ -2182,12 +2458,8 @@ class _Session {
       await reconcileDiscovery();
       return;
     }
-    // Either dispatcher may be borrowing a source listener. Drain both before
-    // retiring any address; persistent batches and plans stay in the SDK store.
-    await fileDriver?.close();
-    fileDriver = null;
-    await driver?.close();
-    driver = null;
+    // Startup and withDispatcherIdle already hold both lanes. Keep the same
+    // session and file deadlines when replacing a listener.
     for (final entry in bindings.entries.toList()) {
       final binding = entry.value;
       if (!addresses.contains(entry.key) ||
@@ -2199,7 +2471,6 @@ class _Session {
           await binding.close();
         } catch (_) {
           bindingRetry.failed(now);
-          startDriver();
           rethrow;
         }
         bindings.remove(entry.key);
@@ -2209,6 +2480,13 @@ class _Session {
       }
     }
     if (bindings.isEmpty) sourcePort = testAttachmentPort;
+    // Registration gives us an installation ID, not yet a signed membership.
+    // The SDK checks that membership before the first accept. Starting either
+    // listener now would retire it with NOT_READY before refresh can finish.
+    if (addresses.any((address) => !bindings.containsKey(address)) &&
+        !identity.center.state().hasCredential) {
+      return;
+    }
     var failed = false;
     for (final address in addresses) {
       if (draining) return;
@@ -2234,9 +2512,45 @@ class _Session {
     }
     if (bindings.values.any((b) => b.active)) errors.remove('network');
     nextPublishAt = 0;
-    store.signalDispatch(NativeDispatchSignal.networkChanged);
-    startDriver();
+    driver?.signal(NativeDispatchSignal.networkChanged);
     await reconcileDiscovery();
+    if (rebindAfterSuspension) schedulePeerPublication();
+  }
+
+  // Discovery is repeatable. Waiting for an active notebook exchange must
+  // not reserve the file lane, the Android inbox or the management queue.
+  Future<T?> _discoveryTurn<T>(
+    int generation,
+    FutureOr<T> Function() operation,
+  ) async {
+    final session = driver?.session;
+    if (session == null) return null;
+    // The very first announcement starts inside startup or listener rebind.
+    // Let that transaction finish before borrowing the same handles.
+    await session.recovered;
+    bool current() =>
+        generation == discoveryGeneration &&
+        !closing &&
+        !draining &&
+        !executionPaused;
+    while (current()) {
+      final turn = management;
+      await turn;
+      if (!current()) return null;
+      T? value;
+      final admitted = await session.runDeferredMaintenance(() async {
+        if (!current()) return;
+        final inbox = androidTransport;
+        value = inbox == null
+            ? await operation()
+            : await inbox.withReceivesPaused(operation);
+      });
+      // A directory refresh can supersede the first post-unlock announcement
+      // while it is waiting for a pump. Join just that new management turn;
+      // never replay an admitted datagram or spin behind manual policy.
+      if (admitted || identical(turn, management)) return value;
+    }
+    return null;
   }
 
   Future<void> reconcileDiscovery() async {
@@ -2273,44 +2587,44 @@ class _Session {
         libraryPath: dll,
         androidTransport: androidTransport,
         interfaceIpv4: active.map((binding) => binding.address).toList(),
-        announcement: (address) => withCenter(() async {
-          if (closing || draining || generation != discoveryGeneration) {
-            return null;
-          }
-          final binding = bindings[address];
-          if (binding?.canReceive != true) return null;
-          if (androidTransport case final bridge?) {
-            return bridge.announcement(
-              store.createDispatchWork(center: identity.center),
-              group,
-              binding!.port,
-            );
-          }
-          return identity.center.createDiscoveryAnnouncement(
-            groupId: group,
-            service: 'syncBatch',
-            capabilities: ['syncBatch'],
-            port: binding!.port,
-            signer: identity.keyStore!.sign,
-            knownRevoked: denied,
-          );
-        }, centerOperation: false),
-        onDatagram: (packet) => withCenter(() {
-          if (closing || draining || generation != discoveryGeneration) return;
+        announcement: (address) =>
+            _discoveryTurn<Uint8List?>(generation, () async {
+              final binding = bindings[address];
+              if (binding?.canReceive != true) return null;
+              if (androidTransport case final bridge?) {
+                return bridge.announcement(
+                  store.createDispatchWork(center: identity.center),
+                  group,
+                  binding!.port,
+                );
+              }
+              return identity.center.createDiscoveryAnnouncement(
+                groupId: group,
+                service: 'syncBatch',
+                capabilities: ['syncBatch'],
+                port: binding!.port,
+                signer: identity.keyStore!.sign,
+                knownRevoked: denied,
+              );
+            }),
+        onDatagram: (packet) => _discoveryTurn<void>(generation, () {
           discoveryDatagrams++;
-          if (identity.center.receiveDiscovery(
+          final nearby = identity.center.receiveDiscoveryTarget(
             groupId: group,
             actualSourceIp: packet.actualSourceIp,
             datagram: packet.bytes,
             knownRevoked: denied,
-          )) {
+          );
+          if (nearby != null) {
             discoveredHintUpdates++;
             discoveryFailure = null;
             discovery?.peerSeen(packet.actualSourceIp);
-            driver?.signal(NativeDispatchSignal.networkChanged);
+            // A verified address only wakes work for this installation.
+            // It is neither a network change nor a successful exchange.
+            driver?.session.signalNearby(nearby);
             emitStatus();
           }
-        }, centerOperation: false),
+        }),
         onError: (error, _) {
           if (closing || generation != discoveryGeneration) return;
           discoveryFailure = '${error.runtimeType}: $error';
@@ -2335,17 +2649,33 @@ class _Session {
   Future<void> refresh(
     List<Map<String, dynamic>>? targets, {
     bool restartReceiver = false,
+    bool rebindAfterSuspension = false,
+    void Function()? onRefreshed,
   }) {
+    _rebindAfterSuspensionPending |= rebindAfterSuspension;
     if (draining || executionPaused) return Future<void>.value();
     final previous = refreshing ?? Future<void>.value();
-    final next = previous
-        .catchError((Object _) {})
-        .then(
-          (_) => withCenter(
-            () =>
-                _refresh(targets ?? selected, restartReceiver: restartReceiver),
-          ),
-        );
+    final next = previous.catchError((Object _) {}).then((_) async {
+      // Restore local listeners without first borrowing the relay's
+      // center lane. The ordinary full refresh keeps its original gate.
+      if (_rebindAfterSuspensionPending) {
+        await withCenter(reconcileBindings, centerOperation: false);
+      }
+      await withCenter(() async {
+        await _refresh(targets ?? selected, restartReceiver: restartReceiver);
+        // Read the directory while we still own the authenticated session.
+        // Taking it a second time can wait behind another unreachable peer.
+        if (closing || draining || executionPaused || onRefreshed == null) {
+          return;
+        }
+        onRefreshed();
+        // A user refresh or a return to the foreground can retry the original
+        // tasks without resetting another installation's recent direct reply.
+        if (core.supportsDirectoryRefresh) {
+          driver?.session.signalDirectoryRefreshed();
+        }
+      });
+    });
     refreshing = next;
     return next.whenComplete(() {
       if (identical(refreshing, next)) refreshing = null;
@@ -2356,19 +2686,17 @@ class _Session {
     List<Map<String, dynamic>> targets, {
     required bool restartReceiver,
   }) async {
-    if (closing || draining) return;
+    if (closing || draining || executionPaused) return;
+    // Restore local sockets first. A failed full protection/center refresh
+    // must not leave suspended handles active or consume the rebind request.
+    if (_rebindAfterSuspensionPending) await reconcileBindings();
+    if (closing || draining || executionPaused) return;
     await reconcileContentProtection();
     if (draining) return;
     if (jsonEncode(selected) != jsonEncode(targets)) nextPublishAt = 0;
     selected = List.of(targets);
     await reconcileBindings();
     if (draining) return;
-    // A peer may be available again after unlocking even when this device's
-    // address hasn't changed. Retry the original routes on foreground/manual
-    // refresh without waiting for the previous directory backoff to expire.
-    if (restartReceiver) {
-      driver?.signal(NativeDispatchSignal.networkChanged);
-    }
     await updateScopes();
     if (closing || draining) return;
     // Resume local delivery even when the center is unreachable after unlock.
@@ -2391,9 +2719,19 @@ class _Session {
       discoveryBindings = '';
       await reconcileDiscovery();
     }
-    if (closing || draining) return;
+    await refreshDirectory();
+  }
+
+  Future<void> refreshDirectory() async {
+    if (closing || draining || executionPaused) return;
     await identity.refresh();
     if (draining) return;
+    // A first login (or an expired membership at resume) can bind now. Reuse
+    // the cached credential path above when the center is unreachable.
+    if (observedAddresses.any((address) => !bindings.containsKey(address))) {
+      await reconcileBindings();
+      if (draining || executionPaused) return;
+    }
     final peers = <String, Map<String, String>>{};
     void add(String device, String app, String install) {
       peers['$device/$app/$install'] = {
@@ -2414,10 +2752,13 @@ class _Session {
       final sender = grant.sender;
       add(sender.deviceId, sender.applicationId, sender.installationId);
     }
-    for (final page in noteSyncSourcePages(store)) {
-      for (final source in page) {
-        add(source.deviceId, source.applicationId, source.installationId);
-      }
+    final through = store.metadataSequence;
+    final senders = sourceVersions.senders(
+      through,
+      (after) => noteSyncSourcePages(store, through, after: after),
+    );
+    for (final (device, app, install) in senders) {
+      add(device, app, install);
     }
     for (final batch in outbound.pending) {
       for (final target
@@ -2439,7 +2780,6 @@ class _Session {
     }
     publishSyncDirectory();
     errors.remove('peerPublication');
-    driver?.signal(NativeDispatchSignal.authorizationChanged);
     emitStatus();
   }
 
@@ -2605,14 +2945,32 @@ class _Session {
     ],
   };
 
+  // The controller pins this exact revision until the SDK publication
+  // returns. The journal, not this temporary reference, owns pending work.
+  ({NoteLibraryPreparedOutgoing prepared, List<Map<String, dynamic>> targets})?
+  _publication;
+
   Future<Map<String, dynamic>> submit(
     NoteLibraryPreparedOutgoing prepared,
     List<Map<String, dynamic>> targets, {
     bool userInitiated = false,
-  }) => withCenter(
-    () => _submit(prepared, targets, userInitiated),
-    centerOperation: false,
-  );
+    bool reconcile = false,
+  }) => manageRuntime(() async {
+    await updateNetworkMode();
+    final runtime = driver!.session;
+    _publication = (prepared: prepared, targets: targets);
+    try {
+      if (userInitiated) return await publishManual();
+      return await (reconcile ? runtime.reconcile() : runtime.flush());
+    } catch (_) {
+      // An earlier target may already own a durable batch. Let the SDK
+      // recheck it under the existing policy, without opening CURRENT.
+      if (!draining && !executionPaused) runtime.wake();
+      rethrow;
+    } finally {
+      _publication = null;
+    }
+  });
   Future<Map<String, dynamic>> _submit(
     NoteLibraryPreparedOutgoing prepared,
     List<Map<String, dynamic>> targets,
@@ -2625,6 +2983,7 @@ class _Session {
     final outbox = NoteSyncOutbox(
       index: outbound,
       receivedFrom: sourceVersions.forTarget,
+      onPending: userInitiated && transfers != null ? protectTransfer : null,
       sdk: core,
       store: store,
       stagingDirectory: Directory('$root/staging'),
@@ -2637,28 +2996,25 @@ class _Session {
         targets: routes,
       );
       for (final part in await outbox.deliveryParts(prepared, plan)) {
-        final result = await outbox.submit(
+        await for (final result in outbox.submitByInstallation(
           part,
           plan,
           beforeAdmission: userInitiated && transfers != null
-              ? (id, _) => protectTransfer(id, routes)
+              ? (id, _, targets) => protectTransfer(id, targets)
               : null,
-        );
-        if (result.batchId == null) continue;
-        final id = result.batchId!;
-        batchIds.add(id);
-        // Reselecting part of a cancelled batch admits only those destinations.
-        final accepted = outbound.plan(id)!.targets;
-        _awaitingProof[id] = [for (final t in accepted) t.deviceId];
-        if (transferTargets.containsKey(id)) transferTargets[id] = accepted;
-        // Publish authorization for each accepted task even if a later group
-        // fails. The accepted original plans remain in the native journal.
-        await updateScopes();
-        driver?.signal(NativeDispatchSignal.reconciled);
-        emitStatus();
+        )) {
+          final id = result.batchId;
+          if (id == null) continue;
+          batchIds.add(id);
+          final accepted = outbound.plan(id)!.targets;
+          _awaitingProof[id] = [for (final t in accepted) t.deviceId];
+          if (transferTargets.containsKey(id)) transferTargets[id] = accepted;
+          // Publish each admitted route even if a later installation fails.
+          await updateScopes();
+          emitStatus();
+        }
       }
     }
-    if (userInitiated && androidTransport != null) await manualMobileSync();
     return {
       'noChanges': batchIds.isEmpty,
       'batchIds': batchIds,
@@ -2680,7 +3036,7 @@ class _Session {
     // This serial RPC isolate owns the store. Local file admission
     // does not borrow the center or the dispatch worker. In particular, don't
     // wait for an unrelated notebook upload before committing the screenshot.
-    if (fileDriver != null || Platform.isWindows) return _admitFile(args);
+    if (driver != null || Platform.isWindows) return _admitFile(args);
     return withCenter(() => _admitFile(args), centerOperation: false);
   }
 
@@ -2692,6 +3048,7 @@ class _Session {
     );
     fileLabels[recipient.key] = recipient.toJson();
     final requestId = args['requestId'] as String;
+    _fileTrace('admit');
     await protectTransfer(requestId, [
       NativeDispatchTarget(
         deviceId: recipient.deviceId,
@@ -2700,6 +3057,7 @@ class _Session {
         spaceId: nativeFileInboxSpace,
       ),
     ]);
+    _fileTrace('protected');
     final accepted =
         await NoteFileOutbox(
           store: store,
@@ -2724,21 +3082,8 @@ class _Session {
           ),
         );
     if (accepted) {
-      if (fileDriver != null) {
-        await _offerFile(requestId);
-      } else if (Platform.isWindows) {
-        // Management is drained on close. Only lend the native mode after
-        // the active dispatcher settles and the attachment scopes are ready.
-        unawaited(
-          withCenter(_offerFile, centerOperation: false).catchError((
-            Object error,
-          ) {
-            if (!closing) errors['file-source'] = '附件服务等待恢复，文件已排队';
-          }),
-        );
-      } else {
-        await _offerFile();
-      }
+      _fileTrace('queued');
+      await _offerFile(requestId);
       return noteFileTransferSnapshot(store, requestId, labels: fileLabels)!;
     }
     return {
@@ -2749,14 +3094,11 @@ class _Session {
     };
   }
 
-  Future<void> _offerFile([String? requestId]) async {
+  Future<void> _offerFile(String requestId) async {
     try {
       await updateScopes();
-      if (requestId != null && fileDriver != null) {
-        fileDriver!.admit(requestId);
-      } else {
-        driver?.fileAdmitted();
-      }
+      _fileTrace('ready');
+      driver?.fileReady(requestId);
       errors.remove('file-source');
     } catch (_) {
       errors['file-source'] = '附件服务等待恢复，文件已排队';
@@ -2822,6 +3164,14 @@ class _Session {
         knownRevoked: denied,
       );
     }
+    final route = (
+      subject.deviceId,
+      subject.applicationId,
+      subject.installationId,
+      _space,
+    );
+    _routes.remove(route);
+    _conditions.removeWhere((key, _) => key.$2 == route);
     grants.remove(subject.installationId);
     grantPeers.removeWhere((row) => NoteManagedPeers.same(row, peer));
     emitStatus();
@@ -2842,10 +3192,10 @@ class _Session {
           publishSyncDirectory();
         }, centerOperation: false);
         errors.remove('peerPublication');
-      } catch (_) {
+      } catch (error) {
         if (closing || draining || executionPaused) return;
         nextPublishAt = 0;
-        errors['peerPublication'] = '收件地址待重试';
+        if (!canContinueLocally(error)) errors['peerPublication'] = '收件地址待重试';
         schedulePeerPublication(delay: const Duration(seconds: 5));
       }
       emitStatus();
@@ -2905,6 +3255,26 @@ class _Session {
           'timestampMillis': record.metadata.timestampMillis,
         },
   ];
+  // An outstanding token is not evidence of a usable relay. The SDK checks
+  // the original installation, current activity, group and batch together.
+  ({int token, String batchId, String deviceId})? relayOffer() {
+    final preview = runtimeSyncActivity(
+      core: core,
+      store: store,
+      batches: const [],
+      scope: (instanceId: profile.instanceId, groupId: group),
+      canSend: true,
+    );
+    final token = preview.token;
+    if (token == null) return null;
+    final offer = preview.targets.singleWhere((row) => row.approval);
+    return (
+      token: token,
+      batchId: offer.batchId,
+      deviceId: offer.target.deviceId,
+    );
+  }
+
   Map<String, dynamic> status() {
     var pending = 0;
     final stillPending = <String, List<String>>{};
@@ -2915,7 +3285,9 @@ class _Session {
     final outgoing = <Map<String, dynamic>>[];
     // The SDK chooses one batch and one target. The UI must display the
     // destination from the same snapshot as the token it will approve.
-    final relay = store.waitingSyncRelayDetails;
+    final relay = relayOffer();
+    _readDispatchChanges();
+    final conditions = <Map<String, dynamic>>[];
     Map<String, dynamic>? relayDestination;
     for (final batch in outbound.pending) {
       final plan = outbound.plan(batch.batchId);
@@ -2942,17 +3314,41 @@ class _Session {
         final progress = batch.targets
             .where((t) => t.deviceId == target.deviceId)
             .firstOrNull;
-        if (relay != null &&
-            batch.batchId == relay.batchId &&
-            target.deviceId == relay.targetDeviceId &&
-            progress != null &&
+        if (progress != null &&
             !progress.cancelled &&
             progress.stage == NativeBatchStage.queued) {
-          relayDestination = {
-            'batchId': relay.batchId,
-            'deviceId': relay.targetDeviceId,
-            'sequence': batch.sequence,
-          };
+          final offered =
+              relay != null &&
+              batch.batchId == relay.batchId &&
+              target.deviceId == relay.deviceId;
+          if (offered) {
+            relayDestination = {
+              'batchId': relay.batchId,
+              'deviceId': relay.deviceId,
+              'sequence': batch.sequence,
+            };
+          }
+          if (_conditions.isNotEmpty) {
+            final route = (
+              target.deviceId,
+              target.applicationId,
+              target.installationId,
+              target.spaceId,
+            );
+            final fact = _conditions[(batch.batchId, route)];
+            if (fact != null &&
+                (offered ||
+                    fact.kind == NoteSyncQueueCondition.servicePaused)) {
+              conditions.add({
+                'deviceId': target.deviceId,
+                'applicationId': target.applicationId,
+                'installationId': target.installationId,
+                'spaceId': target.spaceId,
+                'kind': fact.kind.name,
+                'untilMs': fact.until.millisecondsSinceEpoch,
+              });
+            }
+          }
         }
         targets.add({
           'deviceId': target.deviceId,
@@ -2997,15 +3393,17 @@ class _Session {
           {'address': b.address, 'port': b.port},
       ],
       'waitingNetwork': !bindings.values.any((b) => b.active),
-      'directConnections': [
+      'queueConditions': conditions,
+      'routeObservations': [
         if (!executionPaused)
-          for (final entry in _directConnections.entries)
+          for (final entry in _routes.entries)
             {
               'deviceId': entry.key.$1,
               'applicationId': entry.key.$2,
               'installationId': entry.key.$3,
-              'spaceId': _space,
-              'observedAtMs': entry.value,
+              'spaceId': entry.key.$4,
+              'kind': entry.value.kind.name,
+              'observedAtMs': entry.value.observedAt.millisecondsSinceEpoch,
             },
       ],
       'localDiscovery': {
@@ -3060,9 +3458,9 @@ class _Session {
 
   Future<void> _close() async {
     closing = true;
-    _directExpiry?.cancel();
-    _directConnections.clear();
+    _clearRoutes();
     beginDrain();
+    await _dispatchChanges?.cancel();
     await relay?.close();
     relay = null;
     transferProgressTimer?.cancel();
@@ -3088,8 +3486,6 @@ class _Session {
     }
 
     await drain(() async {
-      await fileDriver?.close();
-      fileDriver = null;
       await driver?.close();
       driver = null;
     });
@@ -3357,6 +3753,7 @@ class _Binding {
       receiver: receiver,
       knownRevoked: owner.denied,
       onDirectPeer: owner.observeDirectPeer,
+      localInstallationId: owner.profile.installationId,
       runDownload: (work) => _downloadWorker(dll, work, group),
       acceptTimeoutMs: 15,
       ioTimeoutMs: _ioTimeout,

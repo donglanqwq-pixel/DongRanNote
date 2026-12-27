@@ -1,6 +1,6 @@
 {
-  "windowsArchive": "GlobalSend-ConnectedProvider-SDK-Windows-x64-20261225-002959-674-12a4d983.zip",
-  "androidArchive": "GlobalSend-ConnectedProvider-SDK-20261225-003018-701-Android-full-transfer-identity-center-link-parallel-file-hot.aar",
-  "dartSource": "F:\\Codes\\Java\\GlobalSend\\packages\\globalsend_core\\bindings\\dart",
-  "importedAt": "2026-12-25T00:32:41.6308646+08:00"
+  "windowsArchive": "GlobalSend-ConnectedProvider-SDK-Windows-x64-20261227-164427-466-ac02132c.zip",
+  "androidArchive": "GlobalSend-ConnectedProvider-SDK-20261227-164012-428-Android-full-transfer-identity-center-link-runtime-134-smallfile.aar",
+  "dartSource": "GlobalSend-Dart-Runtime-1.134-directory-20261227-160318.zip!/globalsend_core/bindings/dart/",
+  "importedAt": "2026-12-27T16:46:21.7123510+08:00"
 }

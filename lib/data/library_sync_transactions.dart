@@ -195,20 +195,30 @@ extension LibrarySyncTransactions on LibraryRepository {
   Future<LibrarySyncHeads> _readLibrarySyncHeads(List<String> keys) async {
     final notes = <String, NoteSyncHead>{};
     final folders = <String, NoteFolderSyncHead>{};
-    for (final key in keys) {
+    final headKeys = keys
+        .where(
+          (key) =>
+              key.startsWith('sync/heads-v1/') ||
+              key.startsWith('sync/folder-heads-v1/'),
+        )
+        .toList(growable: false);
+    final reader = store;
+    final batch = reader is BatchKeyValueReader && headKeys.isNotEmpty
+        ? await (reader as BatchKeyValueReader).readMany(headKeys)
+        : null;
+    for (final key in headKeys) {
+      final bytes = batch == null ? await reader.read(key) : batch[key];
+      if (bytes == null) throw const FormatException('同步当前修订索引缺失');
+      final record = decodeJsonMap(bytes);
       if (key.startsWith('sync/heads-v1/')) {
-        final head = NoteSyncHead.fromJson(
-          decodeJsonMap((await store.read(key))!),
-        );
+        final head = NoteSyncHead.fromJson(record);
         if (key != await _syncHeadKey(head.noteId) ||
             notes.containsKey(head.noteId)) {
           throw const FormatException('同步当前笔记修订索引损坏');
         }
         notes[head.noteId] = head;
-      } else if (key.startsWith('sync/folder-heads-v1/')) {
-        final head = NoteFolderSyncHead.fromJson(
-          decodeJsonMap((await store.read(key))!),
-        );
+      } else {
+        final head = NoteFolderSyncHead.fromJson(record);
         if (key != await _folderSyncHeadKey(head.folderId) ||
             folders.containsKey(head.folderId)) {
           throw const FormatException('同步当前文件夹修订索引损坏');

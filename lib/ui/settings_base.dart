@@ -432,6 +432,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return SettingChoice<String>(
       label: title,
       valueLabel: values[value]!,
+      currentValue: value,
       itemBuilder: (_) => [
         for (final e in values.entries)
           PopupMenuItem(value: e.key, child: Text(e.value)),
@@ -579,6 +580,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       axis: Axis.vertical,
                       child: SettingChoice<double>(
                         label: '最大放大倍率',
+                        currentValue: eraserMaxMultiplier(settings),
                         valueLabel: _multiplierLabel(
                           eraserMaxMultiplier(settings),
                         ),
@@ -690,6 +692,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     toggle('旋转角度吸附', 'angleSnap', true),
                     SettingChoice<int>(
                       label: '吸附角度步长',
+                      currentValue: settings['snapStep'] as int? ?? 15,
                       valueLabel: '${settings['snapStep'] as int? ?? 15}°',
                       itemBuilder: (_) => [
                         for (final n in [15, 30, 45, 90])

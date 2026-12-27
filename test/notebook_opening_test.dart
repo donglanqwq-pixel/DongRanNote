@@ -34,7 +34,9 @@ Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
       bytes: rgba.buffer,
       numChannels: 4,
     );
-    final file = File('artifacts/reports/verification/notebook-opening/$name.jpg');
+    final file = File(
+      'artifacts/reports/verification/notebook-opening/$name.jpg',
+    );
     await file.parent.create(recursive: true);
     await file.writeAsBytes(img.encodeJpg(image, quality: 75));
     frame.dispose();
@@ -134,6 +136,189 @@ Future<LibraryRepository> _cold(
 }
 
 void main() {
+  for (final initialPage in [0, 20, 39]) {
+    testWidgets('backfill visits nearest pages once from page $initialPage', (
+      tester,
+    ) async {
+      final store = _DelayedPages();
+      final repo = await _cold(store);
+      final opening = await repo.openNotebookPage(
+        'long',
+        initialPageId: 'p$initialPage',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: EditorScreen(
+            repository: repo,
+            notebook: opening.notebook,
+            opening: opening,
+          ),
+        ),
+      );
+      final editor = tester.widget<NoteCanvas>(find.byType(NoteCanvas)).editor;
+      expect(editor.page.id, 'p$initialPage');
+      expect(editor.notebookComplete, isFalse);
+      for (var i = 0; i < 100 && !editor.notebookComplete; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      expect(editor.notebookComplete, isTrue);
+      final expected = <String>['page/long/p$initialPage'];
+      for (var distance = 1; distance < 40; distance++) {
+        if (initialPage - distance >= 0) {
+          expected.add('page/long/p${initialPage - distance}');
+        }
+        if (initialPage + distance < 40) {
+          expected.add('page/long/p${initialPage + distance}');
+        }
+      }
+      expect(store.pageReads, expected);
+      expect(editor.page.id, 'p$initialPage');
+      expect(editor.notebook.pages.take(40).map((page) => page.id), [
+        for (var i = 0; i < 40; i++) 'p$i',
+      ]);
+      await tester.pumpWidget(const SizedBox());
+      await repo.close();
+    });
+  }
+
+  testWidgets('backfill retry keeps admitted pages and current edits', (
+    tester,
+  ) async {
+    final store = _DelayedPages();
+    final repo = await _cold(store);
+    final opening = await repo.openNotebookPage('long');
+    store.failure = 'page/long/p18';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EditorScreen(
+          repository: repo,
+          notebook: opening.notebook,
+          opening: opening,
+        ),
+      ),
+    );
+    final editor = tester.widget<NoteCanvas>(find.byType(NoteCanvas)).editor;
+    editor.addObject(
+      NoteObject(id: 'retry-edit', type: ObjectType.text, text: '保留编辑'),
+    );
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(editor.notebookComplete, isFalse);
+    expect(store.pageReads, [
+      'page/long/p20',
+      'page/long/p19',
+      'page/long/p21',
+      'page/long/p18',
+    ]);
+    expect(find.textContaining('其余页面读取失败'), findsOneWidget);
+    store.failure = null;
+    // Saving retries completion through the same user-facing recovery action.
+    await tester.tap(find.text('重试保存').hitTestable());
+    for (var i = 0; i < 100 && !editor.notebookComplete; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(editor.notebookComplete, isTrue);
+    expect(editor.page.id, 'p20');
+    expect(editor.page.objects.last.id, 'retry-edit');
+    expect(
+      store.pageReads.where((key) => key == 'page/long/p19'),
+      hasLength(1),
+    );
+    expect(
+      store.pageReads.where((key) => key == 'page/long/p21'),
+      hasLength(1),
+    );
+    expect(
+      store.pageReads.where((key) => key == 'page/long/p18'),
+      hasLength(2),
+    );
+    expect(store.pageReads.toSet(), hasLength(40));
+    await tester.pumpAndSettle();
+    expect(repo.notebook('long')!.pages[20].objects.last.id, 'retry-edit');
+    editor.undo();
+    expect(editor.page.objects.single.id, 'original-20');
+    editor.redo();
+    expect(editor.page.objects.last.id, 'retry-edit');
+    await tester.pumpWidget(const SizedBox());
+    await repo.close();
+  });
+
+  testWidgets('input during a page read retries that page before advancing', (
+    tester,
+  ) async {
+    final store = _DelayedPages();
+    final repo = await _cold(store);
+    final opening = await repo.openNotebookPage('long');
+    final gate = store.gate = Completer<void>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EditorScreen(
+          repository: repo,
+          notebook: opening.notebook,
+          opening: opening,
+        ),
+      ),
+    );
+    final editor = tester.widget<NoteCanvas>(find.byType(NoteCanvas)).editor;
+    await tester.pump(const Duration(milliseconds: 550));
+    expect(store.blocked, isTrue);
+    expect(store.pageReads, ['page/long/p20', 'page/long/p19']);
+    final pen = await tester.startGesture(
+      const Offset(420, 360),
+      kind: ui.PointerDeviceKind.stylus,
+    );
+    await pen.moveBy(const Offset(20, 10));
+    gate.complete();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(editor.notebookComplete, isFalse);
+    expect(store.pageReads, ['page/long/p20', 'page/long/p19']);
+    await pen.up();
+    for (var i = 0; i < 100 && !editor.notebookComplete; i++) {
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+    expect(editor.notebookComplete, isTrue);
+    expect(store.pageReads.take(4), [
+      'page/long/p20',
+      'page/long/p19',
+      'page/long/p19',
+      'page/long/p21',
+    ]);
+    expect(store.pageReads.toSet(), hasLength(40));
+    expect(editor.page.id, 'p20');
+    expect(editor.page.objects.last.type, ObjectType.ink);
+    await tester.pumpWidget(const SizedBox());
+    await repo.close();
+  });
+
+  testWidgets('complete opening is immediately usable without backfill reads', (
+    tester,
+  ) async {
+    final store = _DelayedPages();
+    final repo = await _cold(store);
+    await repo.loadNotebook('long');
+    final opening = await repo.openNotebookPage('long');
+    expect(opening.complete, isTrue);
+    store.pageReads.clear();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EditorScreen(
+          repository: repo,
+          notebook: opening.notebook,
+          opening: opening,
+        ),
+      ),
+    );
+    final editor = tester.widget<NoteCanvas>(find.byType(NoteCanvas)).editor;
+    expect(editor.notebookComplete, isTrue);
+    expect(editor.page.id, 'p20');
+    await tester.pump(const Duration(seconds: 2));
+    expect(store.pageReads, isEmpty);
+    expect(editor.notebook.pages[39].objects.single.id, 'original-39');
+    await tester.pumpWidget(const SizedBox());
+    await repo.close();
+  });
+
   testWidgets(
     'cold editor completes without opening navigation while mouse is hovering',
     (tester) async {

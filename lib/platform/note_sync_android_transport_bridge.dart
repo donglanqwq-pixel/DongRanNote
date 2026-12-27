@@ -52,9 +52,8 @@ class NoteMobileSyncPolicy {
       (_clock.elapsedMilliseconds < _directUntil &&
           _clock.elapsedMilliseconds < _until);
 
-  bool updateNetwork(int network, void Function(NativeSyncMode) setMode) {
-    if (_network == network) return false;
-    setMode(network > 0 ? NativeSyncMode.paused : NativeSyncMode.auto);
+  bool updateNetwork(int network, {bool reset = false}) {
+    if (!reset && _network == network) return false;
     _network = network;
     _round++;
     _directUntil = 0;
@@ -64,12 +63,9 @@ class NoteMobileSyncPolicy {
     return true;
   }
 
-  void beginManual(
-    Iterable<String> pending,
-    void Function(NativeSyncMode) setMode,
-  ) {
+  // Called only after the SDK has admitted the user-selected journal tail.
+  void beginManual(Iterable<String> pending) {
     if (!restricted) return;
-    setMode(NativeSyncMode.current);
     _current
       ..clear()
       ..addAll(pending);

@@ -1,5 +1,7 @@
 import 'package:cupertino_ui/cupertino_ui.dart'
     show CupertinoPageTransitionsBuilder;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -67,6 +69,25 @@ Color _contrast(Color background) => background.computeLuminance() > 0.179
 Color noteSurfaceColor(Brightness brightness) => brightness == Brightness.dark
     ? const Color(0xff17181c)
     : const Color(0xfffbfaf6);
+
+// A transparent AppBar has no useful luminance of its own. Set only the
+// status bar; navigation bar contrast stays under Android's control.
+SystemUiOverlayStyle? _statusBarStyle(Brightness background) {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return null;
+  return SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: background == Brightness.dark
+        ? Brightness.light
+        : Brightness.dark,
+  );
+}
+
+Widget noteStatusBar(Brightness background, Widget child) {
+  final style = _statusBarStyle(background);
+  return style == null
+      ? child
+      : AnnotatedRegion<SystemUiOverlayStyle>(value: style, child: child);
+}
 
 ThemeData buildNoteTheme(Brightness brightness, {Object? seed}) {
   final selected = parseThemeSeed(seed);
@@ -165,6 +186,7 @@ ThemeData buildNoteTheme(Brightness brightness, {Object? seed}) {
     appBarTheme: AppBarTheme(
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
+      systemOverlayStyle: _statusBarStyle(brightness),
       centerTitle: false,
     ),
     cardTheme: CardThemeData(

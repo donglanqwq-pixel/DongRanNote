@@ -47,6 +47,27 @@ part 'library_sync_revisions.dart';
 part 'library_folder_sync_revisions.dart';
 part 'library_sync_transactions.dart';
 
+extension on NotebookCatalogEntry {
+  // The catalog has already validated the outline against every page ID.
+  // A partial opening must keep even chapters on pages not yet decoded.
+  Notebook withLoadedPages(List<NotePage> pages) => Notebook(
+    id: id,
+    title: title,
+    kind: kind,
+    scratchpadMode: scratchpadMode,
+    folderId: folderId,
+    createdAt: createdAt,
+    updatedAt: updatedAt,
+    deletedAt: deletedAt,
+    pinned: pinned,
+    favorite: favorite,
+    newPageStyle: newPageStyle,
+    chapters: chapters,
+    chaptersCleared: chaptersCleared,
+    pages: pages,
+  );
+}
+
 class _NoteWritePlan {
   const _NoteWritePlan(this.records, [this.pages = const {}]);
   final Map<String, Uint8List> records;
@@ -828,15 +849,16 @@ class LibraryRepository extends ChangeNotifier {
     if (initialPageId != null && !entry.pageIds.contains(initialPageId)) {
       throw ArgumentError('页面不存在');
     }
-    final pageId =
-        initialPageId ??
-        await _readRememberedNotebookPage(entry) ??
-        entry.pageIds.first;
+    final pageId = entry.pageIds.length == 1
+        ? entry.pageIds.single
+        : initialPageId ??
+              await _readRememberedNotebookPage(entry) ??
+              entry.pageIds.first;
     var note = _notebooks[id];
     if (note == null) {
       final cover = _covers[id];
       final page = cover?.id == pageId ? cover! : await _readPage(id, pageId);
-      note = Notebook.fromMetadata(entry.toMetadata(), [page]);
+      note = entry.withLoadedPages([page]);
       await _validateRead();
     }
     return NotebookOpening(
@@ -916,11 +938,15 @@ class LibraryRepository extends ChangeNotifier {
     Map<String, NotePage> pages,
   ) => _ordered(() async {
     _checkOpening(opening);
-    final ordered = [
-      for (final id in opening.entry.pageIds)
-        pages[id] ?? (throw FormatException('页面尚未加载：$id')),
-    ];
-    final note = Notebook.fromMetadata(opening.entry.toMetadata(), ordered);
+    final ordered = <NotePage>[];
+    for (final id in opening.entry.pageIds) {
+      final page = pages[id];
+      if (page == null || page.id != id) {
+        throw FormatException('页面尚未加载或标识不匹配：$id');
+      }
+      ordered.add(page);
+    }
+    final note = opening.entry.withLoadedPages(ordered);
     await _validateRead();
     _notebooks[note.id] = note;
     return note;
@@ -940,7 +966,7 @@ class LibraryRepository extends ChangeNotifier {
             : await _readPage(id, pageId),
       );
     }
-    final note = Notebook.fromMetadata(entry.toMetadata(), pages);
+    final note = entry.withLoadedPages(pages);
     await _validateRead();
     _notebooks[id] = note;
     return note;
@@ -2197,24 +2223,32 @@ class LibraryRepository extends ChangeNotifier {
     final permitted = folderId != null && recursive
         ? descendantFolderIds(folderId)
         : {folderId};
+    // Title keys live only for this title-sorted query. Other sort modes keep
+    // their existing no-search path free of per-entry normalization/storage.
+    final titles = sort == LibrarySort.title
+        ? Map<NotebookCatalogEntry, String>.identity()
+        : null;
     final result = _entries.values
-        .where(
-          (n) =>
-              (n.deletedAt != null) == trash &&
-              (trash || kind == null || n.kind == kind) &&
-              (allFolders || permitted.contains(n.folderId)) &&
-              (!favoritesOnly || n.favorite) &&
-              (search.isEmpty || n.title.toLowerCase().contains(search)),
-        )
+        .where((n) {
+          if ((n.deletedAt != null) != trash ||
+              (!trash && kind != null && n.kind != kind) ||
+              (!allFolders && !permitted.contains(n.folderId)) ||
+              (favoritesOnly && !n.favorite)) {
+            return false;
+          }
+          if (titles == null && search.isEmpty) return true;
+          final title = n.title.toLowerCase();
+          if (search.isNotEmpty && !title.contains(search)) return false;
+          titles?[n] = title;
+          return true;
+        })
         .toList();
     result.sort((a, b) {
       if (sort != LibrarySort.deleted && a.pinned != b.pinned) {
         return a.pinned ? -1 : 1;
       }
       final order = switch (sort) {
-        LibrarySort.title => a.title.toLowerCase().compareTo(
-          b.title.toLowerCase(),
-        ),
+        LibrarySort.title => titles![a]!.compareTo(titles[b]!),
         LibrarySort.created => b.createdAt.compareTo(a.createdAt),
         LibrarySort.updated => b.updatedAt.compareTo(a.updatedAt),
         LibrarySort.recent => (_recent[b.id] ?? '').compareTo(
@@ -2235,23 +2269,34 @@ class LibraryRepository extends ChangeNotifier {
     bool trash = false,
     bool allFolders = false,
     bool recentlyDeletedFirst = false,
-  }) =>
-      _folders.values
-          .where(
-            (f) =>
-                (f.deletedAt != null) == trash &&
-                (allFolders || f.parentId == parentId) &&
-                f.name.toLowerCase().contains(query.trim().toLowerCase()),
-          )
-          .toList()
-        ..sort((a, b) {
-          if (recentlyDeletedFirst) {
-            final order = _compareDeletionTime(a.deletedAt, b.deletedAt);
-            if (order != 0) return order;
-          }
-          final name = a.name.toLowerCase().compareTo(b.name.toLowerCase());
-          return name != 0 ? name : a.id.compareTo(b.id);
-        });
+  }) {
+    final search = query.trim().toLowerCase();
+    final matches = <({NoteFolder folder, String name})>[];
+    for (final folder in _folders.values) {
+      if ((folder.deletedAt != null) != trash ||
+          (!allFolders && folder.parentId != parentId)) {
+        continue;
+      }
+      // One normalized name serves both filtering and every sort comparison.
+      // These keys belong only to this synchronous catalog snapshot.
+      final name = folder.name.toLowerCase();
+      if (search.isEmpty || name.contains(search)) {
+        matches.add((folder: folder, name: name));
+      }
+    }
+    matches.sort((a, b) {
+      if (recentlyDeletedFirst) {
+        final order = _compareDeletionTime(
+          a.folder.deletedAt,
+          b.folder.deletedAt,
+        );
+        if (order != 0) return order;
+      }
+      final name = a.name.compareTo(b.name);
+      return name != 0 ? name : a.folder.id.compareTo(b.folder.id);
+    });
+    return [for (final match in matches) match.folder];
+  }
 
   Future<LibrarySnapshot> _snapshot({
     String? noteId,

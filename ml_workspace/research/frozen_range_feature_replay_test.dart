@@ -60,7 +60,9 @@ void main() {
         final anchored = (row['anchors'] as List).isNotEmpty;
         final previousAnchored = best != null && (best['anchors'] as List).isNotEmpty;
         if (best == null || (anchored && !previousAnchored) ||
-            (anchored == previousAnchored && (row['coverage'] as num) > (best['coverage'] as num))) best = row;
+            (anchored == previousAnchored && (row['coverage'] as num) > (best['coverage'] as num))) {
+          best = row;
+        }
       }
       final features = rangeFeatures(entry, best);
       expect(features.every((value) => value.isFinite), isTrue);

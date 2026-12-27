@@ -56,6 +56,7 @@ void main() {
         repo,
         dllPath: config['sdk'] as String,
         centerCaPem: Uint8List.fromList(utf8.encode(config['caPem'] as String)),
+        loginTestOrigin: config['loginTestOrigin'] as String,
         bindIp: config['bindIp'] as String,
         publishedIp: config['testPublishedIp'] as String,
         controlPort: config['controlPort'] as int,

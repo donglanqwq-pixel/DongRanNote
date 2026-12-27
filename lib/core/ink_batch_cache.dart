@@ -37,6 +37,9 @@ class InkBatchCache {
   // extra parent slots or sample admission; empty strokes still cost one unit.
   final Map<(String, String), _StrokePicture> _strokePictures = {};
   int _strokeSamples = 0;
+  // Only changed parent membership or newly recorded leaves can create orphans.
+  // Keep pruning at the operation boundary, including failed recordings.
+  bool _strokeMembershipChanged = false;
   int get strokePictureCount => _strokePictures.length;
   int get strokeSampleCount => _strokeSamples;
 
@@ -113,6 +116,8 @@ class InkBatchCache {
   }
 
   void _pruneStrokePictures() {
+    if (!_strokeMembershipChanged) return;
+    _strokeMembershipChanged = false;
     for (final key
         in _strokePictures.keys
             .where((key) => _groups[key.$1]?.containsKey(key.$2) != true)
@@ -149,6 +154,7 @@ class InkBatchCache {
     }
     final picture = recorder.endRecording();
     _strokePictures[key] = _StrokePicture(object, picture, samples);
+    _strokeMembershipChanged = true;
     _strokeSamples += samples;
     canvas.drawPicture(picture);
   }
@@ -156,6 +162,7 @@ class InkBatchCache {
   void _remove((String, String) key) {
     final old = _entries.remove(key);
     if (old != null) {
+      _strokeMembershipChanged = true;
       final groups = _groups[key.$1]!;
       for (final object in old.objects) {
         if (groups[object.id] == key.$2) groups.remove(object.id);
@@ -564,6 +571,7 @@ class InkBatchCache {
     }
     _strokePictures.clear();
     _strokeSamples = 0;
+    _strokeMembershipChanged = false;
   }
 
   void dispose() => clear();

@@ -109,6 +109,119 @@ class AppleSyncPreparation(unittest.TestCase):
                 self.assertNotRegex(path.read_text(encoding='utf-8'),
                                     r'objc_precise_lifetime\)\)\s+(?:const\s+)?auto\b')
 
+    def update_source(self, *, previous_abi=False):
+        source = self.root / 'new-official.zip'
+        with ZipFile(prepare.PROJECT / prepare.BUNDLED_SOURCE) as original, \
+                ZipFile(source, 'w') as target:
+            for entry in original.infolist():
+                if entry.filename.startswith(production.DOWNLOADS + '/'):
+                    continue
+                content = original.read(entry)
+                if entry.filename == production.CORE + '/src/platform/apple_peer_tls.mm':
+                    content = content.replace(
+                        b'__attribute__((objc_precise_lifetime)) dispatch_data_t const mapped =',
+                        b'__attribute__((objc_precise_lifetime)) const auto mapped =')
+                if previous_abi and entry.filename == production.CORE + '/include/globalsend/gs.h':
+                    content = content.replace(b'0x00010086', b'0x00010085')
+                target.writestr(entry, content)
+        return source
+
+    def test_update_bundle_adds_only_fixed_downloads_and_preserves_official_source(self):
+        previous = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        source = self.update_source()
+        destination = self.root / prepare.BUNDLED_SOURCE
+        destination.parent.mkdir(parents=True)
+        shutil.copyfile(previous, destination)
+        with patch.object(prepare, 'PROJECT', self.root):
+            prepare.update_bundle(source)
+            prepare.update_bundle(source)  # Repeating the import adds no duplicate members.
+        prepare.validate_bundle(destination)
+        with ZipFile(source) as official, ZipFile(destination) as updated, ZipFile(previous) as old:
+            expected = {name for name in production.REQUIRED_FILES
+                        if Path(name).parent.as_posix() == production.DOWNLOADS}
+            self.assertEqual(set(updated.namelist()) - set(official.namelist()), expected)
+            self.assertEqual(len(updated.namelist()), len(set(updated.namelist())))
+            for entry in official.infolist():
+                content = official.read(entry)
+                if entry.filename == production.CORE + '/src/platform/apple_peer_tls.mm':
+                    content = content.replace(
+                        b'__attribute__((objc_precise_lifetime)) const auto mapped =',
+                        b'__attribute__((objc_precise_lifetime)) dispatch_data_t const mapped =')
+                self.assertEqual(updated.read(entry.filename), content)
+                actual = updated.getinfo(entry.filename)
+                self.assertEqual(actual.external_attr, entry.external_attr)
+                self.assertEqual(actual.date_time, entry.date_time)
+                self.assertEqual(actual.compress_type, entry.compress_type)
+            for name in expected:
+                self.assertEqual(updated.read(name), old.read(name))
+
+    def test_update_bundle_failed_validation_keeps_original(self):
+        source = self.update_source(previous_abi=True)
+        destination = self.root / prepare.BUNDLED_SOURCE
+        destination.parent.mkdir(parents=True)
+        shutil.copyfile(prepare.PROJECT / prepare.BUNDLED_SOURCE, destination)
+        original = destination.read_bytes()
+        with patch.object(prepare, 'PROJECT', self.root), \
+                self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.134'):
+            prepare.update_bundle(source)
+        self.assertEqual(destination.read_bytes(), original)
+
+    def test_update_bundle_missing_download_source_keeps_original(self):
+        source = self.update_source()
+        destination = self.root / prepare.BUNDLED_SOURCE
+        destination.parent.mkdir(parents=True)
+        shutil.copyfile(source, destination)
+        original = destination.read_bytes()
+        with patch.object(prepare, 'PROJECT', self.root), self.assertRaises(KeyError):
+            prepare.update_bundle(source)
+        self.assertEqual(destination.read_bytes(), original)
+
+    def test_dispatch_changes_export_has_a_public_declaration_and_linked_implementation(self):
+        symbol = 'gs_batch_sync_dispatch_changes'
+        self.assertIn(symbol, prepare.REQUIRED_EXPORTS)
+        with ZipFile(prepare.PROJECT / prepare.BUNDLED_SOURCE) as archive:
+            header = archive.read(production.CORE + '/include/globalsend/gs_dispatch.h').decode()
+            implementation = archive.read(production.CORE + '/src/batch_dispatch_runtime_abi.cpp').decode()
+            cmake = archive.read(production.CORE + '/CMakeLists.txt').decode()
+        self.assertIn('GS_API gs_status ' + symbol + '(', header)
+        self.assertIn('extern "C" gs_status ' + symbol + '(', implementation)
+        self.assertIn('target_sources(globalsend_sdk PRIVATE src/batch_dispatch_runtime_abi.cpp)', cmake)
+
+    def test_hint_exports_have_public_declarations_and_linked_implementations(self):
+        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        with ZipFile(bundle) as archive:
+            cmake = archive.read(production.CORE + '/CMakeLists.txt').decode()
+            for symbol, header, implementation in prepare.HINT_EXPORT_SOURCES:
+                with self.subTest(symbol=symbol):
+                    self.assertIn(symbol, prepare.REQUIRED_EXPORTS)
+                    self.assertIn('GS_API gs_status ' + symbol + '(', archive.read(
+                        production.CORE + '/include/globalsend/' + header).decode())
+                    self.assertIn('gs_status ' + symbol + '(', archive.read(
+                        production.CORE + '/src/' + implementation).decode())
+                    self.assertRegex(cmake, r'(?:add_library|target_sources)\(globalsend_sdk\s+'
+                                     r'[^)]*\bsrc/' + implementation.replace('.', r'\.') + r'\b')
+
+    def test_missing_hint_declaration_or_implementation_fails_source_validation(self):
+        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        for symbol, header, implementation in prepare.HINT_EXPORT_SOURCES:
+            for member, reason in (
+                (production.CORE + '/include/globalsend/' + header, 'public declaration'),
+                (production.CORE + '/src/' + implementation, 'implementation'),
+            ):
+                with self.subTest(symbol=symbol, member=member), ZipFile(bundle) as archive:
+                    original_read = archive.read
+
+                    def read(name, *args, **kwargs):
+                        content = original_read(name, *args, **kwargs)
+                        if name == member:
+                            return content.replace(symbol.encode(), b'removed_hint_export')
+                        return content
+
+                    with patch.object(archive, 'read', side_effect=read), \
+                            patch.object(prepare, 'ZipFile', return_value=archive), \
+                            self.assertRaisesRegex(ValueError, reason + ': ' + symbol):
+                        prepare.validate_bundle(bundle)
+
     def test_bundle_does_not_require_sdk_acceptance_programs_or_scripts(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         stripped = self.root / 'production-source.zip'
@@ -129,8 +242,8 @@ class AppleSyncPreparation(unittest.TestCase):
     def test_bundle_abi_accepts_upper_and_lowercase_hex_and_rejects_previous_abi(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         header_name = 'packages/globalsend_core/include/globalsend/gs.h'
-        for value, accepted in (('0X00010080', True), ('0x00010080', True),
-                                ('0x0001007f', False)):
+        for value, accepted in (('0X00010086', True), ('0x00010086', True),
+                                ('0x00010085', False)):
             with self.subTest(value=value), ZipFile(bundle) as archive:
                 original_read = archive.read
 
@@ -144,7 +257,7 @@ class AppleSyncPreparation(unittest.TestCase):
                     if accepted:
                         prepare.validate_bundle(bundle)
                     else:
-                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.128'):
+                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.134'):
                             prepare.validate_bundle(bundle)
 
     def test_source_staging_preserves_the_official_script_and_does_not_configure_runner(self):
@@ -505,6 +618,42 @@ class AppleSyncPreparation(unittest.TestCase):
                 patch.object(prepare.subprocess, 'run', side_effect=inspect), \
                 self.assertRaisesRegex(ValueError, 'arm64.*gs_batch_dispatch_pump_file_apple'):
             prepare.verify_runner(binary)
+
+    def test_missing_dispatch_changes_export_fails_the_runner_check(self):
+        binary = self.root / 'Runner'
+        binary.write_bytes(b'fixture')
+
+        def inspect(command, **options):
+            if command[1] == 'lipo':
+                text = 'arm64'
+            else:
+                text = '\n'.join('_' + name for name in prepare.REQUIRED_EXPORTS
+                                 if name != 'gs_batch_sync_dispatch_changes')
+            return prepare.subprocess.CompletedProcess(command, 0, text)
+
+        with patch.object(prepare.sys, 'platform', 'darwin'), \
+                patch.object(prepare.subprocess, 'run', side_effect=inspect), \
+                self.assertRaisesRegex(ValueError, 'arm64.*gs_batch_sync_dispatch_changes'):
+            prepare.verify_runner(binary)
+
+
+    def test_missing_hint_export_fails_the_arm64_runner_check(self):
+        binary = self.root / 'Runner'
+        binary.write_bytes(b'fixture')
+        for missing, _, _ in prepare.HINT_EXPORT_SOURCES:
+            with self.subTest(symbol=missing):
+                def inspect(command, **options):
+                    if command[1] == 'lipo':
+                        text = 'arm64'
+                    else:
+                        text = '\n'.join('_' + name for name in prepare.REQUIRED_EXPORTS
+                                         if name != missing)
+                    return prepare.subprocess.CompletedProcess(command, 0, text)
+
+                with patch.object(prepare.sys, 'platform', 'darwin'), \
+                        patch.object(prepare.subprocess, 'run', side_effect=inspect), \
+                        self.assertRaisesRegex(ValueError, 'arm64.*' + missing):
+                    prepare.verify_runner(binary)
 
 
 if __name__ == '__main__':

@@ -140,6 +140,9 @@ Future<void> main(List<String> args) async {
   var errors = <String>[];
   final downloads = <Map<String, int>>[];
   final pending = <String, String>{};
+  final durableReceived = <String, int>{};
+  final savedResults = <String, Map<String, dynamic>>{};
+  var saveOnReceive = false;
   void reply(Object value) => stdout.writeln(jsonEncode(value));
   try {
     center = core.openPersistentCenterClient(
@@ -190,6 +193,126 @@ Future<void> main(List<String> args) async {
       listening = null;
     }
 
+    Map<String, dynamic> saveReceived(String id, {bool observe = false}) {
+      final source = pending[id];
+      if (source == null) throw StateError('Not durably received');
+      final view = store!.prepareFiles(
+        sourceReplicaId: source,
+        requestId: id,
+        businessEpoch: _epoch,
+      )!;
+      try {
+        if (observe) {
+          // Validate before both fresh writes and reads of an existing proof.
+          for (var index = 0; index < view.attachmentCount; index++) {
+            final name = view.fileEntry(index)!.displayName;
+            if (name.isEmpty ||
+                name == '.' ||
+                name == '..' ||
+                name.contains('/') ||
+                name.contains('\\') ||
+                name.contains(':')) {
+              throw StateError('Unsafe observed filename');
+            }
+          }
+        }
+        int? renamedAtMs;
+        final finalDir = Directory('$inbox/$id');
+        if (!finalDir.existsSync()) {
+          final stage = Directory('$inbox/.$id.writing')..createSync();
+          final files = <Map<String, Object>>[];
+          for (var index = 0; index < view.attachmentCount; index++) {
+            final entry = view.fileEntry(index)!;
+            if (entry.displayName.contains('/') ||
+                entry.displayName.contains('\\')) {
+              throw StateError('Unsafe filename');
+            }
+            final file = File('${stage.path}/${entry.displayName}')
+                .openSync(mode: FileMode.write);
+            try {
+              view.copyFile(
+                index,
+                onChunk: (chunk) {
+                  file.writeFromSync(chunk);
+                  return true;
+                },
+              );
+              file.flushSync();
+            } finally {
+              file.closeSync();
+            }
+            files.add({
+              'name': entry.displayName,
+              'bytes': entry.byteLength,
+              'mediaType': entry.mediaType,
+            });
+          }
+          File('${stage.path}/receipt.json').writeAsStringSync(
+            jsonEncode({
+              ..._key(view.key),
+              'receipt': 'saved:v1',
+              'files': files,
+            }),
+            flush: true,
+          );
+          stage.renameSync(finalDir.path);
+          if (observe) renamedAtMs = DateTime.now().millisecondsSinceEpoch;
+        }
+        if (!observe) {
+          return {
+            'ok': true,
+            'path': finalDir.path,
+            'alreadyConfirmed': view.alreadyConfirmed,
+          };
+        }
+        if (_lookup(inbox, view.key) == null) {
+          throw StateError('Published directory lacks original proof');
+        }
+        final readBack = <Map<String, dynamic>>[];
+        for (var index = 0; index < view.attachmentCount; index++) {
+          final entry = view.fileEntry(index)!;
+          final path = '${finalDir.path}/${entry.displayName}';
+          final bytes = File(path).readAsBytesSync();
+          if (bytes.length != entry.byteLength) {
+            throw StateError('Saved length mismatch');
+          }
+          final file = <String, dynamic>{'path': path, 'bytes': bytes.length};
+          if (entry.mediaType == 'image/png') {
+            const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+            if (bytes.length < 24 ||
+                List.generate(
+                  8,
+                  (i) => bytes[i] == signature[i],
+                ).contains(false) ||
+                ascii.decode(bytes.sublist(12, 16)) != 'IHDR') {
+              throw StateError('Saved PNG header is invalid');
+            }
+            final header = ByteData.sublistView(bytes);
+            file.addAll({
+              'pngSignature': true,
+              'width': header.getUint32(16),
+              'height': header.getUint32(20),
+            });
+          }
+          readBack.add(file);
+        }
+        // Deliberately exit before confirm: next listener recovers from
+        // the atomically published original business proof, not a timer.
+        return {
+          'ok': true,
+          'requestId': id,
+          'durableReceivedAtMs': durableReceived[id],
+          'renamedAtMs': renamedAtMs,
+          'readBackAtMs': DateTime.now().millisecondsSinceEpoch,
+          'files': readBack,
+          'path': finalDir.path,
+          'alreadyConfirmed': view.alreadyConfirmed,
+        };
+      } finally {
+        view.release();
+      }
+    }
+
     Future<void> loop() async {
       final work = listener!.createReceiveWork(
         center: center!,
@@ -220,6 +343,21 @@ Future<void> main(List<String> args) async {
           );
           for (final row in page.entries) {
             pending[row.batchId] = row.sourceReplicaId;
+            if (saveOnReceive) {
+              durableReceived.putIfAbsent(
+                row.batchId,
+                () => DateTime.now().millisecondsSinceEpoch,
+              );
+            }
+            if (saveOnReceive && !savedResults.containsKey(row.batchId)) {
+              // No in-flight serve remains here. Stop before another accept so
+              // proof cannot be confirmed until the explicit cold reopen.
+              stop = true;
+              savedResults[row.batchId] = saveReceived(
+                row.batchId,
+                observe: true,
+              );
+            }
           }
         } catch (error, stack) {
           errors.add('$error\n$stack');
@@ -279,6 +417,7 @@ Future<void> main(List<String> args) async {
             reply({'ok': true, 'revision': grant.version.revision});
           case 'start':
             if (listening != null) throw StateError('Already listening');
+            saveOnReceive = command['saveOnReceive'] == true;
             stop = false;
             listening = loop();
             reply({'ok': true});
@@ -289,6 +428,11 @@ Future<void> main(List<String> args) async {
             reply({
               'ok': true,
               'pending': pending.keys.toList(),
+              if (saveOnReceive) ...{
+                'durableReceived': durableReceived,
+                'savedResults': savedResults,
+                'saveOnReceive': true,
+              },
               'downloads': downloads,
               'errors': errors,
               'saved': Directory(inbox)
@@ -300,64 +444,7 @@ Future<void> main(List<String> args) async {
           case 'save':
             await pause();
             final id = command['requestId'] as String;
-            final source = pending[id];
-            if (source == null) throw StateError('Not durably received');
-            final view = store!.prepareFiles(
-              sourceReplicaId: source,
-              requestId: id,
-              businessEpoch: _epoch,
-            )!;
-            try {
-              final finalDir = Directory('$inbox/$id');
-              if (!finalDir.existsSync()) {
-                final stage = Directory('$inbox/.$id.writing')..createSync();
-                final files = <Map<String, Object>>[];
-                for (var index = 0; index < view.attachmentCount; index++) {
-                  final entry = view.fileEntry(index)!;
-                  if (entry.displayName.contains('/') ||
-                      entry.displayName.contains('\\')) {
-                    throw StateError('Unsafe filename');
-                  }
-                  final file = File('${stage.path}/${entry.displayName}')
-                      .openSync(mode: FileMode.write);
-                  try {
-                    view.copyFile(
-                      index,
-                      onChunk: (chunk) {
-                        file.writeFromSync(chunk);
-                        return true;
-                      },
-                    );
-                    file.flushSync();
-                  } finally {
-                    file.closeSync();
-                  }
-                  files.add({
-                    'name': entry.displayName,
-                    'bytes': entry.byteLength,
-                    'mediaType': entry.mediaType,
-                  });
-                }
-                File('${stage.path}/receipt.json').writeAsStringSync(
-                  jsonEncode({
-                    ..._key(view.key),
-                    'receipt': 'saved:v1',
-                    'files': files,
-                  }),
-                  flush: true,
-                );
-                stage.renameSync(finalDir.path);
-              }
-              // Deliberately exit before confirm: next listener recovers from
-              // the atomically published original business proof, not a timer.
-              reply({
-                'ok': true,
-                'path': finalDir.path,
-                'alreadyConfirmed': view.alreadyConfirmed,
-              });
-            } finally {
-              view.release();
-            }
+            reply(saveReceived(id));
           case 'reopen':
             await pause();
             store!.close();

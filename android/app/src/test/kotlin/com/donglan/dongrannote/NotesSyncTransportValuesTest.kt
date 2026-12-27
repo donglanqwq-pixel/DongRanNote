@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import dev.globalsend.sdk.CenterClient
 import dev.globalsend.sdk.ProviderBatchStore
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -97,6 +98,10 @@ class NotesSyncTransportValuesTest {
         assertNull(absent.lookup(parsed))
         assertEquals(listOf(mapOf("sourceReplicaId" to "remote", "batchId" to "batch")), absent.receivedWire())
         assertTrue(absent.lookupWire().isEmpty())
+        assertFalse(absent.receivedOnListener)
+        absent.received("remote", "batch")
+        assertTrue(absent.receivedOnListener)
+        assertEquals(1, absent.receivedWire().size)
         val unknown = NotesSyncTransportProofs("epoch", emptyList<Any>())
         assertNull(unknown.lookup(parsed)); assertNull(unknown.lookup(parsed))
         assertEquals(1, unknown.lookupWire().size)
@@ -154,4 +159,27 @@ class NotesSyncTransportValuesTest {
         assertFalse(allowed.matches("note-export_original", "device", app, "other-install", "globalsend.files"))
         assertFalse(allowed.matches("note-export_original", "device", app, "gs-install", "library"))
     }
+
+    @Test fun completedTurnRetainsDistinctAllowedMembersIncludingLocalCertificate() {
+        val checked = mutableListOf<String>()
+        val turn = NotesSyncTransportDirectPeer(CenterClient.KnownRevoked { device, _, _ ->
+            checked.add(device)
+            device == "denied"
+        })
+        assertNull(turn.wire(completed = true))
+        assertTrue(turn.revoked.isRevoked("denied", "app", "install"))
+        assertNull(turn.wire(completed = true))
+        assertFalse(turn.revoked.isRevoked("device", "app", "install"))
+        assertFalse(turn.revoked.isRevoked("device", "app", "install"))
+        assertNull(turn.wire(completed = false))
+        assertEquals(listOf(mapOf("deviceId" to "device", "applicationId" to "app",
+            "installationId" to "install")), turn.wire(completed = true))
+        assertEquals(listOf("denied", "device", "device"), checked)
+        assertFalse(turn.revoked.isRevoked("device", "app", "other-install"))
+        assertEquals(listOf("install", "other-install"),
+            turn.wire(completed = true)?.map { it["installationId"] })
+        assertNull(NotesSyncTransportDirectPeer(CenterClient.KnownRevoked { _, _, _ -> false })
+            .wire(completed = true))
+    }
+
 }

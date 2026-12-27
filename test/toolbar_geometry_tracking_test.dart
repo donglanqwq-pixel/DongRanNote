@@ -194,6 +194,28 @@ void main() {
     );
     await drag.moveTo(const Offset(50, 300));
     await frames();
+    // Many pointer samples can precede a single frame. The siblings must
+    // follow the last sample without restarting the pulse for every MOVE.
+    final beforeBurst = notifications;
+    for (var i = 1; i <= 40; i++) {
+      await drag.moveTo(Offset(50, 300.0 + i));
+    }
+    expect(notifications - beforeBurst, lessThanOrEqualTo(1));
+    await tester.pump();
+    verify();
+    // The last point is beyond both travel limits in this padded Stack.
+    final area = tester.getRect(find.byKey(rootKey)).deflate(8);
+    final surface = tester.getRect(
+      find.byKey(const ValueKey('floating-toolbar')),
+    );
+    expect(surface.bottomLeft, offsetMoreOrLessEquals(area.bottomLeft));
+    await drag.moveTo(const Offset(70, 260));
+    await tester.pump(const Duration(milliseconds: 16));
+    verify();
+    expect(
+      tester.getCenter(find.byKey(const ValueKey('toolbar-drag-handle'))),
+      offsetMoreOrLessEquals(const Offset(70, 260)),
+    );
     await drag.moveTo(const Offset(840, 300));
     await frames(count: 27);
     await drag.up();

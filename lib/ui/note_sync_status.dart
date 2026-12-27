@@ -15,23 +15,50 @@ import 'note_menu.dart'
         noteCommandMenuMinWidth,
         noteMenuRow;
 
-/// No positive route claim can be inferred from a roster or last center contact.
-/// Unknown stays unlabelled; only the exact pending relay target waits here.
+String? _conditionLabel(NoteSyncController controller, NoteSyncDevice device) {
+  return switch (controller.pendingConditionFor(device)) {
+    NoteSyncQueueCondition.servicePaused => '对端暂停',
+    NoteSyncQueueCondition.relayAvailable
+        when controller.waitingSyncRelay != null &&
+            controller.relayDestination?.target.route == device.route =>
+      '可用中继',
+    _ => null,
+  };
+}
+
+/// The approval token alone does not mean the relay is available.
+String noteSyncRelayStatus(NoteSyncController controller) {
+  final target = controller.relayDestination?.target;
+  return target == null
+      ? '等待直连'
+      : _conditionLabel(controller, target) ?? '等待直连';
+}
+
+/// A batch awaiting approval is not a claim about the remote installation.
 String? noteSyncDeviceConnectionStatus(
   NoteSyncController controller,
   NoteSyncDevice device, {
   DateTime? now,
 }) {
+  final condition = _conditionLabel(controller, device);
+  if (condition != null) return condition;
+  final observation = controller.recentRouteFor(device);
+  if (observation != null) {
+    final age = (now ?? DateTime.now()).difference(observation.observedAt);
+    if (!age.isNegative && age < noteSyncDirectEvidenceLifetime) {
+      return switch (observation.kind) {
+        NoteSyncRouteKind.direct => '刚刚直连',
+        NoteSyncRouteKind.relay => '刚经中继',
+        NoteSyncRouteKind.attachmentUnreachable => '附件未通',
+        NoteSyncRouteKind.directAttemptFailed => '直连未通',
+      };
+    }
+  }
   if (controller.waitingSyncRelay != null &&
       controller.relayDestination?.target.route == device.route) {
     return '等待直连';
   }
-  final observed = controller.lastDirectConnectionFor(device);
-  if (observed == null) return null;
-  final age = (now ?? DateTime.now()).difference(observed);
-  return !age.isNegative && age < noteSyncDirectEvidenceLifetime
-      ? '刚刚直连'
-      : null;
+  return null;
 }
 
 // The dispatcher's recovery count covers the whole queue. It is neither a
@@ -39,7 +66,9 @@ String? noteSyncDeviceConnectionStatus(
 _Part? _attention(NoteSyncController s) {
   if (s.failure != null) return (LucideIcons.circleAlert, '同步异常', null);
   if (s.conflictCount > 0) return (LucideIcons.gitMerge, '冲突', s.conflictCount);
-  if (s.waitingSyncRelay != null) return (LucideIcons.cloud, '等待直连', null);
+  if (s.waitingSyncRelay != null) {
+    return (LucideIcons.cloud, noteSyncRelayStatus(s), null);
+  }
   if (s.waitingMobile) return (LucideIcons.pause, '手动同步', null);
   if (s.waitingNetwork) return (LucideIcons.wifiOff, '等待网络', null);
   if (s.waitingAuthorization > 0) return (LucideIcons.lock, '待授权', null);

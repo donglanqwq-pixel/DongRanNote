@@ -71,17 +71,49 @@ class NoteSyncSourceVersions {
     _known.putIfAbsent(peer, () => <String>{}).addAll(ids);
   }
 
+  // The SDK records a source once, at first durable receipt. Keep only
+  // installation identities for subsequent grant refreshes, never bodies or
+  // a presumption that an earlier sender is still reachable.
+  final _senders = <(String, String, String)>{};
+  int _through = 0;
+
+  void _recordSenders(List<NativeInboundBatchSource> page) {
+    for (final source in page.where(_inGroup)) {
+      _senders.add((
+        source.deviceId,
+        source.applicationId,
+        source.installationId,
+      ));
+    }
+  }
+
+  Iterable<(String, String, String)> senders(
+    int through,
+    Iterable<List<NativeInboundBatchSource>> Function(int after) readPages,
+  ) {
+    if (_through < through) {
+      for (final page in readPages(_through)) {
+        _recordSenders(page);
+      }
+      // Advance only after the entire bounded scan succeeded.
+      _through = through;
+    }
+    return _senders;
+  }
+
   /// First publication can precede listener recovery, including when there
   /// is no network. Join the original SDK sources with local commit receipts
   /// at session startup. A repository read under the outgoing epoch pin can
   /// deadlock against a full-library restore waiting for that pin.
   Future<void> restore(
     NoteSyncBusinessClient client,
-    Iterable<List<NativeInboundBatchSource>> pages,
-  ) async {
+    Iterable<List<NativeInboundBatchSource>> pages, {
+    required int throughSequence,
+  }) async {
     final epoch = await client.currentEpoch();
     useEpoch(epoch);
     for (final page in pages) {
+      _recordSenders(page);
       final sources = {
         for (final source in page)
           if (_inGroup(source)) (source.replicaId, source.batchId): source,
@@ -97,14 +129,15 @@ class NoteSyncSourceVersions {
         if (source != null) remember(source, receipt);
       }
     }
+    if (throughSequence > _through) _through = throughSequence;
   }
 }
 
 Iterable<List<NativeInboundBatchSource>> noteSyncSourcePages(
   NativeBatchStore store,
-) sync* {
-  final through = store.metadataSequence;
-  var after = 0;
+  int through, {
+  int after = 0,
+}) sync* {
   while (true) {
     final page = store.recoveryInbound(
       afterSequence: after,

@@ -24,7 +24,8 @@ import 'menu_motion.dart';
 import 'preference_group.dart';
 import 'note_menu.dart' show NoteGlassSurface, noteDestructiveButtonStyleFor;
 import 'note_sync_local_scope_dialog.dart';
-import 'note_sync_status.dart' show noteSyncDeviceConnectionStatus;
+import 'note_sync_status.dart'
+    show noteSyncDeviceConnectionStatus, noteSyncRelayStatus;
 
 export 'note_sync_status.dart' show noteSyncStatus;
 
@@ -615,6 +616,39 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     final relayTarget = controller.waitingSyncRelay == null
         ? null
         : controller.relayDestination?.target.route;
+    Widget connection(NoteSyncDevice device) {
+      final status = noteSyncDeviceConnectionStatus(controller, device);
+      final text = [
+        if (status != null)
+          status
+        else if (!listed.contains(device.route))
+          '未发现',
+        if (device.spaceId != 'library') device.spaceId,
+        if (_connectionFor(device) case final time?) _recentConnection(time),
+      ].join(' · ');
+      return NotePresence(
+        visible: text.isNotEmpty,
+        axis: Axis.vertical,
+        alignment: Alignment.centerLeft,
+        child: Padding(
+          padding: const EdgeInsets.only(left: 28),
+          child: NoteContentTransition(
+            fadeThrough: true,
+            child: SizedBox(
+              key: ValueKey(text),
+              width: double.infinity,
+              child: Text(
+                text,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: NoteGlassSurface.secondaryForegroundOf(context),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     Widget card(NoteSyncDevice device, bool compact) => Container(
       key: ValueKey(('note-sync-target', device.route)),
       margin: const EdgeInsets.only(bottom: 12),
@@ -803,27 +837,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
                     );
             },
           ),
-          if (noteSyncDeviceConnectionStatus(controller, device) != null ||
-              _connectionFor(device) != null ||
-              device.spaceId != 'library' ||
-              !listed.contains(device.route))
-            Padding(
-              padding: const EdgeInsets.only(left: 28),
-              child: Text(
-                [
-                  if (noteSyncDeviceConnectionStatus(controller, device)
-                      case final status?)
-                    status,
-                  if (!listed.contains(device.route)) '未发现',
-                  if (device.spaceId != 'library') device.spaceId,
-                  if (_connectionFor(device) case final time?)
-                    _recentConnection(time),
-                ].join(' · '),
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: NoteGlassSurface.secondaryForegroundOf(context),
-                ),
-              ),
-            ),
+          connection(device),
           if (!compact) deliveryStatus(device),
           Wrap(
             alignment: compact ? WrapAlignment.end : WrapAlignment.spaceBetween,
@@ -1208,7 +1222,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
           children: [
             const Icon(LucideIcons.cloud, size: 18),
             const SizedBox(width: 6),
-            const Text('等待直连'),
+            Text(noteSyncRelayStatus(controller)),
             const SizedBox(width: 12),
             _syncAction(request),
           ],

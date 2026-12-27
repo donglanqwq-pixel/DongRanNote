@@ -9,6 +9,57 @@ import UniformTypeIdentifiers
 @testable import Runner
 
 extension RunnerTests {
+  @MainActor
+  func testScreenshotClipboardPreservesPNGAndRejectsEmptyReplacement() throws {
+    let board = UIPasteboard.withUniqueName()
+    defer { UIPasteboard.remove(withName: board.name) }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    func png(size: CGSize, color: UIColor) -> Data {
+      UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+        color.setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+      }
+    }
+    func assertImage(_ bytes: Data, width: Int, height: Int, rgba expected: [UInt8]) throws {
+      XCTAssertEqual(board.numberOfItems, 1)
+      XCTAssertEqual(board.data(forPasteboardType: UTType.png.identifier), bytes)
+      let decoded = try XCTUnwrap(board.image?.cgImage)
+      XCTAssertEqual(decoded.width, width)
+      XCTAssertEqual(decoded.height, height)
+      var rgba = [UInt8](repeating: 0, count: 4)
+      try rgba.withUnsafeMutableBytes { buffer in
+        let context = try XCTUnwrap(CGContext(
+          data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(decoded, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      }
+      XCTAssertEqual(rgba, expected)
+    }
+    let firstPNG = png(size: CGSize(width: 7, height: 5), color: .blue)
+    let secondPNG = png(size: CGSize(width: 11, height: 3), color: .red)
+    XCTAssertNotEqual(firstPNG, secondPNG)
+    var reply: Any?
+    NotesFilesBridge.writeClipboard(["png": FlutterStandardTypedData(bytes: firstPNG)], to: board) {
+      reply = $0
+    }
+    XCTAssertEqual(reply as? String, "ios:\(board.changeCount)")
+    let firstRevision = board.changeCount
+    try assertImage(firstPNG, width: 7, height: 5, rgba: [0, 0, 255, 255])
+    NotesFilesBridge.writeClipboard(["png": FlutterStandardTypedData(bytes: secondPNG)], to: board) {
+      reply = $0
+    }
+    XCTAssertGreaterThan(board.changeCount, firstRevision)
+    XCTAssertEqual(reply as? String, "ios:\(board.changeCount)")
+    let finalRevision = board.changeCount
+    try assertImage(secondPNG, width: 11, height: 3, rgba: [255, 0, 0, 255])
+    NotesFilesBridge.writeClipboard([:], to: board) { reply = $0 }
+    XCTAssertEqual((reply as? FlutterError)?.code, "clipboard_empty")
+    XCTAssertEqual(board.changeCount, finalRevision)
+    try assertImage(secondPNG, width: 11, height: 3, rgba: [255, 0, 0, 255])
+  }
+
   func testPDFSubstitutionHasChineseSystemFaceAndMetrics() {
     let ready = expectation(description: "Core Text provides the PDF fallback face")
     let call = FlutterMethodCall(methodName: "chineseTables", arguments: nil)

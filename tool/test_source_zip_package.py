@@ -68,6 +68,7 @@ class SourceZipTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             manifest = json.loads(archive.read('DongRanNote-0.3.2/MANIFEST.json'))
             self.assertEqual(manifest['files'], expected)
+            self.assertEqual(manifest['archive'], self.out.name)
             self.assertFalse(manifest['git_history_included'])
             self.assertNotIn('DongRanNote-0.3.2/deleted.txt', archive.namelist())
             self.assertFalse(any('/.git/' in name for name in archive.namelist()))

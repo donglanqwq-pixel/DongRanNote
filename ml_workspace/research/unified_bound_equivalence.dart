@@ -2,7 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../../lib/core/scribble_repeat_forest.dart';
+import 'package:lightweight_notes/core/scribble_repeat_forest.dart';
 import 'intent_forest.dart';
 
 void main(List<String> args) {

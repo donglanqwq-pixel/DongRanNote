@@ -543,9 +543,26 @@ void main() {
       final a = tester.widget<NoteCanvas>(pane('a')).editor;
       final b = tester.widget<NoteCanvas>(pane('b')).editor;
       final next = find.byKey(const ValueKey('toolbar-next'));
+      if (spec.size.width < 600) {
+        // On phones the fixed-size actions scroll; only More stays pinned.
+        await tester.drag(
+          find.byKey(const ValueKey('toolbar-actions')),
+          const Offset(-200, 0),
+        );
+        await settle();
+        expect(find.byTooltip('更多工具').hitTestable(), findsOneWidget);
+      }
+      expect(next.hitTestable(), findsOneWidget);
       await tap(next);
       expect(b.pageIndex, 1);
       expect(a.pageIndex, 0);
+      if (spec.size.width < 600) {
+        await tester.drag(
+          find.byKey(const ValueKey('toolbar-actions')),
+          const Offset(200, 0),
+        );
+        await settle();
+      }
       Future<void> draw(String id) async {
         final gesture = await tester.startGesture(
           tester.getCenter(pane(id)),
@@ -661,12 +678,18 @@ void main() {
       await settle();
       expect(firstExtent(), closeTo(wholeExtent * .66, .01));
       // A second contact on the divider cannot cancel an active canvas stroke.
+      // In portrait the expanded bottom toolbar overlaps the lower half of B.
       final pen = await tester.startGesture(
-        tester.getCenter(pane('b')) + const Offset(30, 30),
+        tester.getCenter(pane('b')) + Offset(30, horizontal ? 30 : -35),
         pointer: 41,
         kind: PointerDeviceKind.stylus,
       );
       await tester.pump();
+      expect(
+        tester.widget<NoteCanvas>(pane('b')).coordinator.hasActiveTransaction,
+        isTrue,
+        reason: 'the pen must reach the sheet before the divider is touched',
+      );
       final lockedExtent = firstExtent();
       await resize(-.12, PointerDeviceKind.touch);
       expect(firstExtent(), lockedExtent);

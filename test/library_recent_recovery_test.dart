@@ -53,6 +53,21 @@ void _addNextPage(MemoryKeyValueStore store) {
 }
 
 void main() {
+  test('a single page needs no navigation lookup', () async {
+    final store = _NavigationStore();
+    _seed({}, target: store);
+    final repo = await LibraryRepository.openCatalog(store: store);
+    addTearDown(repo.close);
+    store.navigationFailure = StateError('navigation unavailable');
+    final opening = await repo.openNotebookPage('first');
+    expect(opening.notebook.pages.single.id, 'first-page');
+    expect(store.navigationReads, 0);
+    await expectLater(
+      repo.openNotebookPage('first', initialPageId: 'missing'),
+      throwsArgumentError,
+    );
+  });
+
   for (final navigation in <Object?>[
     null,
     [],
@@ -94,6 +109,7 @@ void main() {
     'invalid navigation encoding is disposable, not the requested page',
     () async {
       final store = _seed({});
+      _addNextPage(store);
       store.records['navigation/last-page/first'] = Uint8List.fromList([255]);
       final repo = await LibraryRepository.openCatalog(store: store);
       expect(

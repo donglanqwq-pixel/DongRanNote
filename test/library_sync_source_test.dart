@@ -9,10 +9,11 @@ import 'package:lightweight_notes/data/page_block_store.dart';
 class _PausedPageStore extends MemoryKeyValueStore {
   final entered = Completer<void>(), released = Completer<void>();
   bool pause = false;
+  String pauseKey = 'page/note/page-1';
 
   @override
   Future<Uint8List?> read(String key) async {
-    if (pause && key == 'page/note/page-1') {
+    if (pause && key == pauseKey) {
       pause = false;
       entered.complete();
       await released.future;
@@ -288,4 +289,128 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test(
+    'large attachment projection retains fully validated owned content',
+    () async {
+      final raw = MemoryKeyValueStore();
+      final repo = await LibraryRepository.open(store: raw);
+      addTearDown(repo.close);
+      final bytes = Uint8List.fromList(
+        List.generate(64 * 1024, (i) => i % 251),
+      );
+      final asset = await repo.putAsset(bytes, filename: '大图.png');
+      await repo.saveNotebook(_note(assetId: asset.id));
+      final read = (await repo.readCommittedSyncNote(
+        'note',
+        shouldContinue: () => true,
+      ))!;
+      final writes = raw.commitCount;
+      final projection = (await repo.readSyncProjection(
+        read,
+        shouldContinue: () => true,
+      ))!;
+      expect(projection.noteId, 'note');
+      expect(projection.attachments[asset.id], bytes);
+      expect(
+        projection.toSnapshot().notebooks.single.toJson(),
+        read.notebook.toJson(),
+      );
+      expect(raw.commitCount, writes);
+      expect(
+        () => projection.attachments[asset.id]![0] = 0,
+        throwsUnsupportedError,
+      );
+    },
+  );
+
+  test(
+    'same-length corrupt attachment cannot leave projection validation',
+    () async {
+      final raw = MemoryKeyValueStore();
+      final repo = await LibraryRepository.open(store: raw);
+      addTearDown(repo.close);
+      final asset = await repo.putAsset(
+        Uint8List(64 * 1024),
+        filename: '坏图.png',
+      );
+      await repo.saveNotebook(_note(assetId: asset.id));
+      final read = (await repo.readCommittedSyncNote(
+        'note',
+        shouldContinue: () => true,
+      ))!;
+      raw.records['asset/${asset.id}'] = Uint8List(64 * 1024)..[0] = 1;
+      await expectLater(
+        repo.readSyncProjection(read, shouldContinue: () => true),
+        throwsA(
+          isA<FormatException>().having(
+            (error) => error.message,
+            'message',
+            contains('同步读取'),
+          ),
+        ),
+      );
+      await expectLater(
+        repo.readSyncAttachment(read, asset.id, shouldContinue: () => true),
+        throwsFormatException,
+      );
+    },
+  );
+
+  test('cancellation during projection attachment acquisition returns no candidate', () async {
+    final raw = _PausedPageStore();
+    final repo = await LibraryRepository.open(store: raw);
+    addTearDown(repo.close);
+    final asset = await repo.putAsset(Uint8List(64 * 1024), filename: '图.png');
+    await repo.saveNotebook(_note(assetId: asset.id));
+    final read = (await repo.readCommittedSyncNote(
+      'note',
+      shouldContinue: () => true,
+    ))!;
+    var continueReading = true;
+    raw.pauseKey = 'asset/${asset.id}';
+    raw.pause = true;
+    final pending = repo.readSyncProjection(
+      read,
+      shouldContinue: () => continueReading,
+    );
+    await raw.entered.future;
+    continueReading = false;
+    raw.released.complete();
+    expect(await pending, isNull);
+    expect(
+      await repo.readSyncProjection(read, shouldContinue: () => false),
+      isNull,
+    );
+    expect(
+      await repo.readSyncProjection(read, shouldContinue: () => true),
+      isNotNull,
+    );
+  });
+
+  test(
+    'a save during projection acquisition discards its old checkpoint',
+    () async {
+      final raw = _PausedPageStore();
+      final repo = await LibraryRepository.open(store: raw);
+      addTearDown(repo.close);
+      final asset = await repo.putAsset(
+        Uint8List(64 * 1024),
+        filename: '图.png',
+      );
+      await repo.saveNotebook(_note(assetId: asset.id));
+      final read = (await repo.readCommittedSyncNote(
+        'note',
+        shouldContinue: () => true,
+      ))!;
+      raw.pauseKey = 'asset/${asset.id}';
+      raw.pause = true;
+      final pending = repo.readSyncProjection(read, shouldContinue: () => true);
+      await raw.entered.future;
+      await repo.renameNotebook('note', '新标题');
+      raw.released.complete();
+      expect(await pending, isNull);
+      expect(repo.catalogEntry('note')!.title, '新标题');
+    },
+  );
 }

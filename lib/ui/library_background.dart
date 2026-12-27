@@ -128,8 +128,13 @@ class _WeightedBackground {
 
 /// Retain the currently visible mixture when another image arrives mid-fade.
 class _BackgroundTransition extends StatefulWidget {
-  const _BackgroundTransition({super.key, required this.image});
+  const _BackgroundTransition({
+    super.key,
+    required this.image,
+    required this.blurWallpaper,
+  });
   final _BackgroundImage? image;
+  final bool blurWallpaper;
 
   @override
   State<_BackgroundTransition> createState() => _BackgroundTransitionState();
@@ -137,6 +142,11 @@ class _BackgroundTransition extends StatefulWidget {
 
 class _BackgroundTransitionState extends State<_BackgroundTransition>
     with SingleTickerProviderStateMixin {
+  late final _blurFilter = ui.ImageFilter.blur(
+    sigmaX: 10,
+    sigmaY: 10,
+    tileMode: ui.TileMode.clamp,
+  );
   late final _motion = AnimationController(
     vsync: this,
     animationBehavior: AnimationBehavior.preserve,
@@ -205,7 +215,11 @@ class _BackgroundTransitionState extends State<_BackgroundTransition>
         // its stream before the first visible animation frame.
         weights.putIfAbsent(targetKey, () => _WeightedBackground(_target, 0));
         var cumulative = 0.0;
-        final children = <Widget>[ColoredBox(color: base)];
+        // Every surface includes its base, and the first positive weight has
+        // alpha 1. An opaque base therefore needs no extra backing planes.
+        // Translucent themes retain their original source-over composition.
+        final opaqueBase = base.a == 1;
+        final children = <Widget>[if (!opaqueBase) ColoredBox(color: base)];
         for (final entry in weights.entries) {
           final weight = entry.value.weight;
           final isTarget = entry.key == targetKey;
@@ -229,7 +243,16 @@ class _BackgroundTransitionState extends State<_BackgroundTransition>
             ),
           );
         }
-        return Stack(fit: StackFit.expand, children: children);
+        return ImageFiltered(
+          enabled:
+              widget.blurWallpaper &&
+              (!opaqueBase ||
+                  weights.values.any(
+                    (entry) => entry.image != null && entry.weight > 0,
+                  )),
+          imageFilter: _blurFilter,
+          child: Stack(fit: StackFit.expand, children: children),
+        );
       },
     );
   }
@@ -385,27 +408,16 @@ class _LibraryBackgroundState extends State<LibraryBackground> {
     final wallpaper = _BackgroundTransition(
       key: const ValueKey('library-background-transition'),
       image: _image,
+      blurWallpaper: widget.blurWallpaper,
     );
     return Stack(
       fit: StackFit.expand,
       children: [
-        ColoredBox(color: Theme.of(context).scaffoldBackgroundColor),
+        if (Theme.of(context).scaffoldBackgroundColor.a != 1)
+          ColoredBox(color: Theme.of(context).scaffoldBackgroundColor),
         Positioned.fill(
           child: IgnorePointer(
-            child: ExcludeSemantics(
-              child: RepaintBoundary(
-                child: widget.blurWallpaper
-                    ? ImageFiltered(
-                        imageFilter: ui.ImageFilter.blur(
-                          sigmaX: 10,
-                          sigmaY: 10,
-                          tileMode: ui.TileMode.clamp,
-                        ),
-                        child: wallpaper,
-                      )
-                    : wallpaper,
-              ),
-            ),
+            child: ExcludeSemantics(child: RepaintBoundary(child: wallpaper)),
           ),
         ),
         widget.child,
@@ -564,6 +576,7 @@ class _LibraryBackgroundSettingState extends State<LibraryBackgroundSetting> {
                 child: ExcludeSemantics(
                   excluding: !enabled,
                   child: SettingChoice<_BackgroundAction>(
+                    isChoice: false,
                     label: widget.editorWindow ? '笔记窗口背景' : '笔记库背景',
                     valueLabel: bundled
                         ? '冬日窗边'

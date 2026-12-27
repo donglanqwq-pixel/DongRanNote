@@ -37,6 +37,22 @@ final class NativeDispatchTarget {
   );
 }
 
+/// Settled sync attempts, including targets that have since left the queue.
+/// The cursor belongs to this open store, not to its durable journal.
+typedef NativeSyncDispatchChanges = ({
+  int cursor,
+  bool reset,
+  List<
+    ({
+      String instanceId,
+      String groupId,
+      String batchId,
+      NativeDispatchTarget target,
+    })
+  >
+  targets,
+});
+
 /// Immutable routing intent, not authorization or an address advertisement.
 final class NativeDispatchPlan {
   NativeDispatchPlan({
@@ -110,6 +126,191 @@ final class NativeDispatchReport {
 }
 
 enum NativeDispatchSignal { networkChanged, authorizationChanged, reconciled }
+
+enum NativeDispatchOperation { receive, apply, cancelFile, reconcileHandoff }
+
+/// [savedV1] means the ordinary file receiver returned exactly "saved:v1".
+/// A different application proof is not a failed save or a known save.
+enum NativeDispatchProof { none, application, savedV1 }
+
+/// Presentation of one target. The evidence still carries the independent
+/// durable stage, offer and in-flight operation if several facts apply.
+enum NativeDispatchActivity {
+  queued,
+  dispatching,
+  awaitingAttachments,
+  awaitingApplication,
+  applied,
+  cancelling,
+  cancelled,
+  paused,
+  authorization,
+  recovery,
+  conflict,
+  relayOffer,
+  relayCapacity,
+  relayRegistered,
+  directOnly,
+  retrying,
+}
+
+/// Observations of one settled pump, not a claim about current reachability.
+/// Both paths can have been tried, or neither during directory lookup.
+typedef NativeDispatchAttempt = ({
+  NativeDispatchOperation operation,
+  int ageMs,
+  int transportStatus,
+  int peerStatus,
+  bool directAttempted,
+  bool relayAttempted,
+  bool attachmentUnreachable,
+});
+
+/// Scheduler state for this target, never queue-wide counts. The due time
+/// is a lower bound, not a promised wake or evidence of an actual exchange.
+typedef NativeDispatchRuntime = ({
+  NativeDispatchOperation? activeOperation,
+  bool paused,
+  bool waitingAuthorization,
+  bool waitingRecovery,
+  bool waitingRelayApproval,
+  bool relayApproved,
+  int? dueInMs,
+});
+
+/// One admitted target. For a device-default file, the app and installation
+/// stay empty until binding. A missing runtime or attempt means unknown.
+final class NativeDispatchEvidence {
+  /// Decode a JSON observation returned by the native Java/JNI bridge.
+  /// Read-only display data; authorization is always rechecked by the owner.
+  factory NativeDispatchEvidence.decode(Uint8List bytes) =>
+      NativeDispatchEvidence._json(
+        jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
+      );
+
+  NativeDispatchEvidence._json(Map<String, dynamic> j)
+    : batchId = j['batchId'] as String,
+      instanceId = j['instanceId'] as String,
+      groupId = j['groupId'] as String,
+      service = j['service'] as String,
+      sequence = j['sequence'] as int,
+      deviceDefault = j['deviceDefault'] as bool,
+      target = NativeDispatchTarget._json(
+        j,
+        deviceDefault: j['deviceDefault'] as bool,
+      ),
+      stage = NativeBatchStage.values.byName(j['stage'] as String),
+      proof = NativeDispatchProof.values.byName(j['proof'] as String),
+      cancelled = j['cancelled'] as bool,
+      cancellationPending = j['cancellationPending'] as bool,
+      handoffBlocksSource = j['handoffBlocksSource'] as bool,
+      relayClaimed = j['relayClaimed'] as bool,
+      relayRegistered = j['relayRegistered'] as bool,
+      syncDirectExhausted = j['syncDirectExhausted'] as bool? ?? false,
+      syncPausedForMs = j['syncPausedForMs'] as int?,
+      syncRelayEligibleForMs = j['syncRelayEligibleForMs'] as int?,
+      runtime = j.containsKey('paused')
+          ? (
+              activeOperation: j['activeOperation'] == null
+                  ? null
+                  : NativeDispatchOperation.values.byName(
+                      j['activeOperation'] as String,
+                    ),
+              paused: j['paused'] as bool,
+              waitingAuthorization: j['waitingAuthorization'] as bool,
+              waitingRecovery: j['waitingRecovery'] as bool,
+              waitingRelayApproval: j['waitingRelayApproval'] as bool,
+              relayApproved: j['relayApproved'] as bool,
+              dueInMs: j['dueInMs'] as int?,
+            )
+          : null,
+      lastAttempt = _attempt(j['lastAttempt'] as Map<String, dynamic>?);
+
+  final String batchId, instanceId, groupId, service;
+
+  /// Journal tail when this evidence was read, not the batch declaration.
+  final int sequence;
+  final bool deviceDefault;
+  final NativeDispatchTarget target;
+  final NativeBatchStage stage;
+  final NativeDispatchProof proof;
+  final bool cancelled, cancellationPending;
+  final bool relayClaimed, relayRegistered, handoffBlocksSource;
+
+  /// ABI 1.132, scoped to this original batch and exact sync target.
+  /// Candidate exhaustion does not assert that the device is offline.
+  final bool syncDirectExhausted;
+
+  /// Remaining center evidence lifetimes at this read. Absent on old SDKs
+  /// or when no current authenticated declaration/preflight is available.
+  final int? syncPausedForMs, syncRelayEligibleForMs;
+  final NativeDispatchRuntime? runtime;
+  final NativeDispatchAttempt? lastAttempt;
+
+  /// No device-wide or queue-wide inference. An offer may coexist with an
+  /// attachment retry; only a refusal of this target's relay is a quota error.
+  NativeDispatchActivity get activity {
+    if (cancelled) {
+      return cancellationPending
+          ? NativeDispatchActivity.cancelling
+          : NativeDispatchActivity.cancelled;
+    }
+    if (stage == NativeBatchStage.applied)
+      return NativeDispatchActivity.applied;
+    final last = lastAttempt;
+    final live = runtime;
+    if (live?.waitingAuthorization == true) {
+      return NativeDispatchActivity.authorization;
+    }
+    if (live?.waitingRecovery == true) {
+      if (last?.transportStatus == NativeCallStatus.ok.index &&
+          last?.peerStatus == NativeBatchNetworkStatus.conflict.index + 1) {
+        return NativeDispatchActivity.conflict;
+      }
+      return NativeDispatchActivity.recovery;
+    }
+    if (live?.paused == true) return NativeDispatchActivity.paused;
+    if (stage == NativeBatchStage.received) {
+      return NativeDispatchActivity.awaitingApplication;
+    }
+    if (relayRegistered) return NativeDispatchActivity.relayRegistered;
+    if (live?.activeOperation != null)
+      return NativeDispatchActivity.dispatching;
+    if (last?.transportStatus == NativeCallStatus.ok.index &&
+        last?.peerStatus ==
+            NativeBatchNetworkStatus.needAttachments.index + 1) {
+      return NativeDispatchActivity.awaitingAttachments;
+    }
+    if (live?.waitingRelayApproval == true) {
+      if (last?.relayAttempted == true &&
+          last?.transportStatus == NativeCallStatus.resourceExhausted.index) {
+        return NativeDispatchActivity.relayCapacity;
+      }
+      return NativeDispatchActivity.relayOffer;
+    }
+    if (last?.transportStatus == NativeCallStatus.sizeLimit.index) {
+      return NativeDispatchActivity.directOnly;
+    }
+    if (last != null && last.transportStatus != NativeCallStatus.ok.index) {
+      return NativeDispatchActivity.retrying;
+    }
+    return NativeDispatchActivity.queued;
+  }
+
+  static NativeDispatchAttempt? _attempt(Map<String, dynamic>? j) => j == null
+      ? null
+      : (
+          operation: NativeDispatchOperation.values.byName(
+            j['operation'] as String,
+          ),
+          ageMs: j['ageMs'] as int,
+          transportStatus: j['transportStatus'] as int,
+          peerStatus: j['peerStatus'] as int,
+          directAttempted: j['directAttempted'] as bool,
+          relayAttempted: j['relayAttempted'] as bool,
+          attachmentUnreachable: j['attachmentUnreachable'] as bool,
+        );
+}
 
 typedef _SyncRelayDetailsC = Int32 Function(
   Pointer<Void>,
@@ -232,6 +433,19 @@ bool _supportsRestrictedRelayPreflight(DynamicLibrary library) =>
 
 extension GlobalSendBatchDispatch on GlobalSendNative {
   bool get supportsBatchDispatch => _supportsDispatch(_library);
+  bool get supportsDispatchEvidence =>
+      supportsBatchDispatch &&
+      _library.providesSymbol('gs_batch_dispatch_evidence');
+  bool get supportsSyncDispatchChanges =>
+      supportsBatchDispatch &&
+      _library.providesSymbol('gs_batch_sync_dispatch_changes');
+  bool get supportsNearbyDispatch =>
+      supportsDiscoveryTarget &&
+      supportsBatchDispatch &&
+      _library.providesSymbol('gs_batch_dispatch_signal_nearby');
+  bool get supportsDirectoryRefresh =>
+      supportsBatchDispatch &&
+      _library.providesSymbol('gs_batch_dispatch_signal_directory');
   bool get supportsWindowsFileDispatch =>
       supportsBatchDispatch &&
       supportsWindowsDirectoryBatch &&
@@ -455,6 +669,93 @@ extension NativeBatchDispatch on NativeBatchStore {
     });
   }
 
+  /// ABI 1.129. Read only; null for an absent target or legacy unplanned
+  /// batch. To approve, match the displayed [waitingSyncRelayDetails] instead
+  /// of inferring permission from the status or a previous failed attempt.
+  NativeDispatchEvidence? dispatchEvidence(
+    String batchId,
+    String targetDeviceId,
+  ) {
+    _requireLive();
+    const name = 'gs_batch_dispatch_evidence';
+    if (!_api.library.providesSymbol(name)) {
+      throw const GlobalSendNativeException(4);
+    }
+    final lookup = _api.library
+        .lookupFunction<
+          Int32 Function(
+            Uint64,
+            _IdentityView,
+            _IdentityView,
+            Pointer<Void>,
+            Pointer<NativeFunction<_MetadataSinkC>>,
+          ),
+          int Function(
+            int,
+            _IdentityView,
+            _IdentityView,
+            Pointer<Void>,
+            Pointer<NativeFunction<_MetadataSinkC>>,
+          )
+        >(name);
+    return using((a) {
+      final j = _readMetadata(
+        (sink) => lookup(
+          _handle,
+          _batchText(batchId, a),
+          _batchText(targetDeviceId, a),
+          nullptr,
+          sink,
+        ),
+        allowAbsent: true,
+      );
+      return j == null ? null : NativeDispatchEvidence._json(j);
+    });
+  }
+
+  /// ABI 1.131. A bounded snapshot, not a pop: callers keep their own cursor.
+  /// Discard cached observations on reset before processing retained targets.
+  NativeSyncDispatchChanges syncDispatchChanges({int after = 0}) {
+    _requireLive();
+    if (after < 0) throw RangeError.value(after, 'after');
+    const name = 'gs_batch_sync_dispatch_changes';
+    final library = _api.library;
+    if (!library.providesSymbol(name)) {
+      throw const GlobalSendNativeException(4);
+    }
+    final read = library
+        .lookupFunction<
+          Int32 Function(
+            Uint64,
+            Uint64,
+            Pointer<Void>,
+            Pointer<NativeFunction<_MetadataSinkC>>,
+          ),
+          int Function(
+            int,
+            int,
+            Pointer<Void>,
+            Pointer<NativeFunction<_MetadataSinkC>>,
+          )
+        >(name);
+    final page = _readMetadata((sink) => read(_handle, after, nullptr, sink))!;
+    final rows = (page['targets'] as List).cast<Map<String, dynamic>>();
+    return (
+      cursor: page['cursor'] as int,
+      reset: page['reset'] as bool,
+      targets: List.unmodifiable(
+        rows.map(
+          (row) => (
+            instanceId: row['instanceId'] as String,
+            groupId: row['groupId'] as String,
+            batchId: row['batchId'] as String,
+            target: NativeDispatchTarget._json(row, deviceDefault: false),
+          ),
+        ),
+      ),
+    );
+  }
+
   NativeDispatchWork createDispatchWork({required NativeCenterClient center}) {
     _requireLive();
     center._requireLive();
@@ -557,7 +858,8 @@ extension NativeBatchDispatch on NativeBatchStore {
   }
 
   /// Call only for the token shown when the user pressed Sync. A stale
-  /// token cannot grant a different batch permission to use the relay.
+  /// token reports [NativeCallStatus.noContent] instead of approving a
+  /// different batch.
   void approveSyncRelay(int token) {
     if (token <= 0) throw ArgumentError.value(token, 'token');
     _syncRelay(token);
@@ -577,7 +879,8 @@ extension NativeBatchDispatch on NativeBatchStore {
     return using((arena) {
       final token = arena<Uint64>();
       final status = call(_handle, approve, token);
-      if (status == 13) return null;
+      if (approve == 0 && status == NativeCallStatus.noContent.index)
+        return null;
       _textCheck(status);
       return token.value == 0 ? null : token.value;
     });
@@ -591,6 +894,68 @@ extension NativeBatchDispatch on NativeBatchStore {
           'gs_batch_dispatch_signal',
         );
     _textCheck(call(_handle, signal.index + 1));
+  }
+
+  /// ABI 1.134. Hint after a successful same-network directory refresh.
+  /// Does not reset observations or change any policy. May be called during
+  /// either pump. True means the existing scheduler has matching work.
+  bool signalDirectoryRefreshed({
+    required String instanceId,
+    required String groupId,
+  }) {
+    _requireLive();
+    _requireDispatch(_api.library);
+    const name = 'gs_batch_dispatch_signal_directory';
+    if (!_api.library.providesSymbol(name)) {
+      throw const GlobalSendNativeException(4);
+    }
+    final call = _api.library.lookupFunction<
+      Int32 Function(Uint64, _IdentityView, _IdentityView),
+      int Function(int, _IdentityView, _IdentityView)
+    >(name);
+    return using((arena) {
+      final status = call(
+        _handle,
+        _identityBytes(_identityEncoded(instanceId, 128), arena),
+        _identityBytes(_identityEncoded(groupId, 128), arena),
+      );
+      if (status == NativeCallStatus.noContent.index) return false;
+      _textCheck(status);
+      return true;
+    });
+  }
+
+  /// ABI 1.133. Only accelerate an eligible, already pending dispatch for
+  /// this accepted announcement. Does not reset reachability evidence.
+  /// While pumping use RuntimeDispatcher.signalNearby instead.
+  bool signalNearby(NativeDiscoveryTarget target) {
+    _requireLive();
+    _requireDispatch(_api.library);
+    const name = 'gs_batch_dispatch_signal_nearby';
+    if (!_api.library.providesSymbol(name)) {
+      throw const GlobalSendNativeException(4);
+    }
+    final call = _api.library
+        .lookupFunction<
+          Int32 Function(Uint64, Pointer<_DiscoveryTarget>),
+          int Function(int, Pointer<_DiscoveryTarget>)
+        >(name);
+    return using((arena) {
+      _IdentityView encode(String value) =>
+          _identityBytes(_identityEncoded(value, 128), arena);
+      final row = arena<_DiscoveryTarget>();
+      row.ref
+        ..instanceId = encode(target.instanceId)
+        ..groupId = encode(target.groupId)
+        ..deviceId = encode(target.deviceId)
+        ..applicationId = encode(target.applicationId)
+        ..installationId = encode(target.installationId)
+        ..service = encode(target.service);
+      final status = call(_handle, row);
+      if (status == NativeCallStatus.noContent.index) return false;
+      _textCheck(status);
+      return true;
+    });
   }
 
   /// Opt in to bounded, fully authenticated retries of pending denials.

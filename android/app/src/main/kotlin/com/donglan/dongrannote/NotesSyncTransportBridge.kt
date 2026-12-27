@@ -300,10 +300,11 @@ internal class NotesSyncTransportBridge(
         val proofs = NotesSyncTransportProofs(epoch, args.list("proofs"))
         val binding = acquireBinding(args.long("bindingId"), false)
         val offered = linkedSetOf<Long>()
+        val directPeer = NotesSyncTransportDirectPeer(revoked(binding.work, binding.group))
         var error: Map<String, Any>? = null
         try {
             binding.listener.serveWorkOnceWithDownloads(binding.work, binding.group, identity(),
-                5000, 5000, revoked(binding.work, binding.group), callbacks(proofs, epoch), BatchDownloadJob.Options(5000, 5000, 5000)) { job ->
+                5000, 5000, directPeer.revoked, callbacks(proofs, epoch), BatchDownloadJob.Options(5000, 5000, 5000)) { job ->
                     val id = job.id()
                     synchronized(gate) {
                         if (!jobs.containsKey(id)) jobs[id] = Download(job, binding)
@@ -322,6 +323,9 @@ internal class NotesSyncTransportBridge(
             put("received", proofs.receivedWire())
             put("lookups", proofs.lookupWire())
             put("jobs", offered.toList())
+            if (proofs.receivedOnListener) {
+                directPeer.wire(completed = error == null)?.let { put("checkedMembers", it) }
+            }
             if (error != null) put("error", error)
         }
     }
@@ -659,7 +663,13 @@ internal class NotesSyncTransportProofs(private val epoch: String, rows: List<*>
             proofs[address] = OwnedProof(key, receipt)
         }
     }
-    fun received(source: String, batch: String) { received.add(source to batch) }
+    var receivedOnListener = false
+        private set
+
+    fun received(source: String, batch: String) {
+        receivedOnListener = true
+        received.add(source to batch)
+    }
     fun lookup(key: NotesSyncTransportKey): ProviderBatchAccess.Committed? {
         require(key.businessEpoch == epoch)
         val actual = proofs[key.lookupAddress()]
@@ -669,7 +679,8 @@ internal class NotesSyncTransportProofs(private val epoch: String, rows: List<*>
         }
         val receipt = actual.receipt
         if (receipt == null) {
-            received(key.sourceReplicaId, key.batchId)
+            // A missing APPLY proof needs business work but is not a RECEIVE.
+            received.add(key.sourceReplicaId to key.batchId)
             return null
         }
         if (actual.key != key) throw ProviderBatchStore.BatchException(20)
@@ -690,4 +701,22 @@ internal class NotesSyncTransportAllowed(args: NotesSyncTransportValues) {
     fun isFileScope() = space == "globalsend.files"
     fun matches(batch: String, device: String, app: String, install: String, space: String) =
         this.batch == batch && this.device == device && application == app && installation == install && this.space == space
+}
+
+/** Optional identity evidence from one completed direct listener turn only. */
+internal class NotesSyncTransportDirectPeer(knownRevoked: CenterClient.KnownRevoked) {
+    private val peers = linkedSetOf<List<String>>()
+    val revoked = CenterClient.KnownRevoked { device, app, install ->
+        val denied = knownRevoked.isRevoked(device, app, install)
+        if (!denied) peers.add(listOf(device, app, install))
+        denied
+    }
+    fun wire(completed: Boolean): List<Map<String, String>>? {
+        if (!completed || peers.isEmpty()) return null
+        // TLS may also verify our own certificate. The receiver excludes the
+        // local installation, then matches the remote one against the batch.
+        return peers.map { peer ->
+            mapOf("deviceId" to peer[0], "applicationId" to peer[1], "installationId" to peer[2])
+        }
+    }
 }

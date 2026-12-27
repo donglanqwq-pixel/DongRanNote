@@ -159,7 +159,6 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
         route?.isActive != false &&
         session?.isOpen != false;
     setState(() => _deviceDialog = true);
-    final release = controller.beginFileSelection();
     try {
       final submitted = await showNoteDialog<bool>(
         context: context,
@@ -173,7 +172,6 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
       );
       if (mounted && submitted == true) widget.onSubmitted?.call();
     } finally {
-      release?.call();
       if (mounted) setState(() => _deviceDialog = false);
     }
   }

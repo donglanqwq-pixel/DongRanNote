@@ -1,4 +1,4 @@
-"""Verify project-local tool scratch space without running a build."""
+"""Verify project-local scratch space and tool priority without running a build."""
 import json
 from pathlib import Path
 import subprocess
@@ -51,6 +51,11 @@ Invoke-ProjectEnvironment -ProjectRoot $Root -Action {
         }
     }
 }
+foreach ($name in $before.Keys) {
+    if ([Environment]::GetEnvironmentVariable($name, 'Process') -cne $before[$name]) {
+        throw 'Parent environment was not restored after success'
+    }
+}
 $caught = $false
 try { Invoke-ProjectEnvironment -ProjectRoot $Root -Action { throw 'expected failure' } }
 catch { $caught = $true }
@@ -68,11 +73,73 @@ Write-Output 'restored'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'restored')
 
-    def test_existing_build_entries_use_the_same_environment(self):
-        for name in ['build_web.ps1', 'build_windows.ps1']:
-            source = (ROOT / 'tool' / name).read_text(encoding='utf-8')
-            self.assertIn("'project_environment.ps1'", source)
-            self.assertIn('Invoke-ProjectEnvironment -ProjectRoot', source)
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows process priority contract')
+    def test_priority_is_inherited_and_restored_after_success_and_failure(self):
+        probe = self.directory / 'priority.ps1'
+        probe.write_text('''param($Helper, $Project)
+$ErrorActionPreference = 'Stop'
+. $Helper
+$process = [Diagnostics.Process]::GetCurrentProcess()
+$original = $process.PriorityClass
+# Common caller locals must remain visible through the helper's dynamic scope.
+$root = 'caller-root'
+$temporary = 'caller-temporary'
+$previous = 'caller-previous'
+$name = 'caller-name'
+try {
+    foreach ($initial in @('Normal', 'BelowNormal', 'Idle')) {
+        $process.PriorityClass = $initial
+        $expected = if ($initial -eq 'Idle') { 'Idle' } else { 'BelowNormal' }
+        foreach ($fail in @($false, $true)) {
+            $caught = $false
+            try {
+                Invoke-ProjectEnvironment -ProjectRoot $Project -Action {
+                    if ($root -ne 'caller-root' -or $temporary -ne 'caller-temporary' -or
+                        $previous -ne 'caller-previous' -or $name -ne 'caller-name' -or
+                        $process.Id -ne $PID) {
+                        throw 'Caller variable was shadowed'
+                    }
+                    if ([Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString() -ne $expected) {
+                        throw 'Wrong action priority'
+                    }
+                    $child = & pwsh -NoProfile -Command '[Diagnostics.Process]::GetCurrentProcess().PriorityClass.ToString()'
+                    if ($LASTEXITCODE -ne 0 -or $child.Trim() -ne $expected) {
+                        throw "Wrong child priority: $child (expected $expected)"
+                    }
+                    if ($fail) { throw 'expected failure' }
+                }
+            } catch {
+                if ($_.Exception.Message -ne 'expected failure') { throw }
+                $caught = $true
+            }
+            if ($caught -ne $fail) { throw 'Action failure was swallowed' }
+            $process.Refresh()
+            if ($process.PriorityClass.ToString() -ne $initial) {
+                throw "Priority was not restored to $initial"
+            }
+        }
+    }
+    Write-Output 'priority restored; children BelowNormal/BelowNormal/Idle'
+} finally {
+    $process.PriorityClass = $original
+    $process.Dispose()
+}
+''', encoding='utf-8')
+        result = subprocess.run(['pwsh', '-NoProfile', '-File', str(probe),
+            str(ROOT / 'tool/project_environment.ps1'), str(self.directory)],
+            capture_output=True, text=True, encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(),
+            'priority restored; children BelowNormal/BelowNormal/Idle')
+
+    def test_windows_tool_entries_use_the_same_environment(self):
+        for name in ['build_web.ps1', 'build_windows.ps1', 'test_windows_native.ps1',
+                     'test_windows_engine.ps1', 'test_window_host.ps1',
+                     'update_windows.ps1', 'run_project.ps1']:
+            with self.subTest(entry=name):
+                source = (ROOT / 'tool' / name).read_text(encoding='utf-8')
+                self.assertIn("'project_environment.ps1'", source)
+                self.assertIn('Invoke-ProjectEnvironment -ProjectRoot', source)
 
 
 if __name__ == '__main__':

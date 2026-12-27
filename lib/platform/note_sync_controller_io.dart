@@ -40,6 +40,10 @@ class _SyncBusy extends StateError {
   _SyncBusy(super.message);
 }
 
+class _CenterUnavailable extends StateError {
+  _CenterUnavailable(super.message);
+}
+
 class _RuntimeClient {
   _RuntimeClient(this.onStatus, this.onExited, this.onExecutionPaused) {
     _subscription = _responses.listen(_receive);
@@ -68,6 +72,7 @@ class _RuntimeClient {
 
   void beginDrain() {
     _drainRequested = true;
+    _appleTransfers?.beginDrain();
     _drain?.send(null);
   }
 
@@ -114,6 +119,8 @@ class _RuntimeClient {
               ? NoteSyncIdentityError(message)
               : raw['busy'] == true
               ? _SyncBusy(message)
+              : raw['centerUnavailable'] == true
+              ? _CenterUnavailable(message)
               : StateError(message),
         );
       }
@@ -130,13 +137,9 @@ class _RuntimeClient {
         await engine.acquire();
         _appleEngine = engine;
         _appleTransfers = NoteSyncAppleTransferBridge(
-          checkpoint: () async {
-            onExecutionPaused(true);
-            if (!hasExited) await call('execution-checkpoint');
-          },
-          resume: () async {
-            await resumeExecution();
-          },
+          checkpoint: _checkpointExecution,
+          resume: _resumeExecution,
+          isBusy: (error) => error is _SyncBusy,
         );
       }
       await Isolate.spawn(
@@ -175,14 +178,32 @@ class _RuntimeClient {
     return done.future;
   }
 
-  Future<void>? _resuming;
-  Future<void> resumeExecution() => _resuming ??= () async {
-    if (!hasExited && _requests != null) await call('execution-resume');
+  bool _executionCheckpointed = false;
+  bool get checkpointRequestedRebind =>
+      _appleTransfers?.checkpointRequestedRebind ?? false;
+
+  Future<void> checkpointExecution() =>
+      _appleTransfers?.checkpointExecution() ?? _checkpointExecution();
+
+  Future<void> _checkpointExecution() async {
+    _executionCheckpointed = true;
+    onExecutionPaused(true);
+    if (!hasExited) await call('execution-checkpoint');
+  }
+
+  Future<void> resumeExecution() =>
+      _appleTransfers?.resumeExecution() ?? _resumeExecution();
+
+  Future<void> _resumeExecution() async {
+    if (!_executionCheckpointed || _drainRequested || hasExited) return;
+    await call('execution-resume');
+    _executionCheckpointed = false;
     onExecutionPaused(false);
-  }().whenComplete(() => _resuming = null);
+  }
 
   Future<void> close({bool exitSync = false}) async {
     if (_portsClosed) return;
+    _appleTransfers?.beginDrain();
     if (!hasExited && _requests != null) {
       await call('close', exitSync ? 'exit-sync' : null);
     }
@@ -208,6 +229,7 @@ class _RuntimeClient {
 class WindowsNoteSyncController extends NoteSyncController {
   WindowsNoteSyncController(this.repository)
     : _runtimeConfig = const {},
+      _onCheckpointReady = null,
       onRuntimeStatus = null;
 
   /// Uses a dedicated CA for the isolated acceptance center. Production entry
@@ -222,6 +244,7 @@ class WindowsNoteSyncController extends NoteSyncController {
     int controlPort = 0,
     int attachmentPort = 0,
     this.onRuntimeStatus,
+    this._onCheckpointReady,
   }) : _runtimeConfig = {
          'dllPath': dllPath,
          'testCenterCaPem': centerCaPem,
@@ -234,8 +257,10 @@ class WindowsNoteSyncController extends NoteSyncController {
   final LibraryRepository repository;
   final Map<String, Object?> _runtimeConfig;
   final void Function(Map<String, dynamic>)? onRuntimeStatus;
+  final void Function(Future<void> Function())? _onCheckpointReady;
   _RuntimeClient? _client;
   NoteSyncAndroidLocalRelay? _localRelay;
+
   @override
   bool get supportsLocalEnrollment =>
       noteSyncLocalEnrollmentEnabled && Platform.isAndroid;
@@ -304,24 +329,40 @@ class WindowsNoteSyncController extends NoteSyncController {
   List<NoteSyncDevice> get devices => List.unmodifiable(
     _devices.where((device) => !_removed.containsKey(device.route)),
   );
-  @override
-  DateTime? lastDirectConnectionFor(NoteSyncDevice device) {
-    if (!registered || _executionPaused || _closed || _exiting) return null;
-    for (final row in _status['directConnections'] as List? ?? const []) {
+  Iterable<Map> _evidenceFor(String field, NoteSyncDevice device) sync* {
+    if (!registered || _executionPaused || _closed || _exiting) return;
+    for (final row in _status[field] as List? ?? const []) {
       if (row['deviceId'] == device.deviceId &&
           row['applicationId'] == device.applicationId &&
           row['installationId'] == device.installationId &&
           row['spaceId'] == device.spaceId) {
-        final observed = DateTime.fromMillisecondsSinceEpoch(
-          row['observedAtMs'] as int,
-        );
-        final age = DateTime.now().difference(observed);
-        if (!age.isNegative && age < noteSyncDirectEvidenceLifetime) {
-          return observed;
-        }
+        yield row as Map;
       }
     }
-    return null;
+  }
+
+  @override
+  NoteSyncRouteObservation? recentRouteFor(NoteSyncDevice device) {
+    final row = _evidenceFor('routeObservations', device).firstOrNull;
+    if (row == null) return null;
+    return (
+      kind: NoteSyncRouteKind.values.byName(row['kind'] as String),
+      observedAt: DateTime.fromMillisecondsSinceEpoch(
+        row['observedAtMs'] as int,
+      ),
+    );
+  }
+
+  @override
+  NoteSyncQueueCondition? pendingConditionFor(NoteSyncDevice device) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    NoteSyncQueueCondition? current;
+    for (final row in _evidenceFor('queueConditions', device)) {
+      if ((row['untilMs'] as int) <= now) continue;
+      current = NoteSyncQueueCondition.values.byName(row['kind'] as String);
+      if (current == NoteSyncQueueCondition.servicePaused) return current;
+    }
+    return current;
   }
 
   final _removed = <(String, String, String, String), NoteSyncDevice>{};
@@ -475,7 +516,9 @@ class WindowsNoteSyncController extends NoteSyncController {
       _failure = _status['lastError'] as String?;
       return result;
     } catch (error) {
-      if (!reportSyncFailure) rethrow;
+      // A user-initiated directory refresh reports its error in the calling
+      // panel. It does not turn a working local transfer into a sync failure.
+      if (!reportSyncFailure || error is _CenterUnavailable) rethrow;
       if (error is NoteSyncIdentityError && !registered) {
         // Login lazily initializes a new installation. Offer the same retry
         // and confirmed local reset as a cold-start identity failure.
@@ -555,6 +598,7 @@ class WindowsNoteSyncController extends NoteSyncController {
       _client = client;
       _receiveStatus(await client.start(root, _runtimeConfig));
       if (_closing != null) return;
+      _onCheckpointReady?.call(client.checkpointExecution);
       if (supportsLocalEnrollment) {
         _localRelay = NoteSyncAndroidLocalRelay((requestId) async {
           if (_closing != null || _closed) throw StateError('同步执行者正在关闭');
@@ -564,12 +608,9 @@ class WindowsNoteSyncController extends NoteSyncController {
       if (registered) await _attachBusiness();
       if (_closing != null) return;
       repository.addListener(_libraryChanged);
-      if (registered) {
-        _receiveStatus(
-          Map<String, dynamic>.from(await client.call('status') as Map),
-        );
-        _scheduleSource(force: true);
-      }
+      // The actor publishes the attached snapshot on the same port before
+      // replying to attach. Don't rescan the queue just to read it again.
+      if (registered) _scheduleSource(force: true);
       _startupFailed = false;
       if (registered && _closing == null) {
         // Listing peers is not a prerequisite for local work or dispatch.
@@ -770,8 +811,13 @@ class WindowsNoteSyncController extends NoteSyncController {
 
   Future<void> _refreshView() async {
     final owner = _client!;
-    final page = Map<String, dynamic>.from(await owner.call('catalog') as Map);
-    if (_exiting || owner != _client || _closing != null) return;
+    _acceptCatalog(owner, await owner.call('catalog') as Map);
+  }
+
+  void _acceptCatalog(_RuntimeClient owner, Map? page) {
+    if (page == null || _exiting || owner != _client || _closing != null) {
+      return;
+    }
     _devices = [
       for (final row in page['installations'] as List)
         NoteSyncDevice.fromJson(Map<String, dynamic>.from(row as Map)),
@@ -784,25 +830,6 @@ class WindowsNoteSyncController extends NoteSyncController {
     for (final row in rows)
       NoteFileRecipient.fromJson(Map<String, dynamic>.from(row as Map)),
   ]);
-
-  @override
-  void Function()? beginFileSelection() {
-    final owner = _client;
-    if (!Platform.isWindows || owner == null || _exiting || _closing != null) {
-      return null;
-    }
-    Future<void> notify(bool selecting) async {
-      if (_client != owner || _exiting || _closing != null) return;
-      try {
-        await owner.call('file-selection', selecting);
-      } catch (_) {
-        // Scheduling hint only. The actual submission reports its own result.
-      }
-    }
-
-    unawaited(notify(true));
-    return () => unawaited(notify(false));
-  }
 
   @override
   Future<List<NoteFileRecipient>> fileRecipients() async {
@@ -891,16 +918,19 @@ class WindowsNoteSyncController extends NoteSyncController {
   Future<void> refresh() => _operation(() async {
     await initialize();
     if (!registered) return;
-    await _client!.call('refresh');
-    await _refreshView();
+    final owner = _client!;
+    final result = await owner.call('refresh') as Map;
+    _acceptCatalog(owner, result['catalog'] as Map?);
     _scheduleSource();
   });
   @override
-  Future<void> foregroundExecutionOpportunity() async {
+  Future<void> foregroundExecutionOpportunity({
+    bool afterSuspension = false,
+  }) async {
+    if (afterSuspension) _foregroundRebindPending = true;
     if (_startupFailed && !busy && !_closed) {
       await initialize();
-    } else if (Platform.isIOS &&
-        _executionPaused &&
+    } else if ((Platform.isIOS || _executionPaused) &&
         !_closed &&
         _closing == null) {
       await _client?.resumeExecution();
@@ -930,10 +960,29 @@ class WindowsNoteSyncController extends NoteSyncController {
         return;
       }
       _foregroundPending = false;
-      await client.call('refresh');
-      if (_client == client && !busy && !_closed && !_exiting) {
-        await _refreshView();
+      // A native checkpoint may have resumed and replaced the old port while
+      // this refresh was queued. Keep that listener, even on the same IP.
+      final rebind =
+          _foregroundRebindPending && !client.checkpointRequestedRebind;
+      _foregroundRebindPending = false;
+      final Future<dynamic> refreshed;
+      try {
+        refreshed = client.call('refresh', {'rebindAfterSuspension': rebind});
+      } catch (_) {
+        // A synchronous failure means the runtime never received this request.
+        // Once sent, the runtime owns rebind recovery even if center refresh
+        // later fails. Never retire its newly rebuilt listeners a second time.
+        _foregroundRebindPending |= rebind;
+        rethrow;
       }
+      final result = await refreshed as Map;
+      if (!busy && !_closed) {
+        _acceptCatalog(client, result['catalog'] as Map?);
+      }
+    } on _CenterUnavailable {
+      // The runtime confirmed a working local listener. Keep the previous
+      // directory and its authorized targets until the next refresh. Explicit
+      // refresh still reports the center error to the user.
     } finally {
       _refreshingInBackground = false;
       if (_foregroundPending) {
@@ -947,6 +996,7 @@ class WindowsNoteSyncController extends NoteSyncController {
 
   bool _refreshingInBackground = false;
   bool _foregroundPending = false;
+  bool _foregroundRebindPending = false;
 
   @override
   Future<void> setTargets(Set<String> installationIds) => _operation(() async {
@@ -1239,6 +1289,7 @@ class WindowsNoteSyncController extends NoteSyncController {
           return _client!.call('submit', {
             'prepared': prepared,
             'userInitiated': saveEditors,
+            'reconcile': _handledRevision == -1,
           });
         },
         saveEditors: saveEditors,
@@ -1324,12 +1375,26 @@ class WindowsNoteSyncController extends NoteSyncController {
   }
 
   @override
-  Future<void> approveSyncRelay(NoteSyncRelayRequest request) =>
-      _operation(() async {
-        if (request != waitingSyncRelay) throw StateError('同步任务已变化，请重新查看');
-        final result = await _client!.call('approve-sync-relay', request.token);
-        _receiveStatus(Map<String, dynamic>.from(result as Map));
-      });
+  Future<void> approveSyncRelay(NoteSyncRelayRequest request) async {
+    // Capture exactly what the user saw before waiting for a local save.
+    // A direct retry can temporarily hide the prompt without changing its ID.
+    final shown = _status['relayDestination'] as Map?;
+    if (shown == null || request != waitingSyncRelay) {
+      throw StateError('同步任务已变化，请重新查看');
+    }
+    final selection = (
+      token: request.token,
+      batchId: shown['batchId'] as String,
+      deviceId: shown['deviceId'] as String,
+    );
+    await _operation(() async {
+      if (!identical(_storeSession, request.session) || !registered) {
+        throw StateError('同步任务已变化，请重新查看');
+      }
+      final result = await _client!.call('approve-sync-relay', selection);
+      _receiveStatus(Map<String, dynamic>.from(result as Map));
+    });
+  }
 
   @override
   Future<void> synchronize() => _operation(() async {
@@ -1518,6 +1583,7 @@ class WindowsNoteSyncController extends NoteSyncController {
     _devices = [];
     _fileRecipients = const [];
     _executionPaused = false;
+    _foregroundRebindPending = false;
     _sourceFailure = null;
     _localBusyRetries = 0;
     _retryRevision = null;

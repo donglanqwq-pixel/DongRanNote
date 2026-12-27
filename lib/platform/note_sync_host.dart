@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import '../data/library_repository.dart';
@@ -28,6 +29,7 @@ class NoteSyncHost extends StatefulWidget {
 class _NoteSyncHostState extends State<NoteSyncHost>
     with WidgetsBindingObserver {
   late final NoteSyncController _controller;
+  bool _suspended = false;
 
   @override
   void initState() {
@@ -57,10 +59,20 @@ class _NoteSyncHostState extends State<NoteSyncHost>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden)) {
+      _suspended = true;
+    }
     if (state == AppLifecycleState.resumed) {
+      final afterSuspension = _suspended;
+      _suspended = false;
       unawaited(
         () async {
-          await _controller.foregroundExecutionOpportunity();
+          await _controller.foregroundExecutionOpportunity(
+            afterSuspension: afterSuspension,
+          );
         }().catchError((Object _) {
           // Retain the original installation and surface its current failure.
         }),

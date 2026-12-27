@@ -518,6 +518,14 @@ class PageBlockCodec {
         }
         // Group iteration is lazy: even a single enormous stroke retains only
         // this batch's columns, never a page-sized prefetch map.
+        // Native packs can return all the short strokes in this window
+        // together, within the previous four-full-chunk byte budget.
+        final groupsPerBatch =
+            background &&
+                verifiedSource != null &&
+                window.every((record) => record.count <= _chunkPoints ~/ 4)
+            ? window.length
+            : pointBatchKeys ~/ 6;
         final groupIterator = window
             .expand((record) => record.groups.map((group) => (record, group)))
             .iterator;
@@ -532,9 +540,7 @@ class PageBlockCodec {
               if (!pointCache.containsKey(key)) missing.add(key);
             }
             more = groupIterator.moveNext();
-          } while (more &&
-              batchRead != null &&
-              batch.length < pointBatchKeys ~/ 6);
+          } while (more && batchRead != null && batch.length < groupsPerBatch);
           // Keep references to all batch columns: cache insertion may evict an
           // older cached column also needed by this batch.
           final ready = <String, Uint8List>{

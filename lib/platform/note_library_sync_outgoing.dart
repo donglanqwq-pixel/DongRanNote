@@ -322,6 +322,20 @@ class NoteLibraryPreparedOutgoing {
 }
 
 extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
+  // Only the parent lookup is optional. A stale history index is equivalent
+  // to no delta base: keep the verified head, its parents and persisted groups.
+  // Never recover from a current-head, storage or epoch failure here.
+  Future<T?> _outgoingParent<T>(Future<T?> lookup) async {
+    try {
+      return await lookup;
+    } on FormatException {
+      debugPrint(
+        'NoteSync: historical revision unavailable; using current snapshot',
+      );
+      return null;
+    }
+  }
+
   /// Capture the latest committed library, retaining explicit tombstones for
   /// previously prepared objects. Intermediate unsent edits are coalesced;
   /// related structural changes are grouped from their original parent bodies.
@@ -422,9 +436,11 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         final body = unchanged ? old : _newSourceNote(id, old, projection);
         final previous = unchanged
             ? (body.message.parents.length == 1
-                  ? await repo.readSyncRevisionVersion(
-                      id,
-                      body.message.parents.single,
+                  ? await _outgoingParent(
+                      repo.readSyncRevisionVersion(
+                        id,
+                        body.message.parents.single,
+                      ),
                     )
                   : null)
             : old;
@@ -479,9 +495,11 @@ extension NoteLibrarySyncOutgoing on NoteSyncBusiness {
         final body = unchanged ? old : _newSourceFolder(id, old, local);
         final previous = unchanged
             ? (body.message.parents.length == 1
-                  ? await repo.readSyncFolderRevisionVersion(
-                      id,
-                      body.message.parents.single,
+                  ? await _outgoingParent(
+                      repo.readSyncFolderRevisionVersion(
+                        id,
+                        body.message.parents.single,
+                      ),
                     )
                   : null)
             : old;

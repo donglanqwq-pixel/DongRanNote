@@ -184,6 +184,7 @@ class _PaperStyleControlsState extends State<PaperStyleControls> {
       children: [
         SettingChoice<BackgroundKind>(
           label: '模板',
+          currentValue: widget.sourceKind ?? widget.value.kind,
           valueLabel: switch (widget.sourceKind) {
             BackgroundKind.image => '图片',
             BackgroundKind.markdown || BackgroundKind.pdf => '原稿',
@@ -199,6 +200,7 @@ class _PaperStyleControlsState extends State<PaperStyleControls> {
         ),
         SettingChoice<PaperTheme>(
           label: '主题',
+          currentValue: widget.value.theme,
           valueLabel: _themes[widget.value.theme]!,
           padding: EdgeInsets.zero,
           menuKey: const ValueKey('paper-theme-menu'),

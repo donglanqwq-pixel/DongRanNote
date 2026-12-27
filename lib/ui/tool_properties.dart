@@ -8,6 +8,7 @@ import 'note_color_controls.dart' show NoteColorSlider;
 import 'note_menu.dart' show NoteGlassSurface;
 import 'settings_base.dart' show toolLabels;
 import 'setting_choice.dart';
+import 'library_controls.dart';
 
 /// Inline controls only: no modal route and no invented tool parameters.
 class ToolProperties extends StatelessWidget {
@@ -28,16 +29,20 @@ class ToolProperties extends StatelessWidget {
   Widget build(BuildContext context) {
     final radius = (settings['eraserRadius'] as num? ?? 9).toDouble();
     final foreground = NoteGlassSurface.foregroundOf(context);
+    final compactAssignment =
+        LibraryControls.phone(context) &&
+        (tool == InputTool.lasso || tool == InputTool.move);
     Widget assignment(
       String label,
       String key,
       InputTool value,
       bool allowDisabled,
     ) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: EdgeInsets.only(bottom: compactAssignment ? 0 : 8),
       child: SettingChoice<InputTool>(
         label: label,
         valueLabel: toolLabels[value]!,
+        currentValue: value,
         menuKey: ValueKey('$key-${value.name}'),
         padding: EdgeInsets.zero,
         itemBuilder: (_) => [
@@ -49,7 +54,9 @@ class ToolProperties extends StatelessWidget {
       ),
     );
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
+      padding: compactAssignment
+          ? const EdgeInsets.fromLTRB(12, 6, 12, 8)
+          : const EdgeInsets.fromLTRB(14, 10, 14, 14),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -73,7 +80,7 @@ class ToolProperties extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          SizedBox(height: compactAssignment ? 0 : 6),
           if (tool == InputTool.eraser) ...[
             SegmentedButton<String>(
               selectedIcon: const Icon(LucideIcons.check, size: 16),

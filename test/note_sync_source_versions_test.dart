@@ -219,7 +219,23 @@ void main() {
       versions = _versions();
       await versions.restore(client, const [
         [_source],
-      ]);
+      ], throughSequence: before);
+      final addresses = versions.senders(
+        before,
+        (_) => fail('re-read restored journal'),
+      );
+      expect(addresses, [('a', _app, 'install-a')]);
+      final reads = <int>[];
+      Iterable<List<NativeInboundBatchSource>> tail(int after) sync* {
+        reads.add(after);
+        yield const [_source];
+        if (reads.length == 1) throw StateError('interrupted page');
+      }
+
+      expect(() => versions.senders(before + 1, tail), throwsStateError);
+      expect(versions.senders(before + 1, tail), [('a', _app, 'install-a')]);
+      versions.senders(before + 1, tail);
+      expect(reads, [before, before]);
       expect((await publish()).batchId, first.batchId);
       expect(store.metadataSequence, before);
       expect(store.progress(first.batchId!, 'b')!.cancelled, isFalse);

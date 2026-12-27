@@ -45,9 +45,44 @@ void main() {
       ).absolute.path,
       0x1007e,
     ),
+    (
+      '1.128',
+      File('build/verification/sdk130/legacy-sdk128/globalsend_sdk.dll')
+          .absolute
+          .path,
+      0x10080,
+    ),
+    (
+      '1.130',
+      File('build/verification/sync79/legacy-sdk130/globalsend_sdk.dll')
+          .absolute
+          .path,
+      0x10082,
+    ),
+    (
+      '1.131',
+      File(
+        'build/verification/dev80/sdk131-snapshot/windows/globalsend_sdk.dll',
+      ).absolute.path,
+      0x10083,
+    ),
+    (
+      '1.132',
+      File(
+        'build/verification/dev80/sdk132-snapshot/windows/globalsend_sdk.dll',
+      ).absolute.path,
+      0x10084,
+    ),
+    (
+      '1.133',
+      File(
+        'build/verification/dev80/sdk133-snapshot/windows/globalsend_sdk.dll',
+      ).absolute.path,
+      0x10085,
+    ),
   ]) {
     test(
-      '1.127 reopens real ${legacy.$1} tasks and holds without retargeting or reenqueuing',
+      '1.134 reopens real ${legacy.$1} tasks and holds without retargeting or reenqueuing',
       () async {
         final root = await (await Directory(
           'build/tool-temp',
@@ -92,7 +127,11 @@ void main() {
           ).absolute.path,
         );
         expect(old.abiVersion, legacy.$3);
-        expect(current.abiVersion, 0x1007f);
+        expect(current.abiVersion, 0x10086);
+        expect(current.supportsDirectoryRefresh, isTrue);
+        expect(current.supportsNearbyDispatch, isTrue);
+        expect(current.supportsDispatchEvidence, isTrue);
+        expect(current.supportsTransactionPlanning, isTrue);
         var store = old.openBatchStore(options);
         try {
           store.submit(

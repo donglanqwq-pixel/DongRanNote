@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path_provider/path_provider.dart';
@@ -13,8 +14,147 @@ import 'package:lightweight_notes/platform/note_sync_controller_io.dart';
 
 import '../test/support/note_sync_mixed_endpoint.dart';
 
+/// Test-only aggregate observation. No per-event logging, storage or coordinates.
+class _DeviceInputObservation {
+  _DeviceInputObservation(this.binding);
+  final IntegrationTestWidgetsFlutterBinding binding;
+  final Stopwatch clock = Stopwatch();
+  Timer? timer;
+  bool active = false, timedOut = false;
+  int down = 0, move = 0, up = 0, cancel = 0;
+  int firstPointerUs = -1, lastPointerUs = -1, maxPointerGapUs = 0;
+  int lastTickUs = 0, maxEventLoopGapUs = 0, ticks = 0;
+  static const timerPeriodUs = 100000;
+
+  void begin() {
+    end();
+    down = move = up = cancel = 0;
+    firstPointerUs = lastPointerUs = -1;
+    maxPointerGapUs = lastTickUs = maxEventLoopGapUs = ticks = 0;
+    timedOut = false;
+    clock.reset();
+    clock.start();
+    active = true;
+    binding.pointerRouter.addGlobalRoute(observe);
+    // A real host-event-loop timer, independent of WidgetTester frame pumping.
+    timer = Zone.root.run(
+      () => Timer.periodic(
+        const Duration(microseconds: timerPeriodUs),
+        (_) => tick(),
+      ),
+    );
+  }
+
+  void observe(PointerEvent event) {
+    if (!active ||
+        binding.pointerEventSource != TestBindingEventSource.device) {
+      return;
+    }
+    if (event is PointerDownEvent) {
+      down++;
+    } else if (event is PointerMoveEvent) {
+      move++;
+    } else if (event is PointerUpEvent) {
+      up++;
+    } else if (event is PointerCancelEvent) {
+      cancel++;
+    } else {
+      return;
+    }
+    final now = clock.elapsedMicroseconds;
+    if (lastPointerUs >= 0 && now - lastPointerUs > maxPointerGapUs) {
+      maxPointerGapUs = now - lastPointerUs;
+    }
+    if (firstPointerUs < 0) {
+      firstPointerUs = now;
+    }
+    lastPointerUs = now;
+  }
+
+  void tick() {
+    if (!active) {
+      return;
+    }
+    final now = clock.elapsedMicroseconds;
+    if (now - lastTickUs > maxEventLoopGapUs) {
+      maxEventLoopGapUs = now - lastTickUs;
+    }
+    lastTickUs = now;
+    ticks++;
+  }
+
+  void end({bool timeout = false}) {
+    if (!active) {
+      return;
+    }
+    // Include a blocked final interval even when stop beats the next timer tick.
+    final tail = clock.elapsedMicroseconds - lastTickUs;
+    if (tail > maxEventLoopGapUs) {
+      maxEventLoopGapUs = tail;
+    }
+    active = false;
+    timedOut = timeout;
+    timer?.cancel();
+    timer = null;
+    binding.pointerRouter.removeGlobalRoute(observe);
+    clock.stop();
+  }
+
+  Map<String, Object?> snapshot() => {
+    'source': 'framework-routed-os-pointer-events',
+    'active': active,
+    'timedOut': timedOut,
+    'down': down,
+    'move': move,
+    'up': up,
+    'cancel': cancel,
+    'leaseDurationUs': clock.elapsedMicroseconds,
+    'pointerSpanUs': firstPointerUs < 0 ? 0 : lastPointerUs - firstPointerUs,
+    'maxPointerArrivalGapUs': maxPointerGapUs,
+    'timerPeriodUs': timerPeriodUs,
+    'timerTicks': ticks,
+    'maxEventLoopTimerGapUs': maxEventLoopGapUs,
+  };
+}
+
+/// Observe receipt while HOME is showing without pumping a frame or waking sync.
+class _BackgroundObservation with WidgetsBindingObserver {
+  _BackgroundObservation(this.repository, this.path) {
+    WidgetsBinding.instance.addObserver(this);
+    repository.addListener(record);
+    record();
+  }
+  final LibraryRepository repository;
+  final String path;
+  String lifecycle = 'resumed';
+  Future<void> pending = Future<void>.value();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    lifecycle = state.name;
+    record();
+  }
+
+  void record() {
+    final snapshot = {
+      'observedAt': DateTime.now().toUtc().toIso8601String(),
+      'lifecycle': lifecycle,
+      'notes': [
+        for (final note in repository.catalogEntries)
+          {'id': note.id, 'title': note.title},
+      ],
+    };
+    pending = pending.then((_) => mixedJsonFile(path, snapshot));
+  }
+
+  Future<void> close() async {
+    repository.removeListener(record);
+    WidgetsBinding.instance.removeObserver(this);
+    await pending;
+  }
+}
+
 void main() {
-  IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   const encoded = String.fromEnvironment('NOTE_MIXED_ANDROID_CONFIG');
   testWidgets('Android system TLS and original Note business executor', (
     tester,
@@ -40,6 +180,27 @@ void main() {
       }
     });
     late MixedNoteEndpoint endpoint;
+    final originalPointerPropagation =
+        binding.shouldPropagateDevicePointerEvents;
+    Timer? inputLease;
+    final inputObservation = _DeviceInputObservation(binding);
+    Map<String, Object?> deviceInput(bool enabled) {
+      inputLease?.cancel();
+      binding.shouldPropagateDevicePointerEvents = enabled;
+      if (enabled) {
+        inputObservation.begin();
+        inputLease = Timer(const Duration(seconds: 30), () {
+          inputObservation.end(timeout: true);
+          binding.shouldPropagateDevicePointerEvents =
+              originalPointerPropagation;
+        });
+      } else {
+        inputObservation.end();
+      }
+      return inputObservation.snapshot();
+    }
+
+    _BackgroundObservation? observation;
     await tester.runAsync(() async {
       final support = await getApplicationSupportDirectory();
       final external = (await getExternalStorageDirectory())!;
@@ -70,7 +231,7 @@ void main() {
         repository,
         dllPath: 'libglobalsend_sdk.so',
         centerCaPem: Uint8List(0),
-        loginTestOrigin: config['origin'] as String,
+        loginTestOrigin: config['loginTestOrigin'] as String,
         bindIp: config['bindIp'] as String,
         publishedIp: config['testPublishedIp'] as String,
         controlPort: config['controlPort'] as int,
@@ -97,6 +258,7 @@ void main() {
         },
       );
       endpoint = MixedNoteEndpoint(
+        setDevicePointerEvents: deviceInput,
         tester: tester,
         repository: repository,
         controller: controller,
@@ -104,6 +266,10 @@ void main() {
         runtimeStatus: () => status,
         runtimeEnvironment: () async =>
             (await harness.invokeMapMethod<String, dynamic>('environment'))!,
+      );
+      observation = _BackgroundObservation(
+        repository,
+        '${control.path}/background-observation.json',
       );
       await File('${controlBase.path}/active-control.json').writeAsString(
         jsonEncode({
@@ -130,6 +296,12 @@ void main() {
       );
       rethrow;
     } finally {
+      inputLease?.cancel();
+      inputObservation.end();
+      binding.shouldPropagateDevicePointerEvents = originalPointerPropagation;
+      await tester.runAsync(() async {
+        await observation?.close();
+      });
       if (!endpoint.closed) {
         await tester.runAsync(() async {
           await endpoint.controller.close();

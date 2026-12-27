@@ -190,8 +190,11 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
       _runs.clear();
       _leaves.clear();
     }
-    // PDF decode demand belongs to the paper background, not ink identity.
-    if (paperChanged || previous.pdfPixels != painter.pdfPixels) {
+    // Source decode demand belongs to the paper background, not ink identity.
+    // Procedural paper never reads it; retain its commands across zoom buckets.
+    if (paperChanged ||
+        (page.background.kind.hasSource &&
+            previous.pdfPixels != painter.pdfPixels)) {
       _background = NotePainter(
         page: page.copyWith(objects: const []),
         media: painter.media,
@@ -255,7 +258,12 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
           frames.add(_RunDraft(ink, transform, [source], [object]));
         }
       }
-      _sources.removeWhere((id, _) => !live.contains(id));
+      // Deletion can leave every surviving source unchanged. It must still
+      // prune page-local Pictures and reject late geometry for removed ink.
+      if (_sources.length != live.length) {
+        sourceChanged = true;
+        _sources.removeWhere((id, _) => !live.contains(id));
+      }
       if (sourceChanged) {
         painter.inkCache?.retainPage(page.id, _sources.values);
       }
@@ -816,14 +824,18 @@ class _RunPaint extends CustomPainter {
   final Rect? paintBounds;
   Rect get bounds => paintBounds ?? run.bounds;
 
-  bool get isVisible =>
+  // Both visibility bookkeeping and demand registration use this same
+  // immutable delegate. Most visible leaves need no inflated rectangle.
+  late final bool isVisible =
       viewport == null || viewport!.overlaps(Offset.zero & run.bounds.size);
 
-  bool get isNearby =>
-      viewport == null ||
+  late final bool isNearby =
+      isVisible ||
       viewport!
           .inflate(96 / pixelScale)
           .overlaps(Offset.zero & run.bounds.size);
+
+  bool _rasterDemandRegistered = false;
 
   void updateRasterDemand() {
     if (!run.inkOnly ||
@@ -834,7 +846,9 @@ class _RunPaint extends CustomPainter {
     if (!isNearby) return;
     final preview = !isVisible;
     final density = preview ? math.min(1.0, pixelScale) : pixelScale;
-    rasterCache?.requestVisible(
+    final cache = rasterCache;
+    if (cache == null) return;
+    cache.requestVisible(
       key: run,
       size: run.bounds.size,
       origin: run.bounds.topLeft,
@@ -846,6 +860,7 @@ class _RunPaint extends CustomPainter {
       draw: _paintVector,
       prepareVector: _prepareVector,
     );
+    _rasterDemandRegistered = true;
   }
 
   Future<ui.Picture> _prepareVector(
@@ -912,10 +927,15 @@ class _RunPaint extends CustomPainter {
               pixelScale: pixelScale,
               paperPixelScale: paperPixelScale,
               rotation: rotation,
-              canRasterize: canRasterize,
-              canCreateRaster: canCreateRaster,
+              // Build registers this immutable delegate's viewport demand even
+              // when its retained layer does not repaint. Painting only samples
+              // the current pixels; publication and budget changes retry the
+              // existing demand in InkRasterCache, without registering it again.
+              canRasterize: canRasterize && !_rasterDemandRegistered,
+              canCreateRaster: canCreateRaster && !_rasterDemandRegistered,
               viewport: viewport,
-              refineDuringMotion: refineDuringMotion,
+              refineDuringMotion:
+                  refineDuringMotion && !_rasterDemandRegistered,
               draw: _paintVector,
               prepareVector: _prepareVector,
             ) ==
@@ -1010,6 +1030,19 @@ class _RunPaint extends CustomPainter {
     }
     if (cache == null || !run.inkOnly) return false;
     if (isVisible != previous.isVisible) return true;
+    if (!isVisible) return false;
+
+    // The transform and requests for sharper pixels have already changed.
+    // Replaying the very same bitmap before its replacement arrives costs
+    // a whole parent repaint. A newly exposed strip still needs its vector
+    // fallback, and a fresh generation invalidates the layer as usual.
+    final view = viewport;
+    if (view != null &&
+        run.lastRasterGeneration != null &&
+        run.lastRasterGeneration == cache.generationFor(run) &&
+        cache.covers(run, view.intersect(Offset.zero & run.bounds.size))) {
+      return false;
+    }
     // A local first fallback contains material only for its recorded viewport.
     // Keep it during zoom-in, but repaint newly exposed regions during a pan
     // rather than leaving them empty until the first async image is ready.

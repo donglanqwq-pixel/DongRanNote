@@ -96,11 +96,15 @@ Widget noteCommandMenuEntries<T>({
   required ValueChanged<int> onSelected,
   double minimumSingleItemHeight = 0,
   bool compactReadOnly = false,
+  bool isChoice = false,
+  T? currentValue,
 }) => _NoteMenuEntries<T>(
   entries: entries,
   onSelected: onSelected,
   minimumSingleItemHeight: minimumSingleItemHeight,
   compactReadOnly: compactReadOnly,
+  isChoice: isChoice,
+  currentValue: currentValue,
 );
 
 /// Identify actual command rows without treating short property panels as menus.
@@ -192,8 +196,14 @@ class NoteMenuButton<T> extends StatefulWidget {
     this.connected = false,
     this.axis = Axis.horizontal,
     this.toolbarBounds,
+    this.isChoice = false,
+    this.currentValue,
   });
   final PopupMenuItemBuilder<T> itemBuilder;
+
+  /// Single-value selectors opt in; ordinary command menus remain unbounded.
+  final bool isChoice;
+  final T? currentValue;
   final ValueChanged<T>? onSelected;
   final VoidCallback? onLongPress;
   final String? tooltip;
@@ -250,6 +260,8 @@ class _NoteMenuButtonState<T> extends State<NoteMenuButton<T>> {
           ? await card.openMenu<T>(
               entries: entries,
               label: widget.tooltip ?? '操作',
+              isChoice: widget.isChoice,
+              currentValue: widget.currentValue,
             )
           : await showToolbarCommand<int>(
               context: context,
@@ -266,6 +278,8 @@ class _NoteMenuButtonState<T> extends State<NoteMenuButton<T>> {
                 child: _NoteMenuEntries<T>(
                   entries: entries,
                   onSelected: select,
+                  isChoice: widget.isChoice,
+                  currentValue: widget.currentValue,
                 ),
               ),
             );
@@ -342,7 +356,11 @@ class _NoteMenuEntries<T> extends StatefulWidget {
     required this.onSelected,
     this.minimumSingleItemHeight = 0,
     this.compactReadOnly = false,
+    this.isChoice = false,
+    this.currentValue,
   });
+  final bool isChoice;
+  final T? currentValue;
   final List<PopupMenuEntry<T>> entries;
   final ValueChanged<int> onSelected;
   final double minimumSingleItemHeight;
@@ -359,6 +377,9 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
     skipTraversal: true,
   );
   final _focusAncestors = <FocusNode>[];
+  final _scroll = ScrollController(keepScrollOffset: false);
+  final _currentRow = GlobalKey();
+  bool _currentRevealed = false;
   bool _initialFocusClaimed = false;
   bool _focusScheduled = false;
   bool selected = false;
@@ -383,6 +404,14 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
       node.addListener(_scheduleInitialFocus);
     }
     _scheduleInitialFocus();
+    if (widget.isChoice && !_currentRevealed) {
+      _currentRevealed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final row = _currentRow.currentContext;
+        if (row != null) Scrollable.ensureVisible(row, alignment: .5);
+      });
+    }
   }
 
   void _scheduleInitialFocus() {
@@ -416,6 +445,7 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
       focus.dispose();
     }
     _menuFocus.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -426,6 +456,39 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
     if (followPointer && focus.canRequestFocus && !focus.hasFocus) {
       focus.requestFocus();
     }
+  }
+
+  KeyEventResult _navigateChoice(FocusNode node, KeyEvent event) {
+    if (!widget.isChoice ||
+        selected ||
+        (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
+      return KeyEventResult.ignored;
+    }
+    final direction = event.logicalKey == LogicalKeyboardKey.arrowDown
+        ? 1
+        : event.logicalKey == LogicalKeyboardKey.arrowUp
+        ? -1
+        : 0;
+    if (direction == 0) return KeyEventResult.ignored;
+    final enabled = <int>[
+      for (var i = 0; i < widget.entries.length; i++)
+        if (widget.entries[i] is PopupMenuItem<T> &&
+            (widget.entries[i] as PopupMenuItem<T>).enabled)
+          i,
+    ];
+    if (enabled.isEmpty) return KeyEventResult.handled;
+    final current = enabled.indexOf(_activeIndex ?? -1);
+    final next = current < 0
+        ? (direction > 0 ? enabled.first : enabled.last)
+        : enabled[(current + direction) % enabled.length];
+    _activate(next);
+    final focus = _focusFor(next);
+    focus.requestFocus();
+    final row = focus.context;
+    if (row != null) {
+      Scrollable.ensureVisible(row, alignment: .5);
+    }
+    return KeyEventResult.handled;
   }
 
   @override
@@ -441,6 +504,18 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
     final singleEntry =
         widget.entries.whereType<PopupMenuItem<T>>().length == 1;
     final compactValue = singleEntry && widget.minimumSingleItemHeight > 0;
+    var choiceRowHeight = 46.0;
+    if (widget.isChoice) {
+      final choiceStyle = Theme.of(context).textTheme.bodyMedium
+          ?.copyWith(fontWeight: FontWeight.w500);
+      final line = TextPainter(
+        text: TextSpan(text: '选项', style: choiceStyle),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      choiceRowHeight = math.max(46.0, line.height + 22);
+      line.dispose();
+    }
     return _CommandMenuGeometry(
       singleEntry: singleEntry,
       child: Shortcuts(
@@ -453,191 +528,229 @@ class _NoteMenuEntriesState<T> extends State<_NoteMenuEntries<T>> {
           child: FocusTraversalGroup(
             child: Focus(
               focusNode: _menuFocus,
+              onKeyEvent: widget.isChoice ? _navigateChoice : null,
               includeSemantics: false,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var i = 0; i < widget.entries.length; i++)
-                      if (widget.entries[i] is PopupMenuItem<T>)
-                        Builder(
-                          builder: (context) {
-                            final item = widget.entries[i] as PopupMenuItem<T>;
-                            final compactReadOnly =
-                                widget.compactReadOnly && !item.enabled;
-                            final centered = item.child is Text;
-                            // One visual owner for default, pointer and keyboard
-                            // focus; independent InkWell overlays would leave the
-                            // default row lit while the pointer highlights another.
-                            final active = i == activeIndex && item.enabled;
-                            final isDefaultDestructive =
-                                item.textStyle?.color == noteDestructiveColor;
-                            final foreground = isDefaultDestructive
-                                ? noteDestructiveColorFor(context)
-                                : item.textStyle?.color ?? baseForeground;
-                            final rowForeground = item.enabled
-                                ? foreground
-                                : foreground.withValues(alpha: .38);
-                            Widget button = TextButton(
-                              focusNode: _focusFor(i),
-                              onHover: (hovered) {
-                                if (hovered && item.enabled) {
-                                  _activate(i, followPointer: true);
-                                } else if (!hovered && _activeIndex == i) {
-                                  setState(() => _activeIndex = null);
-                                }
-                              },
-                              onFocusChange: (focused) {
-                                if (focused && item.enabled) {
-                                  _activate(i);
-                                }
-                              },
-                              style:
-                                  TextButton.styleFrom(
-                                    minimumSize: Size(
-                                      48,
-                                      compactReadOnly
-                                          ? 0
-                                          : compactValue
-                                          ? math.max(
-                                              44,
-                                              widget.minimumSingleItemHeight,
-                                            )
-                                          : 46,
+              child: ConstrainedBox(
+                constraints: widget.isChoice && !singleEntry
+                    ? BoxConstraints(maxHeight: choiceRowHeight * 5 + 16)
+                    : const BoxConstraints(),
+                child: SingleChildScrollView(
+                  controller: widget.isChoice ? _scroll : null,
+                  primary: widget.isChoice ? false : null,
+                  padding: widget.isChoice && !singleEntry
+                      ? const EdgeInsets.symmetric(vertical: 8)
+                      : EdgeInsets.zero,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < widget.entries.length; i++)
+                        if (widget.entries[i] is PopupMenuItem<T>)
+                          Builder(
+                            builder: (context) {
+                              final item =
+                                  widget.entries[i] as PopupMenuItem<T>;
+                              final compactReadOnly =
+                                  widget.compactReadOnly && !item.enabled;
+                              final centered = item.child is Text;
+                              // One visual owner for default, pointer and keyboard
+                              // focus; independent InkWell overlays would leave the
+                              // default row lit while the pointer highlights another.
+                              final active = i == activeIndex && item.enabled;
+                              final isDefaultDestructive =
+                                  item.textStyle?.color == noteDestructiveColor;
+                              final foreground = isDefaultDestructive
+                                  ? noteDestructiveColorFor(context)
+                                  : item.textStyle?.color ?? baseForeground;
+                              final rowForeground = item.enabled
+                                  ? foreground
+                                  : foreground.withValues(alpha: .38);
+                              Widget button = TextButton(
+                                focusNode: _focusFor(i),
+                                onHover: (hovered) {
+                                  if (hovered && item.enabled) {
+                                    _activate(i, followPointer: true);
+                                  } else if (!hovered && _activeIndex == i) {
+                                    setState(() => _activeIndex = null);
+                                  }
+                                },
+                                onFocusChange: (focused) {
+                                  if (focused && item.enabled) {
+                                    _activate(i);
+                                  }
+                                },
+                                style:
+                                    TextButton.styleFrom(
+                                      minimumSize: Size(
+                                        48,
+                                        compactReadOnly
+                                            ? 0
+                                            : compactValue
+                                            ? math.max(
+                                                44,
+                                                widget.minimumSingleItemHeight,
+                                              )
+                                            : widget.isChoice
+                                            ? choiceRowHeight
+                                            : 46,
+                                      ),
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal:
+                                            compactValue && !compactReadOnly
+                                            ? 6
+                                            : widget.isChoice
+                                            ? 24
+                                            : 16,
+                                        vertical:
+                                            compactReadOnly || compactValue
+                                            ? 4
+                                            : 11,
+                                      ),
+                                      alignment: centered
+                                          ? Alignment.center
+                                          : AlignmentDirectional.centerStart,
+                                      disabledForegroundColor: foreground
+                                          .withValues(alpha: .38),
+                                      foregroundColor: foreground,
+                                      backgroundColor: active
+                                          ? focusTint
+                                          : Colors.transparent,
+                                      textStyle: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w500,
+                                          )
+                                          .merge(item.textStyle),
+                                      shape: const RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.zero,
+                                      ),
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      visualDensity: VisualDensity.standard,
+                                    ).copyWith(
+                                      // Row changes are immediate; the shared glass
+                                      // surface still owns the full menu fade.
+                                      animationDuration: Duration.zero,
+                                      overlayColor:
+                                          WidgetStateProperty.resolveWith((
+                                            states,
+                                          ) {
+                                            if (states.contains(
+                                              WidgetState.pressed,
+                                            )) {
+                                              return focusTint;
+                                            }
+                                            return Colors.transparent;
+                                          }),
                                     ),
-                                    padding: EdgeInsets.symmetric(
-                                      horizontal:
-                                          compactValue && !compactReadOnly
-                                          ? 6
-                                          : 16,
-                                      vertical: compactReadOnly || compactValue
-                                          ? 4
-                                          : 11,
-                                    ),
-                                    alignment: centered
-                                        ? Alignment.center
-                                        : AlignmentDirectional.centerStart,
-                                    disabledForegroundColor: foreground
-                                        .withValues(alpha: .38),
-                                    foregroundColor: foreground,
-                                    backgroundColor: active
-                                        ? focusTint
-                                        : Colors.transparent,
-                                    textStyle: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium
-                                        ?.copyWith(fontWeight: FontWeight.w500)
-                                        .merge(item.textStyle),
-                                    shape: const RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.zero,
-                                    ),
-                                    tapTargetSize:
-                                        MaterialTapTargetSize.shrinkWrap,
-                                    visualDensity: VisualDensity.standard,
-                                  ).copyWith(
-                                    // Row changes are immediate; the shared glass
-                                    // surface still owns the full menu fade.
-                                    animationDuration: Duration.zero,
-                                    overlayColor:
-                                        WidgetStateProperty.resolveWith((
-                                          states,
-                                        ) {
-                                          if (states.contains(
-                                            WidgetState.pressed,
-                                          )) {
-                                            return focusTint;
-                                          }
-                                          return Colors.transparent;
-                                        }),
+                                onPressed: !item.enabled
+                                    ? null
+                                    : () {
+                                        if (!mounted || selected) return;
+                                        final route = ModalRoute.of(context);
+                                        if ((route != null &&
+                                                !route.isCurrent) ||
+                                            (route is PopupRoute &&
+                                                route.animation?.status !=
+                                                    AnimationStatus
+                                                        .completed)) {
+                                          return;
+                                        }
+                                        selected = true;
+                                        HapticFeedback.selectionClick();
+                                        widget.onSelected(i);
+                                      },
+                                child: ListTileTheme.merge(
+                                  textColor: rowForeground,
+                                  iconColor: rowForeground,
+                                  minTileHeight: compactValue ? 0 : null,
+                                  minVerticalPadding: compactValue ? 0 : null,
+                                  minLeadingWidth: compactValue ? 20 : null,
+                                  horizontalTitleGap: compactValue ? 8 : null,
+                                  child: DefaultTextStyle.merge(
+                                    textAlign: centered
+                                        ? TextAlign.center
+                                        : TextAlign.start,
+                                    child: compactValue
+                                        ? MediaQuery.removePadding(
+                                            context: context,
+                                            removeLeft: true,
+                                            removeRight: true,
+                                            child: IconTheme.merge(
+                                              data: const IconThemeData(
+                                                size: 20,
+                                              ),
+                                              child:
+                                                  item.child ??
+                                                  const SizedBox(),
+                                            ),
+                                          )
+                                        : item.child ?? const SizedBox(),
                                   ),
-                              onPressed: !item.enabled
-                                  ? null
-                                  : () {
-                                      if (!mounted || selected) return;
-                                      final route = ModalRoute.of(context);
-                                      if ((route != null && !route.isCurrent) ||
-                                          (route is PopupRoute &&
-                                              route.animation?.status !=
-                                                  AnimationStatus.completed)) {
-                                        return;
-                                      }
-                                      selected = true;
-                                      HapticFeedback.selectionClick();
-                                      widget.onSelected(i);
-                                    },
-                              child: ListTileTheme.merge(
-                                textColor: rowForeground,
-                                iconColor: rowForeground,
-                                minTileHeight: compactValue ? 0 : null,
-                                minVerticalPadding: compactValue ? 0 : null,
-                                minLeadingWidth: compactValue ? 20 : null,
-                                horizontalTitleGap: compactValue ? 8 : null,
-                                child: DefaultTextStyle.merge(
-                                  textAlign: centered
-                                      ? TextAlign.center
-                                      : TextAlign.start,
-                                  child: compactValue
-                                      ? MediaQuery.removePadding(
-                                          context: context,
-                                          removeLeft: true,
-                                          removeRight: true,
-                                          child: IconTheme.merge(
-                                            data: const IconThemeData(size: 20),
-                                            child:
-                                                item.child ?? const SizedBox(),
-                                          ),
-                                        )
-                                      : item.child ?? const SizedBox(),
                                 ),
-                              ),
-                            );
-                            button = Listener(
-                              onPointerHover: item.enabled
-                                  ? (_) => _activate(i, followPointer: true)
-                                  : null,
-                              onPointerDown: item.enabled
-                                  ? (_) => _activate(i, followPointer: true)
-                                  : null,
-                              child: button,
-                            );
-                            // Overlay the separator on the row instead of reserving
-                            // an unhighlighted strip between adjacent ink surfaces.
-                            if (i + 1 == widget.entries.length ||
-                                (grouped
-                                    ? widget.entries[i + 1] is! PopupMenuDivider
-                                    : widget.entries[i + 1]
-                                          is! PopupMenuItem<T>)) {
-                              return button;
-                            }
-                            return Stack(
-                              fit: StackFit.passthrough,
-                              children: [
-                                button,
-                                Positioned(
-                                  left: 0,
-                                  right: 0,
-                                  bottom: 0,
-                                  child: IgnorePointer(
-                                    child: FractionallySizedBox(
-                                      widthFactor: .85,
-                                      alignment: Alignment.center,
-                                      child: DecoratedBox(
-                                        decoration: BoxDecoration(
-                                          border: Border(bottom: divider),
+                              );
+                              button = Semantics(
+                                key:
+                                    widget.isChoice &&
+                                        item.value == widget.currentValue
+                                    ? _currentRow
+                                    : null,
+                                selected: widget.isChoice
+                                    ? item.value == widget.currentValue
+                                    : null,
+                                child: button,
+                              );
+                              button = Listener(
+                                onPointerHover: item.enabled
+                                    ? (_) => _activate(i, followPointer: true)
+                                    : null,
+                                onPointerDown: item.enabled
+                                    ? (_) => _activate(i, followPointer: true)
+                                    : null,
+                                child: button,
+                              );
+                              // Overlay the separator on the row instead of reserving
+                              // an unhighlighted strip between adjacent ink surfaces.
+                              if (i + 1 == widget.entries.length ||
+                                  (grouped
+                                      ? widget.entries[i + 1]
+                                            is! PopupMenuDivider
+                                      : widget.entries[i + 1]
+                                            is! PopupMenuItem<T>)) {
+                                return button;
+                              }
+                              return Stack(
+                                fit: StackFit.passthrough,
+                                children: [
+                                  button,
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    bottom: 0,
+                                    child: IgnorePointer(
+                                      child: FractionallySizedBox(
+                                        widthFactor: .85,
+                                        alignment: Alignment.center,
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            border: Border(bottom: divider),
+                                          ),
+                                          child: SizedBox(
+                                            height: divider.width,
+                                          ),
                                         ),
-                                        child: SizedBox(height: divider.width),
                                       ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            );
-                          },
-                        )
-                      else if (widget.entries[i] is! PopupMenuDivider)
-                        const SizedBox(height: 4),
-                  ],
+                                ],
+                              );
+                            },
+                          )
+                        else if (widget.entries[i] is! PopupMenuDivider)
+                          const SizedBox(height: 4),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -857,6 +970,26 @@ class NoteGlassSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // The full-page library surface sits on an opaque, already blurred
+    // wallpaper. Source-over with the neutral midpoint gives exactly
+    // (1 - s) * backdrop + s * midpoint without reading the whole screen.
+    if (backgroundBlurSigma == 0 &&
+        paintBackground &&
+        !_inheritsMotion &&
+        reveal == 1 &&
+        radius == 0 &&
+        borderRadius == null) {
+      final mid = _midtone(Theme.of(context).brightness);
+      return ColoredBox(
+        color: Color.from(
+          alpha: _toneCompression,
+          red: mid,
+          green: mid,
+          blue: mid,
+        ),
+        child: _material(context),
+      );
+    }
     final corners = borderRadius ?? BorderRadius.circular(radius);
     final route = ModalRoute.of(context);
     final motion =

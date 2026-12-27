@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show compute, listEquals, mapEquals;
+import 'package:flutter/foundation.dart'
+    show compute, debugPrint, listEquals, mapEquals;
 
 import '../core/models.dart';
 import '../data/library_repository.dart';
@@ -477,41 +478,14 @@ class NoteSyncBusiness implements NoteSyncBusinessOwner {
     bool Function()? shouldContinue,
   }) async {
     if (read == null) return null;
-    final attachments = <String, Uint8List>{};
-    for (final id in read.assets.keys) {
-      final bytes = await repository.readSyncAttachment(
-        read,
-        id,
-        shouldContinue: shouldContinue ?? () => true,
-      );
-      if (bytes == null) {
-        throw const StoreConflictException(message: '同步准备期间本地笔记已改变');
-      }
-      attachments[id] = bytes;
-    }
-    final snapshot = LibrarySnapshot(
-      notebooks: [read.notebook],
-      folders: read.folders,
-      settings: const {},
-      assets: read.assets,
-      assetBytes: attachments,
+    final projection = await repository.readSyncProjection(
+      read,
+      shouldContinue: shouldContinue ?? () => true,
     );
-    // Match the save path's ink budget. Pass only owned data to the worker,
-    // never the committed read (which retains the repository).
-    var points = 0;
-    for (final page in read.notebook.pages) {
-      for (final object in page.objects) {
-        points += object.points.length;
-        if (points > 5000) {
-          return compute(
-            NoteSyncProjection.fromSnapshot,
-            snapshot,
-            debugLabel: 'notes.sync.project',
-          );
-        }
-      }
+    if (projection == null) {
+      throw const StoreConflictException(message: '同步准备期间本地笔记已改变');
     }
-    return NoteSyncProjection.fromSnapshot(snapshot);
+    return projection;
   }
 
   Future<bool> _sameProjection(

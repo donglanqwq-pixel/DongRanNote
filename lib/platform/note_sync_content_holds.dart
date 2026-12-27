@@ -104,13 +104,14 @@ class NoteSyncContentHolds {
   void outbound(
     Iterable<String> retainedContentIds, {
     NoteSyncOutboundIndex? index,
+    bool releaseOnly = false,
   }) {
     final tasks = index ?? NoteSyncOutboundIndex(store);
-    for (final task in tasks.all) {
+    tasks.reviewTaskHolds((task) {
       // Ordinary exports are already owned by the SDK file custody. Their
       // fileTransfer task must not pin unrelated Note revision history.
       if (tasks.plan(task.batchId)?.service == 'fileTransfer') {
-        continue;
+        return true;
       }
       final complete =
           task.targets.isNotEmpty &&
@@ -125,9 +126,10 @@ class NoteSyncContentHolds {
       final existing = store.contentHold(owner);
       if (complete) {
         if (existing.contentIds.isNotEmpty) _ensure(owner, const [], existing);
-      } else if (existing.contentIds.isEmpty) {
+      } else if (!releaseOnly && existing.contentIds.isEmpty) {
         _ensure(owner, retainedContentIds, existing);
       }
-    }
+      return complete;
+    }, releaseOnly: releaseOnly);
   }
 }

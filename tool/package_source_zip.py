@@ -168,7 +168,7 @@ def package(root: Path, output: Path, *, before_recheck=None) -> dict:
         raise ValueError('Expected a numeric pubspec version')
     version = match.group(1)
     prefix = f'DongRanNote-{version.split("+", 1)[0]}'
-    metadata = {'application': '冬冉Note', 'version': version,
+    metadata = {'application': '冬冉Note', 'version': version, 'archive': output.name,
                 'head': start['head'].strip(), 'git_history_included': False,
                 'source': 'current Git-listed working tree; deleted files omitted',
                 'files': files}

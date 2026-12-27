@@ -51,7 +51,7 @@ void main() {
       final folder = await source.createFolder('旧目录');
       await source.createFolder('独立空目录');
       final imageBytes = base64Decode(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
       );
       final asset = await source.putAsset(
         imageBytes,

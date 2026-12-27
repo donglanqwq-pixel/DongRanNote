@@ -44,7 +44,7 @@ void main() {
       var left = await open('left'), right = await open('right');
       try {
         final bytes = base64Decode(
-          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQ1sAAAAASUVORK5CYII=',
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
         );
         for (final (repo, id) in [(left, 'left'), (right, 'right')]) {
           final asset = await repo.putAsset(

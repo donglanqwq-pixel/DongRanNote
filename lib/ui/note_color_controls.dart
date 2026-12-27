@@ -153,57 +153,65 @@ class _NoteColorControlsState extends State<NoteColorControls> {
                 ],
               ),
               const SizedBox(width: 14),
+              // Slider keeps its value indicator portal mounted. Retain the
+              // portals with the HSL panel so they cannot outlive its semantics
+              // in the window overlay while the panel is offstage.
               Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    NoteColorSlider(
-                      label: 'H',
-                      displayValue: '${hsl.hue.round()}°',
-                      value: hsl.hue,
-                      max: 360,
-                      onChanged: (v) => choose(hsl.withHue(v)),
-                      colors: hueColors,
-                      sliderKey:
-                          widget.hueKey ?? ValueKey('${widget.keyPrefix}-hue'),
-                      onChangeStart: widget.onChangeStart,
-                      onChangeEnd: widget.onChangeEnd,
-                      reversed: false,
-                    ),
-                    const SizedBox(height: 1),
-                    NoteColorSlider(
-                      label: 'S',
-                      displayValue: '${(hsl.saturation * 100).round()}%',
-                      value: hsl.saturation,
-                      max: 1,
-                      onChanged: (v) => choose(hsl.withSaturation(v)),
-                      colors: [
-                        hsl.withSaturation(1).toColor(),
-                        hsl.withSaturation(0).toColor(),
-                      ],
-                      sliderKey:
-                          widget.saturationKey ??
-                          ValueKey('${widget.keyPrefix}-saturation'),
-                      onChangeStart: widget.onChangeStart,
-                      onChangeEnd: widget.onChangeEnd,
-                      reversed: true,
-                    ),
-                    const SizedBox(height: 1),
-                    NoteColorSlider(
-                      label: 'L',
-                      displayValue: '${(hsl.lightness * 100).round()}%',
-                      value: hsl.lightness,
-                      max: 1,
-                      onChanged: (v) => choose(hsl.withLightness(v)),
-                      colors: const [Colors.white, Colors.black],
-                      sliderKey:
-                          widget.lightnessKey ??
-                          ValueKey('${widget.keyPrefix}-lightness'),
-                      onChangeStart: widget.onChangeStart,
-                      onChangeEnd: widget.onChangeEnd,
-                      reversed: true,
-                    ),
-                  ],
+                child: Overlay.wrap(
+                  clipBehavior: Clip.none,
+                  alwaysSizeToContent: true,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      NoteColorSlider(
+                        label: 'H',
+                        displayValue: '${hsl.hue.round()}°',
+                        value: hsl.hue,
+                        max: 360,
+                        onChanged: (v) => choose(hsl.withHue(v)),
+                        colors: hueColors,
+                        sliderKey:
+                            widget.hueKey ??
+                            ValueKey('${widget.keyPrefix}-hue'),
+                        onChangeStart: widget.onChangeStart,
+                        onChangeEnd: widget.onChangeEnd,
+                        reversed: false,
+                      ),
+                      const SizedBox(height: 1),
+                      NoteColorSlider(
+                        label: 'S',
+                        displayValue: '${(hsl.saturation * 100).round()}%',
+                        value: hsl.saturation,
+                        max: 1,
+                        onChanged: (v) => choose(hsl.withSaturation(v)),
+                        colors: [
+                          hsl.withSaturation(1).toColor(),
+                          hsl.withSaturation(0).toColor(),
+                        ],
+                        sliderKey:
+                            widget.saturationKey ??
+                            ValueKey('${widget.keyPrefix}-saturation'),
+                        onChangeStart: widget.onChangeStart,
+                        onChangeEnd: widget.onChangeEnd,
+                        reversed: true,
+                      ),
+                      const SizedBox(height: 1),
+                      NoteColorSlider(
+                        label: 'L',
+                        displayValue: '${(hsl.lightness * 100).round()}%',
+                        value: hsl.lightness,
+                        max: 1,
+                        onChanged: (v) => choose(hsl.withLightness(v)),
+                        colors: const [Colors.white, Colors.black],
+                        sliderKey:
+                            widget.lightnessKey ??
+                            ValueKey('${widget.keyPrefix}-lightness'),
+                        onChangeStart: widget.onChangeStart,
+                        onChangeEnd: widget.onChangeEnd,
+                        reversed: true,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],

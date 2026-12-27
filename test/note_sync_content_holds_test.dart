@@ -88,6 +88,7 @@ void main() {
       final first = index.all;
       expect(first.single.targets.every((t) => !t.cancelled), isTrue);
       expect(index.all, same(first));
+      expect(index.pending, same(index.pending));
       store.cancel('both', targets: ['A']);
       final partial = index.pending.single;
       expect(partial.targets.singleWhere((t) => t.deviceId == 'A').cancelled, isTrue);
@@ -102,6 +103,68 @@ void main() {
       store.cancel('next', targets: ['B']);
       expect(index.pending, isEmpty);
       expect(index.all.map((row) => row.batchId), ['both', 'next']);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('dispatch cleanup revisits partial tasks and sees new terminal rows', () {
+    final store = sdk.openBatchStore(options());
+    final index = NoteSyncOutboundIndex(store);
+    final holds = NoteSyncContentHolds(store);
+    void finish() => holds.outbound(const [], index: index, releaseOnly: true);
+    void queue(String id) {
+      holds.ensure(NoteSyncContentHolds.taskOwner(id), ['revision-$id']);
+      store.submit(batchId: id, payload: Uint8List(4), targets: ['A', 'B']);
+    }
+
+    List<String> refs(String id) =>
+        store.contentHold(NoteSyncContentHolds.taskOwner(id)).contentIds;
+    try {
+      queue('early');
+      holds.outbound(['fallback'], index: index);
+      store.cancel('early', targets: ['A']);
+      queue('late');
+      store.cancel('late', targets: ['A', 'B']);
+      // Status may have refreshed the journal before the dispatch callback.
+      expect(index.pending.single.batchId, 'early');
+      finish();
+      expect(refs('early'), ['revision-early']);
+      expect(refs('late'), isEmpty);
+      store.cancel('early', targets: ['B']);
+      expect(index.pending, isEmpty);
+      finish();
+      expect(refs('early'), isEmpty);
+      final sequence = store.metadataSequence;
+      finish();
+      expect(store.metadataSequence, sequence);
+      // A later full reconciliation must still examine the old owners.
+      holds.ensure(NoteSyncContentHolds.taskOwner('early'), ['extra']);
+      holds.outbound(['fallback'], index: index);
+      expect(refs('early'), isEmpty);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('a failed hold visit retries the same row before advancing', () {
+    final store = sdk.openBatchStore(options());
+    final index = NoteSyncOutboundIndex(store);
+    try {
+      for (final id in ['one', 'two', 'three']) {
+        store.submit(batchId: id, payload: Uint8List(4), targets: ['A']);
+        store.cancel(id, targets: ['A']);
+      }
+      final visited = <String>[];
+      void review() => index.reviewTaskHolds((task) {
+        visited.add(task.batchId);
+        if (visited.length == 2) throw StateError('read interrupted');
+        return true;
+      }, releaseOnly: true);
+      expect(review, throwsStateError);
+      review();
+      review();
+      expect(visited, ['one', 'two', 'two', 'three']);
     } finally {
       store.close();
     }

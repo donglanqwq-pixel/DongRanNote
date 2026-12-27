@@ -17,7 +17,6 @@ void main() {
     'default startup asks Android for a network with a map payload',
     () async {
       final bridge = NoteSyncAndroidTransportBridge();
-      final modes = <NativeSyncMode>[];
       var androidNetwork = 0;
       messenger.setMockMethodCallHandler(channel, (call) async {
         expect(call.method, 'mobileNetwork');
@@ -29,26 +28,19 @@ void main() {
         return androidNetwork;
       });
 
-      expect(
-        bridge.mobile.updateNetwork(await bridge.mobileNetwork(), modes.add),
-        isTrue,
-      );
+      expect(bridge.mobile.updateNetwork(await bridge.mobileNetwork()), isTrue);
       expect(bridge.mobile.allowDirect, isTrue);
       androidNetwork = 0x100000001;
-      expect(
-        bridge.mobile.updateNetwork(await bridge.mobileNetwork(), modes.add),
-        isTrue,
-      );
+      expect(bridge.mobile.updateNetwork(await bridge.mobileNetwork()), isTrue);
       expect(bridge.mobile.allowDirect, isFalse);
       expect(bridge.mobile.permittedNetwork, androidNetwork);
-      expect(modes, [NativeSyncMode.auto, NativeSyncMode.paused]);
+      expect(bridge.mobile.window, NoteReceiveWindow.receipts);
     },
   );
 
   test('cellular sync grants only the tapped queue and one receipt sweep', () {
     final policy = NoteMobileSyncPolicy();
-    final modes = <NativeSyncMode>[];
-    policy.updateNetwork(71, modes.add);
+    policy.updateNetwork(71);
     expect(policy.allowDirect, isFalse);
     expect(policy.allowRelayPoll, isFalse);
     expect(policy.allowAttachment({'spaceId': nativeFileInboxSpace}), isTrue);
@@ -56,14 +48,15 @@ void main() {
       policy.allowAttachment({'spaceId': 'library', 'batchId': 'a'}),
       isFalse,
     );
-    policy.beginManual(['a'], modes.add);
+    policy.beginManual(['a']);
     final round = policy.round;
     expect(policy.allowDirect, isTrue);
     expect(
       policy.allowAttachment({'spaceId': 'library', 'batchId': 'a'}),
       isTrue,
     );
-    policy.updateNetwork(71, modes.add);
+    expect(policy.updateNetwork(71), isFalse);
+    expect(policy.window, NoteReceiveWindow.current);
     expect(
       policy.allowAttachment({'spaceId': 'library', 'batchId': 'b'}),
       isFalse,
@@ -77,26 +70,18 @@ void main() {
     expect(policy.allowRelayPoll, isFalse);
     policy.retainPending(['b']);
     expect(policy.awaitingTap, isTrue);
-    policy.beginManual(['b'], modes.add);
+    policy.beginManual(['b']);
     policy.finishPage(round, hasMore: false, needsProof: false);
     expect(policy.allowRelayPoll, isTrue);
-    policy.updateNetwork(72, modes.add);
+    policy.updateNetwork(72);
     expect(policy.allowDirect, isFalse);
     expect(policy.allowRelayPoll, isFalse);
-    policy.updateNetwork(0, modes.add);
+    policy.updateNetwork(0);
     expect(policy.allowDirect, isTrue);
-    policy.updateNetwork(72, modes.add);
-    policy.updateNetwork(-1, modes.add);
+    policy.updateNetwork(72);
+    policy.updateNetwork(-1);
     expect(policy.allowRelayPoll, isTrue);
-    expect(modes, [
-      NativeSyncMode.paused,
-      NativeSyncMode.current,
-      NativeSyncMode.current,
-      NativeSyncMode.paused,
-      NativeSyncMode.auto,
-      NativeSyncMode.paused,
-      NativeSyncMode.auto,
-    ]);
+    expect(policy.window, NoteReceiveWindow.open);
   });
 
   test('shared receive window changes once per phase and retries BUSY without opening admission', () async {
@@ -119,8 +104,8 @@ void main() {
       windows.add(args['mode'] as String);
       return null;
     });
-    bridge.mobile.updateNetwork(12, (_) {});
-    bridge.mobile.beginManual([], (_) {});
+    bridge.mobile.updateNetwork(12);
+    bridge.mobile.beginManual([]);
     expect(await bridge.prepareReceiveWindow(work), isFalse);
     expect(bridge.windowReady, isFalse);
     final install = bridge.prepareReceiveWindow(work);
@@ -151,9 +136,9 @@ void main() {
     bridge.mobile.finishPage(round, hasMore: false, needsProof: false);
     expect(await bridge.prepareReceiveWindow(work), isTrue);
     expect(bridge.mobile.allowRelayPoll, isFalse);
-    bridge.mobile.beginManual([], (_) {});
+    bridge.mobile.beginManual([]);
     expect(await bridge.prepareReceiveWindow(work), isTrue);
-    bridge.mobile.updateNetwork(0, (_) {});
+    bridge.mobile.updateNetwork(0);
     expect(await bridge.prepareReceiveWindow(work), isTrue);
     expect(windows, ['current', 'finish', 'receipts', 'current', 'open']);
   });
@@ -218,9 +203,8 @@ void main() {
       return wire;
     });
     final bridge = NoteSyncAndroidTransportBridge();
-    final modes = <NativeSyncMode>[];
-    bridge.mobile.updateNetwork(71, modes.add);
-    bridge.mobile.beginManual(['original-sync'], modes.add);
+    bridge.mobile.updateNetwork(71);
+    bridge.mobile.beginManual(['original-sync']);
     final round = bridge.mobile.round;
     final pendingSync = bridge.pump(work, 'group', 53180);
     final report = await bridge.pumpFile(work, 'group', 53180, 'original-file');
@@ -244,7 +228,7 @@ void main() {
     expect(report.moreToScan, isTrue);
     expect(bridge.mobile.round, round);
     expect(bridge.mobile.allowsBatch('original-sync'), isTrue);
-    expect(modes, [NativeSyncMode.paused, NativeSyncMode.current]);
+    expect(bridge.mobile.window, NoteReceiveWindow.current);
     sync.complete(wire);
     await pendingSync;
   });
@@ -443,8 +427,8 @@ void main() {
         'batchId': 'file',
       };
       final sync = <String, Object?>{'spaceId': 'library', 'batchId': 'sync'};
-      bridge.mobile.updateNetwork(71, (_) {});
-      bridge.mobile.beginManual(['sync'], (_) {});
+      bridge.mobile.updateNetwork(71);
+      bridge.mobile.beginManual(['sync']);
       final serving = bridge.serveAttachment(7, [file, sync]);
       await bridge.updateFileScopes(7, [file, sync]);
       await bridge.updateFileScopes(7, []);
