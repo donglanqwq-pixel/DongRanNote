@@ -68,7 +68,7 @@ Future<void> settle()
 Future<void> flush()
 ```
 
-`schedule()` 保留至多一个执行中的版本和一个最新待写版本；模型及原始采样不重新复制或量化。首次未保存编辑满 2 分钟或累计 64 次编辑事务时提交最新版本，先到者触发；笔尖移动不计数。关闭笔记、进入后台、可等待的应用退出和备份不等待阈值。`settle()` 等待执行中的版本及其间进入的最新版本，已报告的保存失败仍保留；`flush()` 在此基础上抛出保存错误，适用于关闭和普通导出。失败后不空转重试；再次 `schedule()` 当前模型即可重试。`onErrorChanged(null)` 表示一次保存成功，不代表队列一定为空；关闭判断使用 `hasPendingChanges` 并等待 `flush()`。
+`schedule()` 保留至多一个执行中的版本和一个最新待写版本；模型及原始采样不重新复制或量化。采用首次未保存编辑满 2 分钟或累计 64 次编辑事务的上限，先到者触发；笔尖移动不计数。关闭笔记、进入后台、可等待的应用退出和备份不等待阈值。`settle()` 等待执行中的版本及其间进入的最新版本，已报告的保存失败仍保留；`flush()` 在此基础上抛出保存错误，适用于关闭和普通导出。失败后不空转重试；再次 `schedule()` 当前模型即可重试。`onErrorChanged(null)` 表示一次保存成功，不代表队列一定为空；关闭判断使用 `hasPendingChanges` 并等待 `flush()`。
 
 编辑器内嵌设置通过 `SettingsScreen.beforeLibraryOperation` 提供保存屏障。备份、恢复及完整性检查先进入 busy 状态，再等待该回调；失败中止操作并保留当前编辑。单独打开设置的调用者可省略此回调，不改变仓库显式操作的原有顺序。
 
@@ -88,7 +88,7 @@ Future<void> restoreNoteSnapshot(String noteId, String snapshotId)
 
 ## 安全归档
 
-来源：`lib/data/safe_archive.dart`。`SafeArchiveCodec.encode(LibrarySnapshot snapshot, {required bool backup})` 编码版本1 ZIP；`decode(Uint8List bytes, {bool? expectBackup})` 完整校验后返回快照与摘要。`ArchiveLimits` 默认限制：压缩档128 MiB、总展开384 MiB、单条目96 MiB、20,000条目、膨胀比1000、笔迹点2,000,000。需分笔记导出超限内容；不能放宽校验来接受未经验证输入。
+来源：`lib/data/safe_archive.dart`。`SafeArchiveCodec.encode(LibrarySnapshot snapshot, {required bool backup})` 编码版本 1 ZIP；`decode(Uint8List bytes, {bool? expectBackup})` 完整校验后返回快照与摘要。`ArchiveLimits` 默认限制：压缩档 128 MiB、总展开 384 MiB、单条目 96 MiB、20,000 条目、膨胀比 1000。单页最多 2,000,000 个采样点，与页面存储一致。全库按每点 6 个双精度数单独核算采样数据量，不能超过总展开预算（默认 8,388,608 点）。直接导出、缓存组装和恢复执行相同规则。用旧版恢复累计超过 2,000,000 点的备份时，需先升级接收端。
 
 ## 编辑器选区与定向插入
 
@@ -142,7 +142,7 @@ void addObjectsToPage(String pageId, List<NoteObject> objects, {
 
 | Channel | Dart 调用/消息 | 作用与边界 |
 | --- | --- | --- |
-| `lightweight_notes/files` | Android/iOS/Windows：`getPendingFiles`、`clipboardImage`、`clipboardRevision`、`clipboardContent`、`capabilities`；Windows另有 `writeClipboard`；iOS另有 `composePdf`；原生推 `incomingFiles`、`incomingFileError` | 收系统文件和按用户操作读取剪贴板。Android限制 URI、类型、队列及字节；Web使用浏览器文件/剪贴板API。`capabilities` 报告 `composePdf`、`clipboardImage`、`openIn` 可用状态。 |
+| `lightweight_notes/files` | Android/iOS/Windows：`getPendingFiles`、`clipboardImage`、`clipboardRevision`、`clipboardContent`、`capabilities`、`writeClipboard`；iOS另有 `composePdf`；原生推 `incomingFiles`、`incomingFileError` | 收系统文件和按用户操作读写剪贴板。框选截图以 PNG 写入：Android 通过 FileProvider 提供可读 URI，iOS / iPadOS 使用系统粘贴板的 `public.png`。Android限制 URI、类型、队列及字节；Web使用浏览器文件/剪贴板API。`capabilities` 报告 `composePdf`、`clipboardImage`、`openIn` 可用状态。 |
 | `lightweight_notes/pencil` | `capabilities`、`showToolSwitch`、`hideToolSwitch`；原生推 `doubleTap` | iOS返回系统 Pencil API/偏好能力；返回能力不保证笔型号实际支持双敲。切换提示传入 Lucide `codePoint`、无障碍 `label`、`dark`，返回是否由原生呈现。 |
 | `lightweight_notes/pencil_samples` | `claimStroke`、`previewStroke`、`takeStroke`、`discardStroke` | iOS 被动收集 UIKit coalesced Pencil 历史；只对已接受的书写笔事务增量预览并读取完整终结批次，不拥有工具栏或多指手势。 |
 | `lightweight_notes/drop` | `enable`、`disable`、`armDrag`、`disarmDrag`；Android/Windows可用 `beginArmDrag`；原生推 `dropBegin`、`dropBatch`、`dropError` 与 `localDrag`，按需请求 `prepareDrag` | 原生系统拖放，共用接收、位置和内容契约。并发请求同一拖动文件时共用一次读取；完成后不缓存完整文件，失败可重试。 |
@@ -153,7 +153,7 @@ void addObjectsToPage(String pageId, List<NoteObject> objects, {
 
 `NoteOcrIndex.read` 在搜索时将笔迹、图片及无文字层PDF交给现有页面绘制器，最长边不超过2048和系统限制、倍率不超过2；不重复识别已有文本框及PDF文字层。返回UTF-16位置对应的纸面字形／词框。`NoteSearch`先完成所有普通结果，再逐页补充 `NoteSearchSource.ocr`，慢识别不阻塞后页普通结果。已提交页使用 `ocr/page/...` 派生缓存，绑定页面根、相关资源版本、恢复代次及系统能力；编辑中页仅使用至多6份结果的内存缓存，弱引用页面，不保管像素或笔迹副本。取消、目录版本改变、资源变化或整库恢复使迟到结果失效；缓存损坏后重建，派生缓存清理保留现有页条目并移除孤儿。
 
-Windows 的 `lightweight_notes/window` 提供 `ready`，原生请求 Dart `prepareToClose`，成功才关闭窗口。`files.writeClipboard` 接收 `{token,text,png}`，返回本次写入时捕获的系统剪贴板序号；`clipboardContent` 返回相应序号和 ownerToken，图片 map 使用 `{name,data}`。拖放消息图片字段仍使用 `bytes`，不与 IncomingFile 混用。Windows OLE 文件请求采用惰性提供方，类型查询不触发笔记导出。 Windows 的库卡片向原生源传递既有12px防抖阈值，鼠标与笔直接拖动，触摸保留拿起／菜单时序；单对象拖出仍需静止约2秒。触摸及笔的指针流未被提升为鼠标时，在系统提供接口的Windows11上调用 [ConvertPrimaryPointerToMouseDrag](https://learn.microsoft.com/en-us/windows/win32/winmsg/winuser/nf-winuser-convertprimarypointertomousedrag) 后交给同一个OLE会话，不合成输入。旧系统缺少该接口且未提升指针流时的触摸／笔拖出仍需单独验收。
+Windows 的 `lightweight_notes/window` 提供 `ready`。关主窗口时先请求 Dart `prepareToClose`，保存所有编辑器并落盘。若保存失败或 10 秒内未完成，窗口保留，当前编辑仍可继续，迟到的结果不能进入下一阶段。只有当前请求保存成功，原生才调用 `closeSync` 等待后台收尾，然后退出。此阶段不沿用保存倒计时；正常退出保留身份和原队列。`files.writeClipboard` 接收 `{token,text,png}`，返回本次写入时捕获的系统剪贴板序号；`clipboardContent` 返回相应序号和 ownerToken，图片 map 使用 `{name,data}`。拖放消息图片字段仍使用 `bytes`，不与 IncomingFile 混用。Windows OLE 文件请求采用惰性提供方，类型查询不触发笔记导出。 Windows 的库卡片向原生源传递既有12px防抖阈值，鼠标与笔直接拖动，触摸保留拿起／菜单时序；单对象拖出仍需静止约2秒。触摸及笔的指针流未被提升为鼠标时，在系统提供接口的Windows11上调用 [ConvertPrimaryPointerToMouseDrag](https://learn.microsoft.com/en-us/windows/win32/winmsg/winuser/nf-winuser-convertprimarypointertomousedrag) 后交给同一个OLE会话，不合成输入。旧系统缺少该接口且未提升指针流时的触摸／笔拖出仍需单独验收。
 
 Android 拖入和拖出使用独立的后台线程。接收方持续读取时可以继续传输；连续 15 秒无写入进展时关闭拖出管道并报告错误，避免占住后续投放。
 

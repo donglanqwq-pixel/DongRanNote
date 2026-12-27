@@ -681,6 +681,8 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   bool _resizeScheduled = false;
   Offset _resizeDelta = Offset.zero;
   late ContinuousPageLayout _layout;
+  late List<NotePage> _layoutSourcePages;
+  late Set<String> _layoutPageIds;
   late bool _scratchpadMode;
   final _scratchpadViews = <String, ({ViewportSnapshot view, Size size})>{};
   late final AnimationController _viewAnimation;
@@ -1157,7 +1159,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _audit.setEnabled(featureEnabled(widget.settings, 'gestureAuditEnabled'));
     SchedulerBinding.instance.addTimingsCallback(_auditFrame);
     _scratchpadMode = editor.notebook.scratchpadMode;
-    _layout = ContinuousPageLayout(editor.notebook.pages);
+    _layoutSourcePages = editor.notebook.pages;
+    _layout = ContinuousPageLayout(_layoutSourcePages);
+    _layoutPageIds = _layoutSourcePages.map((page) => page.id).toSet();
     _lastViewport = viewport.snapshot;
     _navigationRotationTicker = createTicker(_animateNavigationRotation);
     _attachNavigation(coordinator);
@@ -1271,17 +1275,29 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _editorChanged() {
+    final pages = editor.notebook.pages;
+    // Notebook owns an unmodifiable list and NotePage's geometry is final.
+    // Equal members therefore preserve both the page models and their layout.
+    final samePages =
+        identical(pages, _layoutSourcePages) ||
+        listEquals(pages, _layoutSourcePages);
     final modeChanged = _scratchpadMode != editor.notebook.scratchpadMode;
     final wasScratchpad = _scratchpadMode && widget.focusDocument == null;
     _scratchpadMode = editor.notebook.scratchpadMode;
     final previousLayout = _layout;
-    final previousIndex = _layout.pages.indexWhere((p) => p.id == _pageId);
+    final previousIndex = _pageId == null
+        ? -1
+        : samePages && _pageId == editor.page.id
+        ? editor.pageIndex
+        : _layout.pages.indexWhere((p) => p.id == _pageId);
     final previousOffset = previousIndex >= 0
         ? _layout.offsetOf(previousIndex)
         : null;
-    final oldPageIds = _layout.pages.map((page) => page.id).toSet();
+    final oldPageIds = _layoutPageIds;
     final previousView = _documentViewport;
-    final oldIndex = _layout.pages.indexWhere((p) => p.id == editor.page.id);
+    final oldIndex = samePages
+        ? editor.pageIndex
+        : _layout.pages.indexWhere((p) => p.id == editor.page.id);
     final oldOffset = oldIndex >= 0 ? _layout.offsetOf(oldIndex) : null;
     if (wasScratchpad &&
         !_fitScheduled &&
@@ -1292,7 +1308,11 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         size: viewportSize,
       );
     }
-    _layout = ContinuousPageLayout(editor.notebook.pages);
+    if (!samePages) {
+      _layout = ContinuousPageLayout(pages);
+      _layoutPageIds = pages.map((page) => page.id).toSet();
+    }
+    _layoutSourcePages = pages;
     if (modeChanged && widget.focusDocument == null) {
       _stopViewAnimation();
       _stopNavigationRotation();
@@ -1324,16 +1344,22 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       }
       if (_scribblePatches.isEmpty) _clearScribbleFade();
     }
-    final currentPageIds = _layout.pages.map((page) => page.id).toSet();
-    _scratchpadViews.removeWhere((id, _) => !currentPageIds.contains(id));
+    final currentPageIds = _layoutPageIds;
+    if (!samePages) {
+      _scratchpadViews.removeWhere((id, _) => !currentPageIds.contains(id));
+    }
     final reordered =
+        !samePages &&
         _continuous &&
         _pageId == editor.page.id &&
         oldOffset != null &&
         !_sameRetainedPageOrder(previousLayout, oldPageIds, currentPageIds);
     final removed =
-        _continuous && oldPageIds.difference(currentPageIds).isNotEmpty;
+        !samePages &&
+        _continuous &&
+        oldPageIds.difference(currentPageIds).isNotEmpty;
     final retargetDeletion =
+        !samePages &&
         _continuous &&
         _departingPages.isNotEmpty &&
         !setEquals(oldPageIds, currentPageIds);
@@ -1341,11 +1367,13 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     final documentShift = _pageId == editor.page.id && oldOffset != null
         ? _pageOffset - oldOffset
         : Offset.zero;
-    _appearingPages.addEntries(
-      currentPageIds
-          .difference(oldPageIds)
-          .map((id) => MapEntry(id, (from: 0.0, shown: 0.0))),
-    );
+    if (!samePages) {
+      _appearingPages.addEntries(
+        currentPageIds
+            .difference(oldPageIds)
+            .map((id) => MapEntry(id, (from: 0.0, shown: 0.0))),
+      );
+    }
     final sameSheet = !modeChanged && _continuous && _pageId == editor.page.id;
     if (sameSheet &&
         oldOffset != null &&
@@ -1397,10 +1425,13 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _startPageReorder(previousLayout, previousView, documentShift);
     } else if ((_pageReorderFrom.isNotEmpty || _departingPages.isNotEmpty) &&
         (_pageId != editor.page.id ||
-            !listEquals(previousLayout.bounds, _layout.bounds))) {
+            (!samePages &&
+                !listEquals(previousLayout.bounds, _layout.bounds)))) {
       _finishPageReorder();
     }
-    _appearingPages.removeWhere((id, _) => !currentPageIds.contains(id));
+    if (!samePages) {
+      _appearingPages.removeWhere((id, _) => !currentPageIds.contains(id));
+    }
     if (_pageId != editor.page.id) {
       // Focusing the paper under this queued down is part of input replay;
       // it must not cancel the remaining physical strokes. Explicit navigation

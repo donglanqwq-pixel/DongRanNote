@@ -15,7 +15,7 @@ import 'package:lightweight_notes/ui/note_dialog_route.dart';
 
 import 'support/font_fixtures.dart';
 
-import 'note_sync_dialog_test.dart' show FakeSyncController;
+import 'support/file_account_controller.dart';
 
 const recipient = NoteFileRecipient(
   deviceId: 'desk',
@@ -37,7 +37,7 @@ PreparedNoteFile exported() => PreparedNoteFile(
   mimeType: 'application/octet-stream',
 );
 
-class FileController extends FakeSyncController {
+class FileController extends FakeFileAccountController {
   FileController() {
     registered = true;
   }
@@ -920,7 +920,10 @@ void main() {
     await tester.tap(find.text('取消发送'));
     await tester.pumpAndSettle();
     expect(find.text('取消发送？'), findsOneWidget);
-    expect(find.textContaining('\nWindows · 书桌电脑 · GlobalSend'), findsOneWidget);
+    expect(
+      find.textContaining('\nWindows · 书桌电脑 · GlobalSend'),
+      findsOneWidget,
+    );
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(c.cancelledFileIds, isEmpty);

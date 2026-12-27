@@ -402,9 +402,33 @@ class PageBlockStore
 
   Future<Uint8List> _assetBlock(String ref) async {
     _assetKey(ref);
-    final bytes = await _backing.read(ref);
-    if (bytes == null || await contentDigest(bytes) != ref.split('/').last) {
+    final backend = _backing;
+    final verified = backend is DigestVerifiedKeyValueReader;
+    final bytes = verified
+        ? await (backend as DigestVerifiedKeyValueReader).readVerifiedDigest(ref)
+        : await backend.read(ref);
+    if (bytes == null ||
+        (!verified && await contentDigest(bytes) != ref.split('/').last)) {
       throw const FormatException('原始资源块缺失或校验失败');
+    }
+    return bytes;
+  }
+
+  /// Verify business metadata against the current media mapping, then reuse
+  /// the content authentication performed by the ordinary asset read.
+  /// Legacy ID-keyed resources still require their full metadata digest check.
+  Future<Uint8List> readAsset(AssetRecord asset) async {
+    _ensureOpen();
+    final key = 'asset/${asset.id}';
+    final ref = _media[key];
+    if (ref != null && ref != _assetRef(asset.sha256)) {
+      throw FormatException('资源缺失或摘要校验失败：${asset.filename}');
+    }
+    final bytes = await read(key);
+    if (bytes == null ||
+        bytes.length != asset.size ||
+        (ref == null && await contentDigest(bytes) != asset.sha256)) {
+      throw FormatException('资源缺失或摘要校验失败：${asset.filename}');
     }
     return bytes;
   }
@@ -1444,6 +1468,24 @@ class PageBlockStore
       _trashPlan = null;
     }
   }
+
+  /// Drop only old transport entries. Do not re-encode the catalog or create
+  /// new notebook revisions in order to remove unrelated auxiliary records.
+  Future<void> removeLegacySyncBatch(Set<String> keys, {required bool last}) =>
+      _serialize(() async {
+        if (keys.isEmpty || keys.any((key) => !key.startsWith('sync/'))) {
+          throw ArgumentError('Expected retired transport records');
+        }
+        final backend = _backing;
+        await backend.commit(const {}, deletes: keys);
+        _recordKeys?.removeAll(keys);
+        if (last && backend is StoreMaintenance) {
+          // The previous index also protects blob files. Checkpoint the clean
+          // generation before sweeping; shared blobs and live pins stay valid.
+          await backend.commit(const {});
+          await (backend as StoreMaintenance).compact();
+        }
+      });
 
   @override
   Future<int> compact() => _serialize(() async {

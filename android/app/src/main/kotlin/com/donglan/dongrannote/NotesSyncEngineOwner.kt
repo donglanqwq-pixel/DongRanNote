@@ -73,7 +73,7 @@ internal class NotesSyncEngineOwner private constructor(
                     future.complete(null)
                 } else synchronized(requestGate) {
                     requestFailed = true
-                    Log.e("NotesSyncEngineOwner", "引擎同步资源清理失败，保留原资源供重试")
+                    Log.e("NotesSyncEngineOwner", "引擎发送资源清理失败，保留原资源供重试")
                     future.completeExceptionally(error)
                 }
             }
@@ -136,7 +136,7 @@ internal class NotesSyncEngineCleanup(
         failed = false
         if (!engineAbsent) {
             failed = true
-            future.completeExceptionally(IllegalStateException("旧引擎仍登记，保留同步资源"))
+            future.completeExceptionally(IllegalStateException("旧引擎仍登记，保留发送资源"))
             return@synchronized future
         }
         executor.execute {

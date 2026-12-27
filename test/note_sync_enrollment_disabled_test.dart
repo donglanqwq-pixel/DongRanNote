@@ -9,10 +9,10 @@ import 'package:lightweight_notes/platform/note_sync_controller.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_sync_panel.dart';
 
-import 'note_sync_dialog_test.dart' show FakeSyncController;
+import 'support/file_account_controller.dart';
 import 'support/font_fixtures.dart';
 
-class ProductionEnrollmentController extends FakeSyncController {
+class ProductionEnrollmentController extends FakeFileAccountController {
   int attempts = 0;
   final cancelled = <String>[];
   @override
@@ -106,6 +106,7 @@ void main() {
           expect(controller.configurations, 0);
           expect(tester.takeException(), isNull);
           Future<void> shot(String stage) async {
+            if (!const bool.fromEnvironment('NOTE_RENDER_EVIDENCE')) return;
             await tester.runAsync(() async {
               final image =
                   await (boundary.currentContext!.findRenderObject()
@@ -116,7 +117,7 @@ void main() {
                   format: ui.ImageByteFormat.png,
                 );
                 final folder = await Directory(
-                  'artifacts/reports/verification/windows-local-association',
+                  'build/ui-evidence/local-association',
                 ).create(recursive: true);
                 await File(
                   '${folder.path}/sdk117-$stage-${narrow ? 'large' : 'normal'}-${brightness.name}.png',

@@ -79,7 +79,7 @@
 		<string>com.donglan.dongrannote.sdk.transfer.*</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于与所选设备同步笔记和发送文件。</string>
+	<string>用于向所选设备发送截图和文件。</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<false/>
 	<key>CFBundleDocumentTypes</key>

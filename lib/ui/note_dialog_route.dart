@@ -4,7 +4,6 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'menu_motion.dart';
-import 'note_sync_status.dart';
 import 'toolbar_popover.dart';
 
 /// A modal step completes only after its outgoing surface has left the overlay.
@@ -56,11 +55,9 @@ Future<T?> showNoteDialog<T>({
     traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
     style: style,
   );
-  return NoteSyncStatusLayer.duringDialog(context, () async {
-    final result = await navigator.push<T>(route);
-    await route.completed;
-    return result;
-  });
+  final result = await navigator.push<T>(route);
+  await route.completed;
+  return result;
 }
 
 class _NoteDialogRoute<T> extends DialogRoute<T> {

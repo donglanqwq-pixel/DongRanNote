@@ -15,7 +15,7 @@ class NoteSyncProfile {
       if (value.trim().isEmpty ||
           utf8.encode(value).length > 128 ||
           value.contains(RegExp(r'[\x00-\x1f]'))) {
-        throw const FormatException('同步安装标识无效');
+        throw const FormatException('设备安装标识无效');
       }
     }
     if (prefix.isNotEmpty &&
@@ -24,11 +24,11 @@ class NoteSyncProfile {
             prefix.contains(RegExp(r'[?#\x00-\x20]')) ||
             Uri.parse(prefix).hasAuthority ||
             prefix.split('/').any((part) => part == '..' || part == '.'))) {
-      throw const FormatException('同步中心路径无效');
+      throw const FormatException('账号中心路径无效');
     }
     if (issuerPublicKeyPem.trim().isEmpty ||
         utf8.encode(issuerPublicKeyPem).length > 16384) {
-      throw const FormatException('同步中心信任信息无效');
+      throw const FormatException('账号中心信任信息无效');
     }
   }
 
@@ -46,7 +46,7 @@ class NoteSyncProfile {
         uri.hasQuery ||
         uri.hasFragment ||
         (uri.path.isNotEmpty && uri.path != '/')) {
-      throw const FormatException('同步中心需要HTTPS地址；部署路径单独填写');
+      throw const FormatException('账号中心需要HTTPS地址；部署路径单独填写');
     }
     return uri.replace(path: '').toString();
   }
@@ -71,7 +71,7 @@ class NoteSyncProfile {
         value['spaceId'] != spaceId ||
         value.length != 10 ||
         value['keyPrepared'] is! bool) {
-      throw const FormatException('同步本机配置格式无效');
+      throw const FormatException('本机发送配置格式无效');
     }
     return NoteSyncProfile(
       origin: value['origin'] as String,

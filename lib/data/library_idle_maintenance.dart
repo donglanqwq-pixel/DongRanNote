@@ -11,6 +11,9 @@ class _IdleLibraryWork {
   bool stopping = false;
   Future<bool>? inFlight;
   bool _initialized = false;
+  bool _legacyCleanupDone = false;
+  List<String>? _legacyKeys;
+  static const _legacyCleanupBatchSize = 32;
   int _ticket = 0;
   int _initialThrough = 0;
   int? _reclamationFailedAt;
@@ -22,7 +25,10 @@ class _IdleLibraryWork {
       (blocks?.hasPendingTrashReclamation ?? false) &&
       _reclamationFailedAt != repo._catalogRevision;
   bool get hasWork =>
-      !stopping && (_reclaimTrash || !_initialized || _tasks.isNotEmpty);
+      !stopping &&
+      (!_legacyCleanupDone ||
+          (cache != null &&
+              (_reclaimTrash || !_initialized || _tasks.isNotEmpty)));
 
   void _schedule(String key) {
     // Reinsert changed work behind pending pages; each key has one latest ticket.
@@ -104,7 +110,7 @@ class _IdleLibraryWork {
 
   Future<bool> _step(bool Function() stillIdle) async {
     final target = cache;
-    if (target == null || stopping || repo._closed) return false;
+    if (stopping || repo._closed) return false;
     final revision = repo._catalogRevision, epoch = repo._foregroundEpoch;
     bool active() =>
         !stopping &&
@@ -114,6 +120,11 @@ class _IdleLibraryWork {
         repo._catalogRevision == revision &&
         stillIdle();
     if (!active()) return hasWork;
+    if (!_legacyCleanupDone) {
+      await _removeLegacyRecords(active);
+      if (!_legacyCleanupDone || !active()) return hasWork;
+    }
+    if (target == null) return false;
     if (_reclaimTrash) {
       try {
         final complete = await blocks!.reclaimTrashStep(shouldContinue: active);
@@ -189,6 +200,39 @@ class _IdleLibraryWork {
     }
     if (active() && _tasks[key] == ticket) _tasks.remove(key);
     return hasWork;
+  }
+
+  // This retired namespace contains only sync custody, heads and receipts.
+  // Local snapshots, media and page blocks live under different namespaces.
+  // Delete references in bounded commits; never read or copy their payloads.
+  Future<void> _removeLegacyRecords(bool Function() active) async {
+    try {
+      await repo._serialized(() async {
+        if (!active()) return;
+        final keys = _legacyKeys ??= (await repo.store.keys())
+            .where((key) => key.startsWith('sync/'))
+            .toList();
+        if (!active()) return;
+        if (keys.isEmpty) {
+          _legacyCleanupDone = true;
+          return;
+        }
+        final count = keys.length.clamp(0, _legacyCleanupBatchSize);
+        final batch = keys.take(count).toSet();
+        final pages = blocks;
+        if (pages == null) {
+          await repo._commit({}, deletes: batch);
+        } else {
+          await pages.removeLegacySyncBatch(batch, last: count == keys.length);
+        }
+        keys.removeRange(0, count);
+        _legacyCleanupDone = keys.isEmpty;
+      });
+    } catch (_) {
+      // Retry on the next open; a cleanup failure cannot block local editing.
+      _legacyCleanupDone = true;
+      repo.recoveryWarning = '旧同步记录清理未完成，下次打开笔记库时重试。';
+    }
   }
 
   Future<Uint8List> exportBackup({

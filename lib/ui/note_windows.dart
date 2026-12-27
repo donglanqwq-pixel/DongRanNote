@@ -6,9 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../data/library_repository.dart';
-import '../data/note_sync_editor_guard.dart';
+import '../data/notebook_editor_guard.dart';
 
-/// The implicit view and each extra HWND share the repository and sync owner
+/// The implicit view and each extra HWND share the repository owner
 /// above this anchor. A view owns only its navigation and editor state.
 class NoteWindows extends StatefulWidget {
   const NoteWindows({super.key, required this.child, required this.editorApp});
@@ -52,7 +52,7 @@ class NoteWindows extends StatefulWidget {
           id,
     };
     if (ids.isEmpty) return action();
-    final guard = NoteSyncEditorGuard.forRepository(repository);
+    final guard = NotebookEditorGuard.forRepository(repository);
     return guard.withSavedEditors(ids, () async {
       guard.beforePublish(ids);
       return await action();

@@ -18,11 +18,9 @@ String _deviceContext(
   NoteSyncController controller,
   NoteSyncDevice device,
   DateTime? time, {
-  bool removed = false,
   bool seconds = false,
 }) => [
   if (controller.platformFor(device).isNotEmpty) controller.platformFor(device),
-  if (removed) '本地移除',
   if (time != null) _recentConnection(time, seconds: seconds),
 ].join(' · ');
 
@@ -86,21 +84,11 @@ class _AccountSectionState extends State<_AccountSection> {
       entry.current ||
       entry.device.installationId == widget.controller.installationId;
 
-  bool _isRemoved(NoteAppAuthorization entry) => widget
-      .controller
-      .removedDevices
-      .any((device) => device.route == entry.device.route);
-
   // Compare exactly what the user can see, excluding the local installation.
   String _visibleIdentity(NoteAppAuthorization entry, {bool seconds = false}) =>
       [
         widget.controller.labelFor(entry.device),
-        _deviceContext(
-          widget.controller,
-          entry.device,
-          null,
-          removed: _isRemoved(entry),
-        ),
+        _deviceContext(widget.controller, entry.device, null),
         if (!entry.canRevoke) '需先转交管理权',
         if (entry.lastActiveAt != null)
           _recentConnection(entry.lastActiveAt!, seconds: seconds),
@@ -132,19 +120,12 @@ class _AccountSectionState extends State<_AccountSection> {
   ) async {
     final controller = widget.controller;
     final device = entry.device;
-    final pending = controller.pendingTargets
-        .where((row) => row.target.route == device.route)
-        .firstOrNull;
-    final count = pending?.queuedBatchIds.length ?? 0;
-    final removed = controller.removedDevices.any(
-      (d) => d.route == device.route,
-    );
     if (_isAmbiguous(account, entry)) {
       final choice = await showNoteDialog<String>(
         context: context,
         builder: (dialogContext) => NoteDialog(
           title: '这些授权暂时无法区分',
-          content: const Text('在要保留的设备上打开同步页，再回来刷新。'),
+          content: const Text('在要保留的设备上打开“发送到设备”页，再回来刷新。'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext),
@@ -177,12 +158,9 @@ class _AccountSectionState extends State<_AccountSection> {
           controller,
           device,
           entry.lastActiveAt,
-          removed: removed,
           seconds: _needsSeconds(account, entry),
         ),
         '仅此安装退出冬冉 Note，保留笔记，不影响其他应用。',
-        if (!removed || count > 0)
-          '本机同时移除该设备并撤回写入${count > 0 ? '，取消 $count 项待发' : ''}。',
       ].where((line) => line.isNotEmpty).join('\n'),
       action: '撤销',
       destructive: true,
@@ -197,7 +175,7 @@ class _AccountSectionState extends State<_AccountSection> {
       _error = null;
     });
     try {
-      await controller.revokeAppAuthorization(account, entry, pending: pending);
+      await controller.revokeAppAuthorization(account, entry);
       if (!mounted) return;
       // A failed follow-up read cannot bring back a successful revocation.
       _account = NoteSyncAccount(
@@ -218,9 +196,6 @@ class _AccountSectionState extends State<_AccountSection> {
   Widget _installation(NoteSyncAccount account, NoteAppAuthorization entry) {
     final device = entry.device;
     final controller = widget.controller;
-    final removed = controller.removedDevices.any(
-      (d) => d.route == device.route,
-    );
     final current =
         entry.current || device.installationId == controller.installationId;
     final style = Theme.of(context).textTheme.bodyMedium;
@@ -250,7 +225,6 @@ class _AccountSectionState extends State<_AccountSection> {
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
                     if (platform.isNotEmpty) Text(platform, style: muted),
-                    if (removed) Text('本地移除', style: muted),
                   ],
                 ),
                 if (!current && entry.lastActiveAt != null)

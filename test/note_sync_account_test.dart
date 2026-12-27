@@ -90,7 +90,7 @@ void main() {
       await profiles.markKeyPrepared(missing);
       for (var attempt = 0; attempt < 2; attempt++) {
         await expectLater(controller.initialize(), throwsStateError);
-        expect(controller.failure, contains('未找到本机原有的同步密钥'));
+        expect(controller.failure, contains('未找到本机原有的设备密钥'));
         expect(controller.canExitSync, isTrue);
         expect(NoteSyncProfileStore.forProvider(repo.store).directory.path,
             profiles.directory.path);

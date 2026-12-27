@@ -7,18 +7,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
-import 'package:lightweight_notes/platform/note_sync_controller.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/card_menu.dart';
-import 'package:lightweight_notes/ui/library_screen.dart';
-import 'package:lightweight_notes/ui/note_screenshot.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
-import 'package:lightweight_notes/ui/toolbar_connected_glass.dart';
 import 'package:lightweight_notes/ui/toolbar_popover.dart';
 import 'package:lightweight_notes/ui/settings_screen.dart';
 
 import 'card_menu_test.dart' show geometry;
-import 'note_sync_dialog_test.dart' show FakeSyncController;
 import 'support/font_fixtures.dart';
 
 Future<void> _fonts(WidgetTester tester) async {
@@ -167,126 +162,7 @@ void main() {
         await repo.close();
       });
 
-      testWidgets('actual single editor sync menu $name', (tester) async {
-        tester.view.physicalSize = Size(width, 900);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(
-          top: 28,
-          bottom: 24,
-          left: 8,
-          right: 8,
-        );
-        tester.platformDispatcher.textScaleFactorTestValue = scale;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await _fonts(tester);
-        final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
-        await repo.createNotebook('单项菜单');
-        await repo.saveSettings({
-          'toolbarDock': brightness == Brightness.light ? 'left' : 'right',
-        });
-        final sync = FakeSyncController()
-          ..registered = true
-          ..pendingCount = 3;
-        final boundary = GlobalKey();
-        await tester.pumpWidget(
-          RepaintBoundary(
-            key: boundary,
-            child: NoteSyncScope(
-              controller: sync,
-              child: MaterialApp(
-                debugShowCheckedModeBanner: false,
-                theme: buildNoteTheme(brightness),
-                builder: (context, child) => NoteScreenshotHost(child: child!),
-                home: LibraryScreen(repository: repo),
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('单项菜单'));
-        await tester.pumpAndSettle();
-        final source = find.byTooltip('同步状态');
-        void checkAdjacentGlyphs() {
-          final glass = tester.widget<ConnectedToolbarGlass>(
-            find.byType(ConnectedToolbarGlass),
-          );
-          final geometry = glass.geometry()!;
-          final glyphs = [
-            find.descendant(
-              of: find.byTooltip('调笔'),
-              matching: find.byWidgetPredicate(
-                (widget) =>
-                    widget is Container &&
-                    widget.constraints?.maxWidth == 22 &&
-                    widget.constraints?.maxHeight == 22,
-              ),
-            ),
-            find.descendant(
-              of: find.byTooltip('更多工具'),
-              matching: find.byType(Icon),
-            ),
-          ];
-          for (final glyph in glyphs) {
-            final bounds = tester
-                .getRect(glyph)
-                .shift(-geometry.globalOrigin)
-                .inflate(1);
-            final overlap = Path.combine(
-              PathOperation.intersect,
-              geometry.connectionPath(glass.horizontal),
-              Path()..addRect(bounds),
-            );
-            expect(
-              overlap.getBounds().isEmpty,
-              isTrue,
-              reason: 'connected menu leaves the adjacent glyph and its stroke clearance untouched',
-            );
-          }
-        }
 
-        await tester.longPress(source);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 80));
-        await _capture(tester, boundary, 'sync-$name-enter');
-        checkAdjacentGlyphs();
-        await tester.pumpAndSettle();
-        final glass = tester.widget<ConnectedToolbarGlass>(
-          find.byType(ConnectedToolbarGlass),
-        );
-        final g = glass.geometry()!;
-        expect(g.singleMenuItem, isTrue);
-        expect(glass.horizontal, isTrue);
-        expect(find.text('待发 3'), findsOneWidget);
-        expect(g.panel.center.dy, closeTo(g.anchor.dy, .01));
-        final x =
-            (g.anchor.dx +
-                (g.panel.center.dx > g.anchor.dx
-                    ? g.panel.left
-                    : g.panel.right)) /
-            2;
-        expect(
-          g.connectionPath(true).contains(Offset(x, g.panel.top + .5)),
-          isTrue,
-        );
-        expect(
-          g.connectionPath(true).contains(Offset(x, g.panel.bottom - .5)),
-          isTrue,
-        );
-        await _capture(tester, boundary, 'sync-$name-open');
-        checkAdjacentGlyphs();
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-        await _capture(tester, boundary, 'sync-$name-exit');
-        checkAdjacentGlyphs();
-        await tester.pumpAndSettle();
-        expect(find.text('待发 3'), findsNothing);
-        expect(find.byType(ConnectedToolbarGlass), findsNothing);
-        await tester.pumpWidget(const SizedBox());
-        await repo.close();
-        sync.dispose();
-      });
     }
   }
 

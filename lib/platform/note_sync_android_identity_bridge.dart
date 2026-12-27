@@ -25,7 +25,7 @@ class NoteSyncAndroidIdentityBridge {
   Future<void>? _closing;
   int? _engineOwnerScope;
   int get engineOwnerScope =>
-      _engineOwnerScope ?? (throw StateError('Android 同步中心尚未绑定 engine 资源作用域'));
+      _engineOwnerScope ?? (throw StateError('Android 账号中心尚未绑定 engine 资源作用域'));
 
   Future<String?> deviceName() async {
     _live();
@@ -33,7 +33,7 @@ class NoteSyncAndroidIdentityBridge {
   }
 
   void _live() {
-    if (_closed || _closing != null) throw StateError('Android 同步身份正在关闭');
+    if (_closed || _closing != null) throw StateError('Android 设备身份正在关闭');
   }
 
   Future<Map<String, dynamic>> _map(
@@ -42,14 +42,14 @@ class NoteSyncAndroidIdentityBridge {
   ) async {
     _live();
     final value = await channel.invokeMapMethod<String, dynamic>(method, args);
-    if (value == null) throw StateError('Android 同步桥未返回结果');
+    if (value == null) throw StateError('Android 发送桥未返回结果');
     return value;
   }
 
   Uint8List _bytes(Map<String, dynamic> value, String field) {
     final bytes = value[field];
     if (bytes is! Uint8List || bytes.isEmpty) {
-      throw StateError('Android 同步桥未返回有效公开身份');
+      throw StateError('Android 发送桥未返回有效公开身份');
     }
     return Uint8List.fromList(bytes);
   }
@@ -68,7 +68,7 @@ class NoteSyncAndroidIdentityBridge {
     });
     final instance = value['instanceId'];
     if (instance is! String || instance.isEmpty) {
-      throw StateError('Android 同步桥未返回有效中心身份');
+      throw StateError('Android 发送桥未返回有效中心身份');
     }
     return NativeCenterTrust(instance, _bytes(value, 'issuerPublicKeyPem'));
   }
@@ -84,7 +84,7 @@ class NoteSyncAndroidIdentityBridge {
             certificateNotAfterMs == null ||
             certificateNotBeforeMs < 0 ||
             certificateNotAfterMs <= certificateNotBeforeMs)) {
-      throw ArgumentError('新同步安装需要明确的证书有效期');
+      throw ArgumentError('新设备安装需要明确的证书有效期');
     }
     final value = await _map('openIdentity', {
       'installationId': installationId,
@@ -103,7 +103,7 @@ class NoteSyncAndroidIdentityBridge {
       'installationId': installationId,
     });
     final exists = result['exists'];
-    if (exists is! bool) throw StateError('Android 同步桥未返回安装身份状态');
+    if (exists is! bool) throw StateError('Android 发送桥未返回安装身份状态');
     return exists;
   }
 
@@ -125,14 +125,14 @@ class NoteSyncAndroidIdentityBridge {
     });
     final ticket = value['ticket'];
     if (ticket is! int || ticket <= 0) {
-      throw StateError('Android 同步桥未返回有效交接票据');
+      throw StateError('Android 发送桥未返回有效交接票据');
     }
     NativeCenterClient? center;
     try {
       try {
         final scope = value['engineOwnerScope'];
         if (scope is! int || scope <= 0) {
-          throw StateError('Android 同步桥未返回有效 engine 资源作用域');
+          throw StateError('Android 发送桥未返回有效 engine 资源作用域');
         }
         center = core.claimAndroidCenterTrust(ticket, engineOwnerScope: scope);
         _engineOwnerScope = scope;
@@ -189,7 +189,7 @@ class NoteSyncAndroidIdentityBridge {
         'local_unavailable' => '缺少关联入口，请打开任一已关联应用后重试',
         'local_denied' => '同机可信范围尚未允许此安装；请先在已关联应用中确认',
         'local_not_registered' => '可信应用尚未关联设备；请选择新设备或使用一次加入码',
-        'local_center_mismatch' => '关联应用的同步中心与本次配置不一致',
+        'local_center_mismatch' => '关联应用的账号中心与本次配置不一致',
         _ => '同机加入未完成，请重试或使用一次加入码',
       };
       throw StateError(message);
@@ -244,7 +244,7 @@ class NoteSyncAndroidIdentityBridge {
       'onlyIfDue': onlyIfDue,
     });
     final refreshed = value['refreshed'];
-    if (refreshed is! bool) throw StateError('Android 同步桥未返回续期结果');
+    if (refreshed is! bool) throw StateError('Android 发送桥未返回续期结果');
     return refreshed;
   }
 

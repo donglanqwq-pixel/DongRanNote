@@ -10,7 +10,6 @@ import 'common.dart';
 import 'file_delivery_actions.dart';
 import 'menu_motion.dart';
 import 'note_dialog_route.dart';
-import 'note_sync_status.dart';
 import 'note_menu.dart' show NoteGlassSurface;
 import 'region_selection_painter.dart';
 import 'toolbar_metrics.dart';
@@ -78,10 +77,7 @@ class _NoteScreenshotHostState extends State<NoteScreenshotHost> {
   @override
   Widget build(BuildContext context) => _ScreenshotScope(
     capture: capture,
-    child: NoteSyncStatusLayer(
-      hidden: _busy,
-      child: RepaintBoundary(key: boundary, child: widget.child),
-    ),
+    child: RepaintBoundary(key: boundary, child: widget.child),
   );
 }
 

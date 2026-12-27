@@ -1,7 +1,7 @@
 part of 'editor_screen.dart';
 
 /// Owns window-wide controls. Each keyed editor keeps its own document,
-/// input transactions, viewport, sync guard and autosave for its lifetime.
+/// input transactions, viewport, local update guard and autosave for its lifetime.
 class EditorWorkspace extends StatefulWidget {
   const EditorWorkspace({
     super.key,
@@ -289,7 +289,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
       }
       final id = choice.id;
       if (host != null && !host!.beginOpen(id)) return;
-      final reservation = NoteSyncEditorGuard.forRepository(repo)
+      final reservation = NotebookEditorGuard.forRepository(repo)
           .beginOpening(id);
       try {
         await reservation.ready;

@@ -968,7 +968,7 @@ struct DesktopBridge::Impl {
     ++closeGeneration;
     KillTimer(window, 812);
     const auto* message = drainingSync
-        ? L"笔记已保存。同步服务未能关闭，请重试退出。"
+        ? L"笔记已保存。文件发送服务未能关闭，请重试退出。"
         : timedOut ? L"保存仍在进行，请稍后重试退出。"
                    : L"保存未完成。请检查打开的笔记，保存后再退出。";
     SetWindowTextW(window, previousTitle.c_str());

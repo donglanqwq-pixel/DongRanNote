@@ -4,9 +4,10 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../data/idle_page_scope.dart';
 import '../data/library_repository.dart';
+import 'note_storage.dart';
 import 'close_guard.dart';
-import 'note_sync_controller.dart';
 
 /// Runs a single disposable cache task between quiet periods. Never adds a
 /// timer to an active stroke or starts work in a hidden/background window.
@@ -32,6 +33,12 @@ class _IdleLibraryMaintenanceState extends State<IdleLibraryMaintenance>
   bool foreground = true, running = false;
   int generation = 0;
   Duration lastInput = Duration.zero;
+  Duration storageCheckAfter = Duration.zero;
+
+  // Reuse an idle opportunity following normal activity. No polling timer.
+  bool get storageDue =>
+      elapsed.elapsed >= storageCheckAfter &&
+      canInspectNoteStorage(widget.repository);
 
   @override
   void initState() {
@@ -52,7 +59,7 @@ class _IdleLibraryMaintenanceState extends State<IdleLibraryMaintenance>
         held.isNotEmpty ||
         running ||
         timer != null ||
-        !widget.repository.hasIdleWork) {
+        (!widget.repository.hasIdleWork && !storageDue)) {
       return;
     }
     final remaining = quiet - (elapsed.elapsed - lastInput);
@@ -94,26 +101,28 @@ class _IdleLibraryMaintenanceState extends State<IdleLibraryMaintenance>
       _wake();
       return;
     }
-    // The cold publication and backup prewarm would otherwise decode the
-    // same pages concurrently. A queued transfer or offline peer is not work
-    // on the local library and must not prevent maintenance.
-    final sync = context.getInheritedWidgetOfExactType<NoteSyncScope>()?.notifier;
-    bool preparing() =>
-        sync != null &&
-        (sync.loading || (sync.preparingChanges && sync.failure == null));
-    if (appCloseGuards.hasPendingChanges ||
-        widget.repository.isSaving ||
-        preparing()) {
+    if (appCloseGuards.hasPendingChanges || widget.repository.isSaving) {
       lastInput = elapsed.elapsed;
       _wake();
       return;
     }
     final ticket = generation;
+    bool stillIdle() => mounted && foreground && generation == ticket;
     running = true;
     try {
-      await widget.repository.prepareIdleStep(
-        () => mounted && foreground && generation == ticket && !preparing(),
-      );
+      if (widget.repository.hasIdleWork) {
+        await widget.repository.prepareIdleStep(stillIdle);
+      } else if (storageDue) {
+        storageCheckAfter = elapsed.elapsed + const Duration(minutes: 5);
+        try {
+          await withIdlePagePriority(
+            () => cleanNoteStorage(widget.repository, automatic: true),
+            () => stillIdle() && !widget.repository.isSaving,
+          );
+        } on Exception {
+          // Maintenance is optional. The next quiet opportunity can retry.
+        }
+      }
     } finally {
       running = false;
       _wake();
@@ -125,6 +134,7 @@ class _IdleLibraryMaintenanceState extends State<IdleLibraryMaintenance>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.repository == widget.repository) return;
     generation++;
+    storageCheckAfter = Duration.zero;
     oldWidget.repository.removeListener(_wake);
     widget.repository.addListener(_wake);
     _activity();

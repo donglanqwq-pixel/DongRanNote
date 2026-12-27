@@ -26,27 +26,37 @@ class NoteFileOutbox {
         plan.service != 'fileTransfer') {
       throw const FormatException('普通文件发送参数无效');
     }
-    await stagingDirectory.create(recursive: true);
     final source = File('${stagingDirectory.path}/${newId('export-stage')}');
     var canRelease = true;
+    // This runs on the store isolate, never Flutter's UI isolate. Keep a
+    // short export in one turn instead of queuing each file operation behind
+    // another listener or publication. Large documents still yield during I/O.
+    final small = bytes.length <= 128 * 1024;
     try {
-      await source.writeAsBytes(bytes, flush: true);
+      if (small) {
+        stagingDirectory.createSync(recursive: true);
+        source.writeAsBytesSync(bytes, flush: true);
+      } else {
+        await stagingDirectory.create(recursive: true);
+        await source.writeAsBytes(bytes, flush: true);
+      }
+      void enqueue() => store.submitFiles(
+        requestId: requestId,
+        files: [
+          NativeFileSource(
+            fileId: 'export',
+            displayName: filename,
+            mediaType: mimeType,
+            absolutePath: source.absolute.path,
+            byteLength: bytes.length,
+          ),
+        ],
+        plan: plan,
+        expectedSequence: store.fileSequence,
+      );
       canRelease = false;
       try {
-        store.submitFiles(
-          requestId: requestId,
-          files: [
-            NativeFileSource(
-              fileId: 'export',
-              displayName: filename,
-              mediaType: mimeType,
-              absolutePath: source.absolute.path,
-              byteLength: bytes.length,
-            ),
-          ],
-          plan: plan,
-          expectedSequence: store.fileSequence,
-        );
+        enqueue();
         canRelease = true;
         return true;
       } on GlobalSendNativeException catch (error) {
@@ -67,7 +77,18 @@ class NoteFileOutbox {
         }
       }
     } finally {
-      if (canRelease && await source.exists()) await source.delete();
+      if (canRelease) {
+        try {
+          if (small) {
+            source.deleteSync();
+          } else {
+            await source.delete();
+          }
+        } on FileSystemException {
+          // A staging cleanup error must not suppress a durable admission
+          // or replace the original file error.
+        }
+      }
     }
   }
 }
@@ -117,8 +138,18 @@ List<Map<String, dynamic>> noteFileTransferSnapshots(
   NoteSyncOutboundIndex? index,
 }) {
   final active = <Map<String, dynamic>>[], completed = <Map<String, dynamic>>[];
-  for (final original in (index ?? NoteSyncOutboundIndex(store)).all) {
+  for (final original in (index ?? NoteSyncOutboundIndex(store)).all.reversed) {
     if (!original.batchId.startsWith('note-export_')) continue;
+    // Recovery metadata can rule out old terminal rows, but cannot prove a
+    // file was saved. Keep reading every potentially active original request.
+    if (completed.length == 20 &&
+        original.targets.isNotEmpty &&
+        original.targets.every(
+          (target) =>
+              target.cancelled || target.stage == NativeBatchStage.applied,
+        )) {
+      continue;
+    }
     final value = noteFileTransferSnapshot(
       store,
       original.batchId,
@@ -128,10 +159,9 @@ List<Map<String, dynamic>> noteFileTransferSnapshots(
     if (value == null) continue;
     if (value['stage'] == 'queued' || value['stage'] == 'received') {
       active.add(value);
-    } else {
+    } else if (completed.length < 20) {
       completed.add(value);
-      if (completed.length > 20) completed.removeAt(0);
     }
   }
-  return [...active.reversed, ...completed.reversed];
+  return [...active, ...completed];
 }

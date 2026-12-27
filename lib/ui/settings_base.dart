@@ -18,6 +18,8 @@ import '../core/editor_controller.dart';
 import '../data/library_repository.dart';
 import '../platform/pencil_bridge.dart';
 import '../platform/note_sync_controller.dart';
+import '../platform/note_storage.dart';
+import 'note_storage_dialog.dart';
 import 'note_sync_panel.dart';
 import 'note_windows.dart';
 import '../platform/close_guard.dart';
@@ -402,14 +404,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (closeAfterRestore && mounted) await _close();
   }
 
-  Widget section(String title, List<Widget> children) => Padding(
-    padding: const EdgeInsets.only(bottom: 22),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        PreferenceHeading(title),
-        Semantics(container: true, child: PreferenceGroup(children: children)),
-      ],
+  Widget section(
+    String title,
+    List<Widget> Function() buildChildren,
+  ) => Builder(
+    // Keep the existing ListView's lazy mounting boundary around each group.
+    builder: (_) => Padding(
+      padding: const EdgeInsets.only(bottom: 22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PreferenceHeading(title),
+          Semantics(
+            container: true,
+            child: PreferenceGroup(children: buildChildren()),
+          ),
+        ],
+      ),
     ),
   );
 
@@ -441,18 +452,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget brushToggle(String title, String key) {
+  Map<String, dynamic> _brushResponseValues() {
     final current = Map<String, dynamic>.from(
       settings['currentBrush'] as Map? ?? const {},
     );
     current.addAll(_pendingBrushResponse);
-    final values = BrushPreset.fromJson(current).toJson();
-    return SwitchListTile(
-      title: Text(title),
-      value: values[key] == true,
-      onChanged: (value) => _changeBrushResponse(key, value),
-    );
+    return BrushPreset.fromJson(current).toJson();
   }
+
+  Widget brushToggle(String title, String key, Map<String, dynamic> values) =>
+      SwitchListTile(
+        title: Text(title),
+        value: values[key] == true,
+        onChanged: (value) => _changeBrushResponse(key, value),
+      );
 
   EdgeInsets _listPadding(BuildContext context) {
     if (!widget.fromLibrary) {
@@ -538,377 +551,410 @@ class _SettingsScreenState extends State<SettingsScreen> {
               final sideSpace = constraints.maxWidth > settingsContentMaxWidth
                   ? (constraints.maxWidth - settingsContentMaxWidth) / 2
                   : 0.0;
+              late final brushValues = _brushResponseValues();
               return ListView(
+                scrollCacheExtent: const ScrollCacheExtent.pixels(0),
                 padding:
                     _listPadding(context) +
                     EdgeInsets.symmetric(horizontal: sideSpace),
                 children: [
-                  section('输入与手势', [
-                    toggle(
-                      '双指轻点撤销',
-                      'twoFingerUndo',
-                      true,
-                      subtitle: '拖动、捏合和旋转不会触发轻点操作',
-                    ),
-                    toggle('三指轻点重做', 'threeFingerRedo', true),
-                    SwitchListTile(
-                      title: const Text('Pencil 双敲临时橡皮'),
-                      value: settings['pencilDoubleTap'] as bool? ?? true,
-                      subtitle: Text(
-                        capabilities.doubleTap
-                            ? '擦完一笔，自动回到原工具'
-                            : capabilities.reason ==
-                                  'system_preference_is_not_eraser'
-                            ? '在系统设置将双敲设为“切换橡皮擦”'
-                            : '当前无法使用 Pencil 双敲',
+                  section(
+                    '输入与手势',
+                    () => [
+                      toggle(
+                        '双指轻点撤销',
+                        'twoFingerUndo',
+                        true,
+                        subtitle: '拖动、捏合和旋转不会触发轻点操作',
                       ),
-                      onChanged: capabilities.doubleTap
-                          ? (v) => guarded(
-                              context,
-                              () => set('pencilDoubleTap', v),
-                            )
-                          : null,
-                    ),
-                    toggle(
-                      '涂擦放大',
-                      'adaptiveEraser',
-                      featureDefaults['adaptiveEraser']!,
-                      subtitle: '实验功能：手指或Pencil快速往返时临时扩大橡皮',
-                    ),
-                    NotePresence(
-                      visible: featureEnabled(settings, 'adaptiveEraser'),
-                      axis: Axis.vertical,
-                      child: SettingChoice<double>(
-                        label: '最大放大倍率',
-                        currentValue: eraserMaxMultiplier(settings),
-                        valueLabel: _multiplierLabel(
-                          eraserMaxMultiplier(settings),
+                      toggle('三指轻点重做', 'threeFingerRedo', true),
+                      SwitchListTile(
+                        title: const Text('Pencil 双敲临时橡皮'),
+                        value: settings['pencilDoubleTap'] as bool? ?? true,
+                        subtitle: Text(
+                          capabilities.doubleTap
+                              ? '擦完一笔，自动回到原工具'
+                              : capabilities.reason ==
+                                    'system_preference_is_not_eraser'
+                              ? '在系统设置将双敲设为“切换橡皮擦”'
+                              : '当前无法使用 Pencil 双敲',
                         ),
-                        itemBuilder: (_) => [
-                          for (final value in eraserMaxMultipliers)
-                            PopupMenuItem(
-                              value: value,
-                              child: Text(_multiplierLabel(value)),
-                            ),
-                        ],
-                        onSelected: (v) => guarded(
-                          context,
-                          () => set('eraserMaxMultiplier', v),
-                        ),
-                      ),
-                    ),
-                    toggle(
-                      '停留规整',
-                      'shapeAssist',
-                      true,
-                      subtitle: '手指或笔画完后停留片刻，自动规整',
-                    ),
-                    toggle(
-                      '对象移动辅助吸附',
-                      'objectSnap',
-                      true,
-                      subtitle: '靠近页面中心或网格时轻微吸附',
-                    ),
-                  ]),
-                  section('智能涂划删除', [
-                    toggle(
-                      '启用智能涂划（实验性）',
-                      'smartErase',
-                      featureDefaults['smartErase']!,
-                      subtitle: '仅删除未锁定笔迹，可撤销。',
-                    ),
-                    choice(
-                      '灵敏度',
-                      'scribbleSensitivity',
-                      defaultScribbleSensitivity.name,
-                      {
-                        'conservative': '保守',
-                        'standard': '普通',
-                        'sensitive': '灵敏',
-                      },
-                    ),
-                  ]),
-                  section('笔触响应', [
-                    brushToggle('压感', 'pressureEnabled'),
-                    brushToggle('速度变化', 'speedEnabled'),
-                    brushToggle('倾角与侧锋', 'tiltEnabled'),
-                    NotePresence(
-                      visible: _brushResponseFailed,
-                      axis: Axis.vertical,
-                      alignment: Alignment.topLeft,
-                      child: ListTile(
-                        title: const Text('笔触设置未保存'),
-                        trailing: TextButton(
-                          onPressed: _flushBrushResponse,
-                          child: const Text('重试'),
-                        ),
-                      ),
-                    ),
-                  ]),
-                  section('画布与外观', [
-                    UtilitySection(
-                      icon: LucideIcons.fileSliders,
-                      label: '默认纸张',
-                      expanded: _paperExpanded,
-                      onPressed: () =>
-                          setState(() => _paperExpanded = !_paperExpanded),
-                      child: PaperStyleControls(
-                        value: settings['defaultPaperStyle'] is Map
-                            ? PaperStyle.fromJson(
-                                Map<String, dynamic>.from(
-                                  settings['defaultPaperStyle'] as Map,
-                                ),
+                        onChanged: capabilities.doubleTap
+                            ? (v) => guarded(
+                                context,
+                                () => set('pencilDoubleTap', v),
                               )
-                            : PaperStyle(),
-                        onChanged: (style) async {
-                          final success = await guarded(context, () async {
-                            await repo.saveSettings({
-                              'defaultPaperStyle': style.toJson(),
-                            });
-                            return true;
-                          });
-                          if (mounted) setState(() {});
-                          return success == true;
+                            : null,
+                      ),
+                      toggle(
+                        '涂擦放大',
+                        'adaptiveEraser',
+                        featureDefaults['adaptiveEraser']!,
+                        subtitle: '实验功能：手指或Pencil快速往返时临时扩大橡皮',
+                      ),
+                      NotePresence(
+                        visible: featureEnabled(settings, 'adaptiveEraser'),
+                        axis: Axis.vertical,
+                        child: SettingChoice<double>(
+                          label: '最大放大倍率',
+                          currentValue: eraserMaxMultiplier(settings),
+                          valueLabel: _multiplierLabel(
+                            eraserMaxMultiplier(settings),
+                          ),
+                          itemBuilder: (_) => [
+                            for (final value in eraserMaxMultipliers)
+                              PopupMenuItem(
+                                value: value,
+                                child: Text(_multiplierLabel(value)),
+                              ),
+                          ],
+                          onSelected: (v) => guarded(
+                            context,
+                            () => set('eraserMaxMultiplier', v),
+                          ),
+                        ),
+                      ),
+                      toggle(
+                        '停留规整',
+                        'shapeAssist',
+                        true,
+                        subtitle: '手指或笔画完后停留片刻，自动规整',
+                      ),
+                      toggle(
+                        '对象移动辅助吸附',
+                        'objectSnap',
+                        true,
+                        subtitle: '靠近页面中心或网格时轻微吸附',
+                      ),
+                    ],
+                  ),
+                  section(
+                    '智能涂划删除',
+                    () => [
+                      toggle(
+                        '启用智能涂划（实验性）',
+                        'smartErase',
+                        featureDefaults['smartErase']!,
+                        subtitle: '仅删除未锁定笔迹，可撤销。',
+                      ),
+                      choice(
+                        '灵敏度',
+                        'scribbleSensitivity',
+                        defaultScribbleSensitivity.name,
+                        {
+                          'conservative': '保守',
+                          'standard': '普通',
+                          'sensitive': '灵敏',
                         },
                       ),
-                    ),
-                    ListTile(
-                      title: const Text('常用笔刷与工具栏固定'),
-                      subtitle: const Text('固定、重命名或删除已保存的笔刷预设'),
-                      trailing: const Icon(LucideIcons.chevronRightDir),
-                      onTap: () async {
-                        final result = await showBrushPresetsDialog(
-                          context,
-                          settings,
-                        );
-                        if (result != null && context.mounted) {
-                          await guarded(
+                    ],
+                  ),
+                  section(
+                    '笔触响应',
+                    () => [
+                      brushToggle('压感', 'pressureEnabled', brushValues),
+                      brushToggle('速度变化', 'speedEnabled', brushValues),
+                      brushToggle('倾角与侧锋', 'tiltEnabled', brushValues),
+                      NotePresence(
+                        visible: _brushResponseFailed,
+                        axis: Axis.vertical,
+                        alignment: Alignment.topLeft,
+                        child: ListTile(
+                          title: const Text('笔触设置未保存'),
+                          trailing: TextButton(
+                            onPressed: _flushBrushResponse,
+                            child: const Text('重试'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  section(
+                    '画布与外观',
+                    () => [
+                      UtilitySection(
+                        icon: LucideIcons.fileSliders,
+                        label: '默认纸张',
+                        expanded: _paperExpanded,
+                        onPressed: () =>
+                            setState(() => _paperExpanded = !_paperExpanded),
+                        child: PaperStyleControls(
+                          value: settings['defaultPaperStyle'] is Map
+                              ? PaperStyle.fromJson(
+                                  Map<String, dynamic>.from(
+                                    settings['defaultPaperStyle'] as Map,
+                                  ),
+                                )
+                              : PaperStyle(),
+                          onChanged: (style) async {
+                            final success = await guarded(context, () async {
+                              await repo.saveSettings({
+                                'defaultPaperStyle': style.toJson(),
+                              });
+                              return true;
+                            });
+                            if (mounted) setState(() {});
+                            return success == true;
+                          },
+                        ),
+                      ),
+                      ListTile(
+                        title: const Text('常用笔刷与工具栏固定'),
+                        subtitle: const Text('固定、重命名或删除已保存的笔刷预设'),
+                        trailing: const Icon(LucideIcons.chevronRightDir),
+                        onTap: () async {
+                          final result = await showBrushPresetsDialog(
                             context,
-                            () => repo.saveSettings(result),
+                            settings,
                           );
-                        }
-                      },
-                    ),
-                    toggle('旋转角度吸附', 'angleSnap', true),
-                    SettingChoice<int>(
-                      label: '吸附角度步长',
-                      currentValue: settings['snapStep'] as int? ?? 15,
-                      valueLabel: '${settings['snapStep'] as int? ?? 15}°',
-                      itemBuilder: (_) => [
-                        for (final n in [15, 30, 45, 90])
-                          PopupMenuItem(value: n, child: Text('$n°')),
-                      ],
-                      onSelected: (v) =>
-                          guarded(context, () => set('snapStep', v)),
-                    ),
-                    toggle('紧凑工具栏', 'compactToolbar', true),
-                    choice('浮动工具栏停靠', 'toolbarDock', 'top', {
-                      'top': '顶部',
-                      'bottom': '底部',
-                      'left': '左侧',
-                      'right': '右侧',
-                    }),
-                    toggle(
-                      '左手布局',
-                      'leftHanded',
-                      false,
-                      subtitle: '翻转工具排列与页面导航位置',
-                    ),
-                    choice('外观', 'theme', 'system', {
-                      'system': '跟随系统',
-                      'light': '浅色',
-                      'dark': '深色',
-                    }),
-                    LibraryBackgroundSetting(
-                      repository: repo,
-                      enabled: !busy,
-                      onBusyChanged: _setBusy,
-                    ),
-                    EditorWindowBackgroundSetting(
-                      repository: repo,
-                      enabled: !busy,
-                      onBusyChanged: _setBusy,
-                    ),
-                  ]),
+                          if (result != null && context.mounted) {
+                            await guarded(
+                              context,
+                              () => repo.saveSettings(result),
+                            );
+                          }
+                        },
+                      ),
+                      toggle('旋转角度吸附', 'angleSnap', true),
+                      SettingChoice<int>(
+                        label: '吸附角度步长',
+                        currentValue: settings['snapStep'] as int? ?? 15,
+                        valueLabel: '${settings['snapStep'] as int? ?? 15}°',
+                        itemBuilder: (_) => [
+                          for (final n in [15, 30, 45, 90])
+                            PopupMenuItem(value: n, child: Text('$n°')),
+                        ],
+                        onSelected: (v) =>
+                            guarded(context, () => set('snapStep', v)),
+                      ),
+                      toggle('紧凑工具栏', 'compactToolbar', true),
+                      choice('浮动工具栏停靠', 'toolbarDock', 'top', {
+                        'top': '顶部',
+                        'bottom': '底部',
+                        'left': '左侧',
+                        'right': '右侧',
+                      }),
+                      toggle(
+                        '左手布局',
+                        'leftHanded',
+                        false,
+                        subtitle: '翻转工具排列与页面导航位置',
+                      ),
+                      choice('外观', 'theme', 'system', {
+                        'system': '跟随系统',
+                        'light': '浅色',
+                        'dark': '深色',
+                      }),
+                      LibraryBackgroundSetting(
+                        repository: repo,
+                        enabled: !busy,
+                        onBusyChanged: _setBusy,
+                      ),
+                      EditorWindowBackgroundSetting(
+                        repository: repo,
+                        enabled: !busy,
+                        onBusyChanged: _setBusy,
+                      ),
+                    ],
+                  ),
                   Builder(
                     builder: (context) {
                       final sync = NoteSyncScope.maybeOf(context);
                       if (sync == null || !sync.supported) {
                         return const SizedBox.shrink();
                       }
-                      return section('同步', [
-                        ListTile(
-                          key: const ValueKey('note-sync-open'),
-                          leading: const Icon(LucideIcons.refreshCw),
-                          title: const Text('资料库同步'),
-                          trailing: Text(noteSyncStatus(sync)),
-                          onTap: busy
-                              ? null
-                              : () => showNoteSyncPanel(
-                                  context,
-                                  sync,
-                                  repository: repo,
-                                ),
-                        ),
-                        if (!kIsWeb &&
-                            defaultTargetPlatform == TargetPlatform.android)
-                          toggle('使用移动数据自动同步', 'mobileDataAutoSync', false),
-                      ]);
+                      return section(
+                        '设备发送',
+                        () => [
+                          ListTile(
+                            key: const ValueKey('note-sync-open'),
+                            leading: const Icon(LucideIcons.send),
+                            title: const Text('发送到设备'),
+                            trailing: const Icon(LucideIcons.chevronRight),
+                            onTap: busy
+                                ? null
+                                : () => showNoteSyncPanel(
+                                    context,
+                                    sync,
+                                    repository: repo,
+                                  ),
+                          ),
+                        ],
+                      );
                     },
                   ),
-                  section('数据管理', [
-                    if (!widget.closeOnReplace)
-                      ListTile(
-                        leading: Icon(
-                          LucideIcons.brushCleaning,
-                          color: noteDestructiveButtonStyleFor(context)
-                              .foregroundColor!
-                              .resolve({if (busy) WidgetState.disabled}),
+                  section(
+                    '数据管理',
+                    () => [
+                      if (canInspectNoteStorage(repo))
+                        ListTile(
+                          key: const ValueKey('note-storage-open'),
+                          leading: const Icon(LucideIcons.hardDrive),
+                          title: const Text('存储明细'),
+                          trailing: const Icon(LucideIcons.chevronRightDir),
+                          onTap: busy
+                              ? null
+                              : () => showNoteStorageDialog(context, repo),
                         ),
-                        title: Text(
-                          '清理未使用资源',
-                          style: TextStyle(
+                      if (!widget.closeOnReplace)
+                        ListTile(
+                          leading: Icon(
+                            LucideIcons.brushCleaning,
                             color: noteDestructiveButtonStyleFor(context)
                                 .foregroundColor!
                                 .resolve({if (busy) WidgetState.disabled}),
                           ),
-                        ),
-                        subtitle: const Text('移除未被笔记、回收站或剪贴板引用的原始文件；保留恢复副本'),
-                        onTap: busy
-                            ? null
-                            : () async {
-                                if (!await confirmAction(
-                                      context,
-                                      '清理未使用资源？',
-                                      '仅清理没有笔记引用的资源。已保存笔记、回收站和上次恢复副本会保留。',
-                                      action: '清理',
-                                      destructive: true,
-                                    ) ||
-                                    !context.mounted) {
-                                  return;
-                                }
-                                _setBusy(true);
-                                final count = await guarded(
-                                  context,
-                                  () => repo.collectUnusedAssets(
-                                    retainedAssetIds: EditorController
-                                        .sharedClipboard
-                                        .objects
-                                        .map((o) => o.assetId)
-                                        .whereType<String>(),
-                                  ),
-                                );
-                                if (context.mounted) {
-                                  _setBusy(false);
-                                  if (count != null) {
-                                    showNotice(context, '已清理 $count 个未使用资源');
-                                  }
-                                }
-                              },
-                      ),
-                    ListTile(
-                      leading: const Icon(LucideIcons.archiveRestore),
-                      title: const Text('导出完整备份'),
-                      subtitle: const Text('所有笔记、回收站、文件夹、原始资源、笔刷预设与设置'),
-                      onTap: busy ? null : backup,
-                    ),
-                    ListTile(
-                      leading: const Icon(LucideIcons.rotateCcw),
-                      title: const Text('从备份恢复'),
-                      subtitle: const Text('先校验，再选择合并或替换'),
-                      onTap: busy ? null : restore,
-                    ),
-                    NotePresence(
-                      visible: repo.hasRecoveryBackup,
-                      axis: Axis.vertical,
-                      alignment: Alignment.topLeft,
-                      child: ListTile(
-                        leading: const Icon(LucideIcons.archiveRestore),
-                        title: const Text('恢复替换前的笔记库'),
-                        onTap: busy
-                            ? null
-                            : () async {
-                                if (await confirmAction(
-                                      context,
-                                      '恢复替换前的内容？',
-                                      '当前笔记库会切换到上次替换前保存的副本。',
-                                    ) &&
-                                    context.mounted) {
-                                  if (!await _flushBrushResponse() ||
-                                      !mounted) {
+                          title: Text(
+                            '清理未使用资源',
+                            style: TextStyle(
+                              color: noteDestructiveButtonStyleFor(context)
+                                  .foregroundColor!
+                                  .resolve({if (busy) WidgetState.disabled}),
+                            ),
+                          ),
+                          subtitle: const Text('移除未被笔记、回收站或剪贴板引用的原始文件；保留恢复副本'),
+                          onTap: busy
+                              ? null
+                              : () async {
+                                  if (!await confirmAction(
+                                        context,
+                                        '清理未使用资源？',
+                                        '仅清理没有笔记引用的资源。已保存笔记、回收站和上次恢复副本会保留。',
+                                        action: '清理',
+                                        destructive: true,
+                                      ) ||
+                                      !context.mounted) {
                                     return;
                                   }
                                   _setBusy(true);
-                                  var restored = false;
-                                  try {
-                                    if (widget.beforeLibraryOperation
-                                        case final prepare?) {
-                                      await prepare();
+                                  final count = await guarded(
+                                    context,
+                                    () => repo.collectUnusedAssets(
+                                      retainedAssetIds: EditorController
+                                          .sharedClipboard
+                                          .objects
+                                          .map((o) => o.assetId)
+                                          .whereType<String>(),
+                                    ),
+                                  );
+                                  if (context.mounted) {
+                                    _setBusy(false);
+                                    if (count != null) {
+                                      showNotice(context, '已清理 $count 个未使用资源');
                                     }
-                                    if (!mounted || !context.mounted) return;
-                                    await NoteWindows.withOtherEditors(
-                                      context,
-                                      repo,
-                                      repo.restorePreviousBackup,
-                                    );
-                                    EditorController.sharedClipboard.clear();
-                                    if (context.mounted) {
-                                      showNotice(context, '已恢复替换前的笔记库');
-                                      restored = true;
-                                    }
-                                  } catch (e) {
-                                    if (context.mounted) {
-                                      showNotice(context, '恢复失败：$e');
-                                    }
-                                  } finally {
-                                    if (mounted) _setBusy(false);
                                   }
-                                  if (restored &&
-                                      widget.closeOnReplace &&
-                                      mounted) {
-                                    await _close();
-                                  }
-                                }
-                              },
-                      ),
-                    ),
-                  ]),
-                  section('关于冬冉Note', [
-                    const ListTile(
-                      title: Text('冬冉Note · 0.4.2'),
-                      subtitle: Text(
-                        '支持 .dlnote 可编辑笔记与 .dlbackup 完整备份。\n核心编辑完全离线，设备同步按授权启用。',
-                      ),
-                    ),
-                    ListTile(
-                      title: const Text('开源许可'),
-                      trailing: const Icon(LucideIcons.chevronRightDir),
-                      onTap: () => showLicensePage(
-                        context: context,
-                        applicationName: '冬冉Note',
-                        applicationVersion: '0.4.2',
-                      ),
-                    ),
-                  ]),
-                  if (!kReleaseMode)
-                    section('开发者调试', [
-                      ListTile(
-                        leading: const Icon(LucideIcons.notebookPen),
-                        title: const Text('删除测试本'),
-                        subtitle: const Text('三列表格 · 手动标注'),
-                        onTap: () => showEraseDatasetDialog(context, repo),
-                      ),
-                      ListTile(
-                        leading: const Icon(LucideIcons.activity),
-                        title: const Text('触控调试'),
-                        subtitle: Text(
-                          settings['gestureAuditEnabled'] != false
-                              ? '记录中 · 仅本地内存'
-                              : '已关闭',
+                                },
                         ),
-                        onTap: () => showGestureAuditDialog(context, repo),
+                      ListTile(
+                        leading: const Icon(LucideIcons.archiveRestore),
+                        title: const Text('导出完整备份'),
+                        subtitle: const Text('所有笔记、回收站、文件夹、原始资源、笔刷预设与设置'),
+                        onTap: busy ? null : backup,
                       ),
-                    ]),
+                      ListTile(
+                        leading: const Icon(LucideIcons.rotateCcw),
+                        title: const Text('从备份恢复'),
+                        subtitle: const Text('先校验，再选择合并或替换'),
+                        onTap: busy ? null : restore,
+                      ),
+                      NotePresence(
+                        visible: repo.hasRecoveryBackup,
+                        axis: Axis.vertical,
+                        alignment: Alignment.topLeft,
+                        child: ListTile(
+                          leading: const Icon(LucideIcons.archiveRestore),
+                          title: const Text('恢复替换前的笔记库'),
+                          onTap: busy
+                              ? null
+                              : () async {
+                                  if (await confirmAction(
+                                        context,
+                                        '恢复替换前的内容？',
+                                        '当前笔记库会切换到上次替换前保存的副本。',
+                                      ) &&
+                                      context.mounted) {
+                                    if (!await _flushBrushResponse() ||
+                                        !mounted) {
+                                      return;
+                                    }
+                                    _setBusy(true);
+                                    var restored = false;
+                                    try {
+                                      if (widget.beforeLibraryOperation
+                                          case final prepare?) {
+                                        await prepare();
+                                      }
+                                      if (!mounted || !context.mounted) return;
+                                      await NoteWindows.withOtherEditors(
+                                        context,
+                                        repo,
+                                        repo.restorePreviousBackup,
+                                      );
+                                      EditorController.sharedClipboard.clear();
+                                      if (context.mounted) {
+                                        showNotice(context, '已恢复替换前的笔记库');
+                                        restored = true;
+                                      }
+                                    } catch (e) {
+                                      if (context.mounted) {
+                                        showNotice(context, '恢复失败：$e');
+                                      }
+                                    } finally {
+                                      if (mounted) _setBusy(false);
+                                    }
+                                    if (restored &&
+                                        widget.closeOnReplace &&
+                                        mounted) {
+                                      await _close();
+                                    }
+                                  }
+                                },
+                        ),
+                      ),
+                    ],
+                  ),
+                  section(
+                    '关于冬冉Note',
+                    () => [
+                      const ListTile(
+                        title: Text('冬冉Note · 0.4.2'),
+                        subtitle: Text(
+                          '支持 .dlnote 可编辑笔记与 .dlbackup 完整备份。\n笔记在本机保存，可主动发送截图和导出文件。',
+                        ),
+                      ),
+                      ListTile(
+                        title: const Text('开源许可'),
+                        trailing: const Icon(LucideIcons.chevronRightDir),
+                        onTap: () => showLicensePage(
+                          context: context,
+                          applicationName: '冬冉Note',
+                          applicationVersion: '0.4.2',
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (!kReleaseMode)
+                    section(
+                      '开发者调试',
+                      () => [
+                        ListTile(
+                          leading: const Icon(LucideIcons.notebookPen),
+                          title: const Text('删除测试本'),
+                          subtitle: const Text('三列表格 · 手动标注'),
+                          onTap: () => showEraseDatasetDialog(context, repo),
+                        ),
+                        ListTile(
+                          leading: const Icon(LucideIcons.activity),
+                          title: const Text('触控调试'),
+                          subtitle: Text(
+                            settings['gestureAuditEnabled'] != false
+                                ? '记录中 · 仅本地内存'
+                                : '已关闭',
+                          ),
+                          onTap: () => showGestureAuditDialog(context, repo),
+                        ),
+                      ],
+                    ),
                 ],
               );
             },

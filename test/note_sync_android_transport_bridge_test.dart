@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:lightweight_notes/data/note_sync_commit.dart';
 import 'package:lightweight_notes/platform/native_sync_sdk.dart';
+import 'package:lightweight_notes/platform/note_sync_android_attachments.dart';
 import 'package:lightweight_notes/platform/note_sync_android_transport_bridge.dart';
 
 void main() {
@@ -11,137 +11,15 @@ void main() {
   const channel = MethodChannel('lightweight_notes/sync_transport');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const work = (centerId: 9007199254740993, storeId: 9007199254740995);
+  const scope = <String, Object?>{
+    'spaceId': nativeFileInboxSpace,
+    'batchId': 'original-file',
+    'deviceId': 'device',
+    'applicationId': 'app',
+    'installationId': 'install',
+  };
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
-
-  test(
-    'default startup asks Android for a network with a map payload',
-    () async {
-      final bridge = NoteSyncAndroidTransportBridge();
-      var androidNetwork = 0;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        expect(call.method, 'mobileNetwork');
-        // Kotlin wraps all ordinary requests in NotesSyncTransportValues.
-        if (call.arguments is! Map) {
-          throw PlatformException(code: 'invalid_arguments');
-        }
-        expect(call.arguments, isEmpty);
-        return androidNetwork;
-      });
-
-      expect(bridge.mobile.updateNetwork(await bridge.mobileNetwork()), isTrue);
-      expect(bridge.mobile.allowDirect, isTrue);
-      androidNetwork = 0x100000001;
-      expect(bridge.mobile.updateNetwork(await bridge.mobileNetwork()), isTrue);
-      expect(bridge.mobile.allowDirect, isFalse);
-      expect(bridge.mobile.permittedNetwork, androidNetwork);
-      expect(bridge.mobile.window, NoteReceiveWindow.receipts);
-    },
-  );
-
-  test('cellular sync grants only the tapped queue and one receipt sweep', () {
-    final policy = NoteMobileSyncPolicy();
-    policy.updateNetwork(71);
-    expect(policy.allowDirect, isFalse);
-    expect(policy.allowRelayPoll, isFalse);
-    expect(policy.allowAttachment({'spaceId': nativeFileInboxSpace}), isTrue);
-    expect(
-      policy.allowAttachment({'spaceId': 'library', 'batchId': 'a'}),
-      isFalse,
-    );
-    policy.beginManual(['a']);
-    final round = policy.round;
-    expect(policy.allowDirect, isTrue);
-    expect(
-      policy.allowAttachment({'spaceId': 'library', 'batchId': 'a'}),
-      isTrue,
-    );
-    expect(policy.updateNetwork(71), isFalse);
-    expect(policy.window, NoteReceiveWindow.current);
-    expect(
-      policy.allowAttachment({'spaceId': 'library', 'batchId': 'b'}),
-      isFalse,
-    );
-    policy.finishPage(round, hasMore: true, needsProof: false);
-    expect(policy.allowRelayPoll, isTrue);
-    policy.gotPage(round, hasMore: false, transferStatus: 0);
-    policy.finishPage(round, hasMore: false, needsProof: true);
-    expect(policy.allowRelayPoll, isTrue);
-    policy.finishPage(round, hasMore: false, needsProof: true);
-    expect(policy.allowRelayPoll, isFalse);
-    policy.retainPending(['b']);
-    expect(policy.awaitingTap, isTrue);
-    policy.beginManual(['b']);
-    policy.finishPage(round, hasMore: false, needsProof: false);
-    expect(policy.allowRelayPoll, isTrue);
-    policy.updateNetwork(72);
-    expect(policy.allowDirect, isFalse);
-    expect(policy.allowRelayPoll, isFalse);
-    policy.updateNetwork(0);
-    expect(policy.allowDirect, isTrue);
-    policy.updateNetwork(72);
-    policy.updateNetwork(-1);
-    expect(policy.allowRelayPoll, isTrue);
-    expect(policy.window, NoteReceiveWindow.open);
-  });
-
-  test('shared receive window changes once per phase and retries BUSY without opening admission', () async {
-    final bridge = NoteSyncAndroidTransportBridge();
-    const work = (centerId: 41, storeId: 42);
-    final windows = <String>[];
-    var busy = true;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'receiveWindow');
-      final args = call.arguments as Map;
-      expect(args['storeId'], 42);
-      expect(args['centerId'], 41);
-      if (busy) {
-        busy = false;
-        throw PlatformException(
-          code: 'busy',
-          details: {'status': NativeCallStatus.busy.index},
-        );
-      }
-      windows.add(args['mode'] as String);
-      return null;
-    });
-    bridge.mobile.updateNetwork(12);
-    bridge.mobile.beginManual([]);
-    expect(await bridge.prepareReceiveWindow(work), isFalse);
-    expect(bridge.windowReady, isFalse);
-    final install = bridge.prepareReceiveWindow(work);
-    expect(await bridge.prepareReceiveWindow(work), isFalse);
-    expect(await install, isTrue);
-    final round = bridge.mobile.round;
-    bridge.mobile.finishPage(round, hasMore: true, needsProof: true);
-    expect(await bridge.prepareReceiveWindow(work), isTrue);
-    bridge.mobile.gotPage(
-      round,
-      hasMore: false,
-      transferStatus: NativeCallStatus.notReady.index,
-    );
-    bridge.mobile.finishPage(round, hasMore: false, needsProof: true);
-    expect(bridge.windowReady, isFalse);
-    expect(await bridge.serve(bindingId: 2, epoch: 'e', proofs: []), isNull);
-    expect(await bridge.prepareReceiveWindow(work), isTrue);
-    bridge.mobile.gotPage(round, hasMore: false, transferStatus: 0);
-    bridge.mobile.finishPage(round, hasMore: false, needsProof: true);
-    expect(bridge.mobile.allowRelayPoll, isTrue);
-    bridge.mobile.gotPage(
-      round,
-      hasMore: true,
-      transferStatus: NativeCallStatus.noContent.index,
-    );
-    bridge.mobile.finishPage(round, hasMore: true, needsProof: true);
-    expect(bridge.mobile.allowRelayPoll, isTrue);
-    bridge.mobile.finishPage(round, hasMore: false, needsProof: false);
-    expect(await bridge.prepareReceiveWindow(work), isTrue);
-    expect(bridge.mobile.allowRelayPoll, isFalse);
-    bridge.mobile.beginManual([]);
-    expect(await bridge.prepareReceiveWindow(work), isTrue);
-    bridge.mobile.updateNetwork(0);
-    expect(await bridge.prepareReceiveWindow(work), isTrue);
-    expect(windows, ['current', 'finish', 'receipts', 'current', 'open']);
-  });
 
   test(
     'borrows exact 64-bit work and preserves native dispatch decisions',
@@ -181,238 +59,88 @@ void main() {
     },
   );
 
-  test('file dispatch forwards exact request while sync is in flight without changing mode', () async {
-    const work = (centerId: 9007199254740993, storeId: 9007199254740995);
-    final sync = Completer<Map<String, Object>>();
+  test('single source binding has no control listener and preserves original request', () async {
     final calls = <MethodCall>[];
-    final wire = <String, Object>{
-      'attempted': true,
-      'transportStatus': 6,
-      'peerStatus': 12,
-      'directoryCacheStatus': 17,
-      'retryAfterMs': 321,
-      'waitingAuthorization': 2,
-      'waitingRecovery': 3,
-      'unplanned': 4,
-      'moreToScan': true,
-    };
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
-      if (call.method == 'pump') return sync.future;
-      expect(call.method, 'pumpFile');
-      return wire;
+      if (call.method == 'openBinding') {
+        return {'bindingId': 7, 'attachmentPort': 51882};
+      }
+      if (call.method == 'pumpFile') {
+        return {
+          'attempted': true,
+          'transportStatus': 0,
+          'peerStatus': 0,
+          'directoryCacheStatus': 0,
+          'retryAfterMs': 100,
+          'waitingAuthorization': 0,
+          'waitingRecovery': 0,
+          'unplanned': 0,
+          'moreToScan': false,
+        };
+      }
+      return null;
     });
     final bridge = NoteSyncAndroidTransportBridge();
-    bridge.mobile.updateNetwork(71);
-    bridge.mobile.beginManual(['original-sync']);
-    final round = bridge.mobile.round;
-    final pendingSync = bridge.pump(work, 'group', 53180);
-    final report = await bridge.pumpFile(work, 'group', 53180, 'original-file');
-    expect(sync.isCompleted, isFalse);
-    expect(calls.map((call) => call.method), ['pump', 'pumpFile']);
+    final binding = await bridge.openBinding(
+      work: work,
+      group: 'group',
+      address: '192.0.2.1',
+      attachmentPort: 0,
+    );
+    expect(binding.bindingId, 7);
+    expect(binding.attachmentPort, 51882);
+    expect((calls.single.arguments as Map).containsKey('controlPort'), isFalse);
+    final report = await bridge.pumpFile(
+      work,
+      'group',
+      binding.attachmentPort,
+      'original-file',
+    );
+    expect(report.retryAfterMs, 100);
     expect(calls.last.arguments, {
       'centerId': work.centerId,
       'storeId': work.storeId,
       'groupId': 'group',
-      'attachmentPort': 53180,
+      'attachmentPort': 51882,
       'requestId': 'original-file',
     });
-    expect(report.attempted, isTrue);
-    expect(report.transportStatus, 6);
-    expect(report.peerStatus, 12);
-    expect(report.directoryCacheStatus, 17);
-    expect(report.retryAfterMs, 321);
-    expect(report.waitingAuthorization, 2);
-    expect(report.waitingRecovery, 3);
-    expect(report.unplanned, 4);
-    expect(report.moreToScan, isTrue);
-    expect(bridge.mobile.round, round);
-    expect(bridge.mobile.allowsBatch('original-sync'), isTrue);
-    expect(bridge.mobile.window, NoteReceiveWindow.current);
-    sync.complete(wire);
-    await pendingSync;
+    await bridge.closeBinding(binding.bindingId);
+    expect(() => bridge.updateAttachmentScopes(7, [scope]), throwsStateError);
   });
 
   test(
-    'serve retains partial received work, download jobs and native error',
+    'attachment source rejects notebook grants and every incomplete target',
     () async {
-      messenger.setMockMethodCallHandler(
-        channel,
-        (call) async => {
-          'received': [
-            {'sourceReplicaId': 'source', 'batchId': 'original'},
-          ],
-          'lookups': [],
-          'jobs': [9007199254740993],
-          'error': {'status': 6, 'message': 'connection ended'},
-        },
-      );
-      final served = (await NoteSyncAndroidTransportBridge().serve(
-        bindingId: 7,
-        epoch: 'business-epoch',
-        proofs: [],
-      ))!;
-      expect(served['jobs'], [9007199254740993]);
-      expect((served['received'] as List).single['batchId'], 'original');
-      expect((served['error'] as Map)['status'], 6);
-    },
-  );
-
-  test('business keys use raw owned digest and actual receipt epoch', () {
-    final digest = Uint8List(32)..[31] = 255;
-    final key = NoteSyncCommitKey(
-      applicationId: 'app',
-      spaceId: 'library',
-      replicaId: 'local',
-      businessEpoch: 'actual-old-epoch',
-      sourceReplicaId: 'source',
-      batchId: 'original',
-      contentDigest: digest,
-    );
-    final wire = androidSyncCommitKey(key);
-    digest[31] = 0;
-    expect((wire['contentDigest'] as Uint8List)[31], 255);
-    final read = androidSyncReadCommitKey(wire);
-    expect(read.businessEpoch, 'actual-old-epoch');
-    expect(read.contentDigest[31], 255);
-  });
-
-  test(
-    'discovery uses the SDK actual source and copies packet bytes',
-    () async {
-      final bytes = Uint8List.fromList([1, 2, 3]);
-      messenger.setMockMethodCallHandler(
-        channel,
-        (_) async => {'actualSourceIp': '192.0.2.9', 'bytes': bytes},
-      );
-      final result = await NoteSyncAndroidTransportBridge().receiveDiscovery(2);
-      expect(result!.actualSourceIp, '192.0.2.9');
-      expect(result.bytes, [1, 2, 3]);
-    },
-  );
-
-  test(
-    'close rejects new work, awaits drain and retains a failed drain for retry',
-    () async {
-      final first = Completer<void>();
-      var drains = 0;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        expect(call.method, 'drain');
-        if (++drains == 1) {
-          await first.future;
-          throw PlatformException(code: 'busy');
-        }
+      var nativeCalls = 0;
+      messenger.setMockMethodCallHandler(channel, (_) async {
+        nativeCalls++;
         return null;
       });
-      final bridge = NoteSyncAndroidTransportBridge();
-      final closing = bridge.close();
-      expect(identical(closing, bridge.close()), isTrue);
-      await expectLater(bridge.openDiscovery(['192.0.2.1']), throwsStateError);
-      first.complete();
-      await expectLater(closing, throwsA(isA<PlatformException>()));
-      await bridge.close();
-      await bridge.close();
-      expect(drains, 2);
+      final sources = NoteAndroidAttachments(
+        NoteSyncAndroidTransportBridge(),
+        7,
+        (_) {},
+      );
+      for (final invalid in [
+        {...scope, 'spaceId': 'library'},
+        for (final field in [
+          'batchId',
+          'deviceId',
+          'applicationId',
+          'installationId',
+        ])
+          {...scope, field: ''},
+      ]) {
+        await expectLater(sources.update([invalid]), throwsArgumentError);
+      }
+      expect(nativeCalls, 0);
+      await sources.close();
     },
   );
 
   test(
-    'one native inbox across bindings and metadata waits only for native serve',
-    () async {
-      final native = Completer<Map>();
-      final business = Completer<void>();
-      final calls = <int>[];
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        expect(call.method, 'serve');
-        final id = (call.arguments as Map)['bindingId'] as int;
-        calls.add(id);
-        return id == 1 ? native.future : <String, dynamic>{};
-      });
-      final bridge = NoteSyncAndroidTransportBridge();
-      final first = bridge.serve(bindingId: 1, epoch: 'epoch', proofs: []);
-      final continuation = first.then((_) => business.future);
-      await Future<void>.delayed(Duration.zero);
-      final second = bridge.serve(bindingId: 2, epoch: 'epoch', proofs: []);
-      expect(await second, isNull);
-      var paused = false;
-      final pause = bridge.pauseReceives().then((_) => paused = true);
-      await Future<void>.delayed(Duration.zero);
-      expect(calls, [1]);
-      expect(paused, isFalse);
-      native.complete(<String, dynamic>{});
-      await pause;
-      expect(business.isCompleted, isFalse);
-      await bridge.withReceivesPaused(() async {
-        expect(calls, [1]);
-      });
-      expect(calls, [1]);
-      bridge.resumeReceives();
-      // An interface that just served cannot repeatedly steal the next turn.
-      expect(
-        await bridge.serve(bindingId: 1, epoch: 'epoch', proofs: []),
-        isNull,
-      );
-      await bridge.serve(bindingId: 2, epoch: 'epoch', proofs: []);
-      expect(calls, [1, 2]);
-      business.complete();
-      await continuation;
-    },
-  );
-
-  test(
-    'failed metadata releases admission and close rejects paused receives',
-    () async {
-      final methods = <String>[];
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        methods.add(call.method);
-        return call.method == 'serve' ? <String, dynamic>{} : null;
-      });
-      final bridge = NoteSyncAndroidTransportBridge();
-      await expectLater(
-        bridge.withReceivesPaused(() => throw StateError('metadata failed')),
-        throwsStateError,
-      );
-      await bridge.serve(bindingId: 1, epoch: 'epoch', proofs: []);
-      await bridge.pauseReceives();
-      expect(
-        await bridge.serve(bindingId: 2, epoch: 'epoch', proofs: []),
-        isNull,
-      );
-      await bridge.close();
-      await expectLater(
-        bridge.serve(bindingId: 2, epoch: 'epoch', proofs: []),
-        throwsStateError,
-      );
-      bridge.resumeReceives();
-      expect(methods, ['serve', 'drain']);
-    },
-  );
-
-  test(
-    'retiring a waiting binding releases the next interface without admission',
-    () async {
-      final calls = <int>[];
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        calls.add((call.arguments as Map)['bindingId'] as int);
-        return <String, dynamic>{};
-      });
-      final bridge = NoteSyncAndroidTransportBridge();
-      await bridge.pauseReceives();
-      expect(bridge.canReceiveBinding(1), isFalse);
-      expect(bridge.canReceiveBinding(2), isFalse);
-      bridge.retireReceiveBinding(1);
-      bridge.resumeReceives();
-      expect(
-        await bridge.serve(bindingId: 1, epoch: 'epoch', proofs: []),
-        isNull,
-      );
-      await bridge.serve(bindingId: 2, epoch: 'epoch', proofs: []);
-      expect(calls, [2]);
-    },
-  );
-
-  test(
-    'file scopes update independently of an accepting attachment listener',
+    'one file source revokes grants without waiting for an active download',
     () async {
       final listener = Completer<void>();
       final calls = <MethodCall>[];
@@ -421,64 +149,84 @@ void main() {
         if (call.method == 'serveAttachment') await listener.future;
         return null;
       });
-      final bridge = NoteSyncAndroidTransportBridge();
-      final file = <String, Object?>{
-        'spaceId': nativeFileInboxSpace,
-        'batchId': 'file',
-      };
-      final sync = <String, Object?>{'spaceId': 'library', 'batchId': 'sync'};
-      bridge.mobile.updateNetwork(71);
-      bridge.mobile.beginManual(['sync']);
-      final serving = bridge.serveAttachment(7, [file, sync]);
-      await bridge.updateFileScopes(7, [file, sync]);
-      await bridge.updateFileScopes(7, []);
-      await bridge.updateFileScopes(8, [file]);
-      expect(listener.isCompleted, isFalse);
-      expect((calls.first.arguments as Map)['allowed'], [sync]);
-      expect(
-        calls.skip(1).map((call) => call.method),
-        everyElement('updateFileScopes'),
+      final sources = NoteAndroidAttachments(
+        NoteSyncAndroidTransportBridge(),
+        7,
+        (e) => fail('$e'),
       );
-      expect(calls[1].arguments, {
-        'bindingId': 7,
-        'revision': 1,
-        'allowed': [file],
-      });
-      expect(calls[2].arguments, {
+      await sources.update([scope]);
+      await sources.update([]);
+      expect(calls.map((c) => c.method), [
+        'updateAttachmentScopes',
+        'serveAttachment',
+        'updateAttachmentScopes',
+      ]);
+      expect(calls[1].arguments, {'bindingId': 7});
+      expect(calls.last.arguments, {
         'bindingId': 7,
         'revision': 2,
         'allowed': [],
       });
-      expect(calls[3].arguments, {
-        'bindingId': 8,
-        'revision': 3,
-        'allowed': [file],
-      });
+      var closed = false;
+      final closing = sources.close().then((_) => closed = true);
+      expect(closed, isFalse);
       listener.complete();
-      await serving;
-      bridge.retireReceiveBinding(7);
-      expect(() => bridge.updateFileScopes(7, [file]), throwsStateError);
-      await bridge.close();
-      await expectLater(bridge.updateFileScopes(8, [file]), throwsStateError);
+      await closing;
+      expect(closed, isTrue);
+      expect(sources.failed, isFalse);
     },
   );
 
-  test(
-    'SDK error status stays a native failure rather than absent content',
-    () async {
-      messenger.setMockMethodCallHandler(channel, (_) async {
-        throw PlatformException(code: 'sdk_batch', details: {'status': 20});
-      });
-      await expectLater(
-        NoteSyncAndroidTransportBridge().closeDownload(7),
-        throwsA(
-          isA<GlobalSendNativeException>().having(
-            (e) => e.status,
-            'status',
-            20,
-          ),
-        ),
+  test('late scope reply cannot reactivate revoked files', () async {
+    final previous = Completer<void>();
+    var serves = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'serveAttachment') {
+        serves++;
+        return null;
+      }
+      if ((call.arguments as Map)['revision'] == 1) await previous.future;
+      return null;
+    });
+    final sources = NoteAndroidAttachments(
+      NoteSyncAndroidTransportBridge(),
+      7,
+      (e) => fail('$e'),
+    );
+    final adding = sources.update([scope]);
+    await sources.update([]);
+    previous.complete();
+    await adding;
+    await sources.close();
+    expect(serves, 0);
+  });
+
+  test('native failures retain status and closure waits for drain', () async {
+    final drain = Completer<void>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'drain') return drain.future;
+      throw PlatformException(
+        code: 'transport_failed',
+        details: {'status': 20},
       );
-    },
-  );
+    });
+    final bridge = NoteSyncAndroidTransportBridge();
+    await expectLater(
+      bridge.pump(work, 'group', 0),
+      throwsA(
+        isA<GlobalSendNativeException>().having((e) => e.status, 'status', 20),
+      ),
+    );
+    var closed = false;
+    final closing = bridge.close().then((_) => closed = true);
+    await expectLater(
+      bridge.pumpFile(work, 'group', 0, 'original-file'),
+      throwsStateError,
+    );
+    expect(closed, isFalse);
+    drain.complete();
+    await closing;
+    expect(closed, isTrue);
+    await bridge.close();
+  });
 }

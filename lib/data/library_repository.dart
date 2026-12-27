@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -20,15 +19,7 @@ import 'idle_page_scope.dart';
 import 'import_timeline.dart';
 import 'library_timeline.dart';
 import 'note_snapshots.dart';
-import 'note_sync_commit.dart';
-import 'note_sync_editor_guard.dart';
-import 'note_sync_revision.dart';
-import 'sync_bytes.dart';
-import 'folder_sync_revision.dart';
-import 'library_sync_message.dart';
-import 'note_sync_version.dart';
-import 'note_sync_message.dart';
-import 'note_sync_projection.dart';
+import 'notebook_editor_guard.dart';
 import 'notebook_opening.dart';
 import 'notebook_cover_raster.dart';
 import 'safe_archive.dart';
@@ -40,12 +31,6 @@ export 'notebook_opening.dart';
 export 'notebook_cover_raster.dart';
 
 part 'library_idle_maintenance.dart';
-part 'library_sync_source.dart';
-part 'library_sync_application.dart';
-part 'library_sync_merge.dart';
-part 'library_sync_revisions.dart';
-part 'library_folder_sync_revisions.dart';
-part 'library_sync_transactions.dart';
 
 extension on NotebookCatalogEntry {
   // The catalog has already validated the outline against every page ID.
@@ -155,17 +140,23 @@ class LibraryRepository extends ChangeNotifier {
   bool hasRecoveryBackup = false;
   bool _closed = false;
   int _restoreEpoch = 0;
-  int _syncEpochLeaseCount = 0;
-  Completer<void>? _syncEpochLeasesDrained;
-  final _syncRevisionDecodeCache = _SyncRevisionDecodeCache();
   int _catalogRevision = 0;
-  int _syncSourceRevision = 0;
   final Map<String, int> _noteRevisions = {};
   int _foregroundEpoch = 0, _foregroundWork = 0;
   late final _idle = _IdleLibraryWork(this);
   void _notifyIdleWork() => notifyListeners();
-  bool get supportsIdleMaintenance => _idle.cache != null;
+  bool get supportsIdleMaintenance =>
+      _idle.cache != null || !_idle._legacyCleanupDone;
   bool get hasIdleWork => !_closed && supportsIdleMaintenance && _idle.hasWork;
+
+  /// Manual cache cleanup must not immediately refill the cache from the
+  /// cold-open queue. Reads and subsequent edits can still request new packs.
+  void cancelCachePrefetch() {
+    _foregroundEpoch++;
+    _idle._initialized = true;
+    _idle._tasks.clear();
+  }
+
   Future<bool> prepareIdleStep(bool Function() stillIdle) {
     final epoch = _foregroundEpoch;
     return withIdlePagePriority(
@@ -186,13 +177,8 @@ class LibraryRepository extends ChangeNotifier {
   int get restoreEpoch => _restoreEpoch;
 
   /// Successful catalog publication, including saved note/folder changes.
-  /// Sync-only head/receipt writes and repository reads do not advance it.
   int get committedCatalogRevision => _catalogRevision;
 
-  /// Last catalog commit relevant to automatic publication. Opening a note
-  /// and saving device preferences do not change its outgoing projections.
-  /// Transactional guards still compare the full committedCatalogRevision.
-  int get syncSourceRevision => _syncSourceRevision;
   bool get hasUnsavedChanges => _unsavedNotebooks.isNotEmpty;
 
   List<Notebook> get notebooks => List.unmodifiable(_notebooks.values);
@@ -650,7 +636,6 @@ class LibraryRepository extends ChangeNotifier {
       throw const FormatException('本地库提交版本无效');
     }
     _catalogRevision = revision;
-    _syncSourceRevision = revision;
     final folders = (catalog['folders'] as List).map(
       (e) => NoteFolder.fromJson((e as Map).cast<String, dynamic>()),
     );
@@ -783,7 +768,9 @@ class LibraryRepository extends ChangeNotifier {
   static String _navigationKey(String id) => 'navigation/last-page/$id';
   static String _textDraftKey(String id) => 'navigation/text-drafts/$id';
 
-  Future<String?> _readRememberedNotebookPage(NotebookCatalogEntry entry) async {
+  Future<String?> _readRememberedNotebookPage(
+    NotebookCatalogEntry entry,
+  ) async {
     try {
       final bytes = await store.read(_navigationKey(entry.id));
       if (bytes == null) return null;
@@ -899,7 +886,11 @@ class LibraryRepository extends ChangeNotifier {
     _checkOpening(opening);
     final index = opening.entry.pageIds.indexOf(pageId);
     if (index < 0) throw ArgumentError('页面不存在');
-    final page = await _readCancellablePage(opening.entry, index, shouldContinue);
+    final page = await _readCancellablePage(
+      opening.entry,
+      index,
+      shouldContinue,
+    );
     if (page == null) return null;
     await _validateRead();
     _checkOpening(opening);
@@ -1099,7 +1090,7 @@ class LibraryRepository extends ChangeNotifier {
       final result = await task();
       lastSaved = DateTime.now().toUtc();
       return result;
-    } on NoteSyncEditorBusyException {
+    } on NotebookEditorBusyException {
       rethrow;
     } catch (error) {
       lastError = error.toString();
@@ -1143,7 +1134,6 @@ class LibraryRepository extends ChangeNotifier {
     Map<String, NotePage> pages = const {},
     String? protectNoteId,
     bool scheduleTrashReclamation = false,
-    bool localPreferencesOnly = false,
   }) async {
     final target = store;
     String? protected;
@@ -1172,7 +1162,6 @@ class LibraryRepository extends ChangeNotifier {
     }
     if (writes.containsKey('catalog')) {
       _catalogRevision++;
-      if (!localPreferencesOnly) _syncSourceRevision = _catalogRevision;
     }
     for (final key in {...writes.keys, ...deletes}) {
       if (key.startsWith('notebook/')) {
@@ -1544,9 +1533,7 @@ class LibraryRepository extends ChangeNotifier {
     if (!_entries.containsKey(id)) return;
     final next = Map<String, String>.of(_recent)
       ..[id] = DateTime.now().toUtc().toIso8601String();
-    await _commit({
-      'catalog': encodeJson(_catalog(recent: next)),
-    }, localPreferencesOnly: true);
+    await _commit({'catalog': encodeJson(_catalog(recent: next))});
     _recent = next;
   });
 
@@ -1559,11 +1546,9 @@ class LibraryRepository extends ChangeNotifier {
             note.favorite == value ? note : note.copyWith(favorite: value),
       );
 
-  Future<void> setPinned(String id, bool value) =>
-      _changeNotebookMetadata(
-        [id],
-        (note) => note.pinned == value ? note : note.copyWith(pinned: value),
-      );
+  Future<void> setPinned(String id, bool value) => _changeNotebookMetadata([
+    id,
+  ], (note) => note.pinned == value ? note : note.copyWith(pinned: value));
 
   Future<void> trashNotebooks(Iterable<String> ids) =>
       _changeTrash(ids, trash: true);
@@ -2032,9 +2017,7 @@ class LibraryRepository extends ChangeNotifier {
         throw const FormatException('笔记库背景资源不存在');
       }
       if (_samePreferenceValue(_settings, next)) return;
-      await _commit({
-        'catalog': encodeJson(_catalog(settings: next)),
-      }, localPreferencesOnly: true);
+      await _commit({'catalog': encodeJson(_catalog(settings: next))});
       _preferences.value = next;
     });
   }
@@ -2177,6 +2160,8 @@ class LibraryRepository extends ChangeNotifier {
   Future<Uint8List?> readAsset(String id) async {
     final asset = _assets[id];
     if (asset == null) return null;
+    final target = store;
+    if (target is PageBlockStore) return target.readAsset(asset);
     final bytes = await store.read('asset/$id');
     if (bytes == null ||
         bytes.length != asset.size ||
@@ -2228,21 +2213,19 @@ class LibraryRepository extends ChangeNotifier {
     final titles = sort == LibrarySort.title
         ? Map<NotebookCatalogEntry, String>.identity()
         : null;
-    final result = _entries.values
-        .where((n) {
-          if ((n.deletedAt != null) != trash ||
-              (!trash && kind != null && n.kind != kind) ||
-              (!allFolders && !permitted.contains(n.folderId)) ||
-              (favoritesOnly && !n.favorite)) {
-            return false;
-          }
-          if (titles == null && search.isEmpty) return true;
-          final title = n.title.toLowerCase();
-          if (search.isNotEmpty && !title.contains(search)) return false;
-          titles?[n] = title;
-          return true;
-        })
-        .toList();
+    final result = _entries.values.where((n) {
+      if ((n.deletedAt != null) != trash ||
+          (!trash && kind != null && n.kind != kind) ||
+          (!allFolders && !permitted.contains(n.folderId)) ||
+          (favoritesOnly && !n.favorite)) {
+        return false;
+      }
+      if (titles == null && search.isEmpty) return true;
+      final title = n.title.toLowerCase();
+      if (search.isNotEmpty && !title.contains(search)) return false;
+      titles?[n] = title;
+      return true;
+    }).toList();
     result.sort((a, b) {
       if (sort != LibrarySort.deleted && a.pinned != b.pinned) {
         return a.pinned ? -1 : 1;
@@ -2786,18 +2769,11 @@ class LibraryRepository extends ChangeNotifier {
     bool invalidateEditors = false,
     bool additive = false,
     String? protectNoteId,
-    Map<String, Uint8List> syncRecords = const {},
-    Set<String> syncDeletes = const {},
-    void Function()? beforePublish,
   }) async {
     final notes = {for (final note in next.notebooks) note.id: note};
-    if (invalidateEditors && _syncEpochLeaseCount != 0) {
-      await _syncEpochLeasesDrained!.future;
-    }
     final partial = additive || protectNoteId != null;
     final folders = {for (final folder in next.folders) folder.id: folder};
     final writes = <String, Uint8List>{
-      ...syncRecords,
       'catalog': encodeJson(
         _catalog(
           notes: partial ? {..._entries, ...notes} : notes,
@@ -2821,7 +2797,7 @@ class LibraryRepository extends ChangeNotifier {
     if (recoveryBackup != null) writes['recovery/backup'] = recoveryBackup;
     // A merge only appends freshly remapped notebooks/assets. Replacements
     // must still reconcile every logical record with the incoming archive.
-    final deletes = <String>{...syncDeletes};
+    final deletes = <String>{};
     if (protectNoteId != null) {
       final retained = notes[protectNoteId]!.pages.map((p) => p.id).toSet();
       for (final pageId in _entries[protectNoteId]!.pageIds) {
@@ -2846,13 +2822,6 @@ class LibraryRepository extends ChangeNotifier {
         (await store.keys()).where((key) => !expected.contains(key)),
       );
     }
-    if (invalidateEditors && await store.read(_syncEpochKey) != null) {
-      writes[_syncEpochKey] = encodeJson({
-        'version': 1,
-        'epoch': newId('sync-epoch'),
-      });
-    }
-    beforePublish?.call();
     final protected = await _commit(
       writes,
       pages: typedPages,
@@ -2951,7 +2920,6 @@ class LibraryRepository extends ChangeNotifier {
     await flush();
     await _idle.inFlight;
     _closed = true;
-    _syncRevisionDecodeCache.clear();
     final target = store;
     if (target is PageBlockStore) target.onPagePackInvalidated = null;
     await store.close();

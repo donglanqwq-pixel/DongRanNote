@@ -158,11 +158,7 @@ void main() {
         );
         mark('admitted');
         expect(admitted.stage, NoteFileDeliveryStage.queued);
-        expect(
-          sender.pendingCount,
-          0,
-          reason: 'Ordinary files are not library sync work',
-        );
+        expect(await File('${NoteSyncProfileStore.forProvider(repository.store).directory.path}/journal.sqlite').exists(), isFalse);
         expect((await ask('status'))['saved'], isEmpty);
         report['queuedIsNotSaved'] = true;
         print('file admission queued; draining original sender');
@@ -174,11 +170,11 @@ void main() {
         final sdkRoot = NoteSyncProfileStore.forProvider(repository.store)
             .directory
             .path;
-        final db = '$sdkRoot/journal.sqlite';
+        final db = '$sdkRoot/file-delivery-v1/journal.sqlite';
         final store = core.openBatchStore(
           NativeBatchOptions(
             databasePath: db,
-            privateAttachmentRoot: '$sdkRoot/attachments',
+            privateAttachmentRoot: '$sdkRoot/file-delivery-v1/attachments',
             applicationId: NoteSyncProfile.applicationId,
             spaceId: 'library',
             replicaId: status['replicaId'] as String,

@@ -29,7 +29,7 @@ import '../data/export_service.dart';
 import '../data/library_repository.dart';
 import '../data/media_service.dart';
 import '../data/note_search.dart';
-import '../data/note_sync_editor_guard.dart';
+import '../data/notebook_editor_guard.dart';
 import '../data/image_import.dart';
 import '../platform/native_files.dart';
 import '../platform/external_drop.dart';
@@ -38,7 +38,6 @@ import '../platform/browser_page_context_menu.dart';
 import '../platform/close_guard.dart';
 import 'common.dart';
 import 'note_menu.dart';
-import 'note_sync_status.dart';
 import 'note_sync_panel.dart';
 import '../platform/note_sync_controller.dart';
 import 'card_menu.dart';
@@ -131,18 +130,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
       _gridFooterHeight;
   late final MediaService media = MediaService(widget.repository);
   String mode = 'all', query = '';
-  bool _syncOpen = false;
-  void _openSync() {
+  bool _devicesOpen = false;
+  void _openDevices() {
     if (busy || _currentEditorOpen || _picking) return;
     _scaffold.currentState?.closeDrawer();
-    if (_syncOpen) return;
+    if (_devicesOpen) return;
     _noteDrags.cancel();
     _libraryFocus.requestFocus();
-    setState(() => _syncOpen = true);
+    setState(() => _devicesOpen = true);
   }
 
-  void _closeSync() {
-    if (_syncOpen) setState(() => _syncOpen = false);
+  void _closeDevices() {
+    if (_devicesOpen) setState(() => _devicesOpen = false);
   }
 
   String? folderId;
@@ -194,7 +193,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     enabled: () =>
         mounted &&
         !busy &&
-        !_syncOpen &&
+        !_devicesOpen &&
         mode != 'trash' &&
         !_currentEditorOpen &&
         (ModalRoute.of(context)?.isCurrent ?? false),
@@ -356,7 +355,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       mounted &&
       !_disposing &&
       !_selectionMode &&
-      !_syncOpen &&
+      !_devicesOpen &&
       !busy &&
       !_currentEditorOpen &&
       mode != 'trash' &&
@@ -616,10 +615,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
     MaterialPageRoute<void>? route;
     MediaService? openingMedia;
-    final syncOpening = NoteSyncEditorGuard.forRepository(repo)
+    final editorOpening = NotebookEditorGuard.forRepository(repo)
         .beginOpening(noteId);
     try {
-      await syncOpening.ready;
+      await editorOpening.ready;
       // Finish content transactions already in progress, especially a snapshot
       // restore, before choosing the notebook and its editor restore epoch.
       await repo.flush();
@@ -629,7 +628,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final entry = repo.catalogEntry(noteId);
       if (entry != null && entry.kind != NotebookKind.note) {
         _endOpening(request);
-        syncOpening.close();
+        editorOpening.close();
         await _useReusableContent(entry.kind);
         return;
       }
@@ -728,13 +727,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
       // initState registers the editor's save barrier in this frame. Keep the
       // reservation until that writer has taken ownership of the loaded note.
       await WidgetsBinding.instance.endOfFrame;
-      syncOpening.close();
+      editorOpening.close();
       await closed;
     } catch (error) {
       if (mounted && !_disposing) showNotice(context, '打开失败：$error');
     } finally {
       windows?.endOpen(noteId);
-      syncOpening.close();
+      editorOpening.close();
       openingMedia?.dispose();
       if (identical(_editorRoute, route)) _editorRoute = null;
       _endOpening(request);
@@ -1335,7 +1334,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void _setLocation(String next, {String? folder, String search = ''}) {
     if (!_picking) _noteDrags.cancel();
     setState(() {
-      _syncOpen = false;
+      _devicesOpen = false;
       mode = next;
       folderId = folder;
       _rememberLocationAncestors();
@@ -1402,7 +1401,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           matches != _searchMatches ||
           search != (mode, folderId, query) ||
           _currentEditorOpen ||
-          _syncOpen) {
+          _devicesOpen) {
         return;
       }
     }
@@ -1466,15 +1465,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
         textScaler.scale(14) + textScaler.scale(12) - 26,
       );
       final folder = folderId == null ? null : repo.folder(folderId!);
-      // At large type, keep the title and the folder count intact. The
-      // readout can use the next line of the header, never the note grid.
-      final titleSpace = textScaler.scale(22) * 4 + 8;
-      final stackStatus =
-          compact &&
-          (folder != null ||
-              mode == 'trash' ||
-              width - MediaQuery.paddingOf(context).horizontal <
-                  248 + titleSpace);
       final location = (mode, folderId);
       final title =
           folder?.name ??
@@ -1502,7 +1492,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             )
           : <NoteFolder>[];
       if (_moving) folders.removeWhere((folder) => !_allowedFolder(folder));
-      if (contentSearch || (folders.isEmpty && notes.isEmpty) || _syncOpen) {
+      if (contentSearch || (folders.isEmpty && notes.isEmpty) || _devicesOpen) {
         _catalogUnderlay = null;
       }
       final (noteCount, folderCount) = _selectionMode
@@ -1522,7 +1512,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             }
             if (_scaffold.currentState?.isDrawerOpen ?? false) {
               _scaffold.currentState!.closeDrawer();
-            } else if (_syncOpen) {
+            } else if (_devicesOpen) {
               unawaited(Navigator.of(context).maybePop());
             } else if (_selectionMode) {
               setState(_clearSelection);
@@ -1566,7 +1556,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       borderRadius: const BorderRadius.horizontal(
                         right: Radius.circular(20),
                       ),
-                      child: SafeArea(child: Builder(builder: (_) => _sidebar())),
+                      child: SafeArea(
+                        child: Builder(builder: (_) => _sidebar()),
+                      ),
                     ),
                   ),
             body: _libraryWorkspace(
@@ -1647,20 +1639,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         ),
                                       ),
                                     ),
-                                    if (!_picking && !stackStatus)
-                                      ConstrainedBox(
-                                        constraints: BoxConstraints(
-                                          maxWidth: compact
-                                              ? math.max(
-                                                  0,
-                                                  bounds.maxWidth - titleSpace,
-                                                )
-                                              : bounds.maxWidth * .62,
-                                        ),
-                                        child: NoteSyncStatusBar(
-                                          onOpen: _openSync,
-                                        ),
-                                      ),
                                   ],
                                 ),
                               ),
@@ -1747,17 +1725,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
                           ],
                         ),
                       ),
-                      if (!_picking && stackStatus)
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: gutter),
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: NoteSyncStatusBar(
-                              ownLine: true,
-                              onOpen: _openSync,
-                            ),
-                          ),
-                        ),
                       _animatedStrip(
                         context,
                         key: const ValueKey('library-search-strip'),
@@ -2495,7 +2462,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       key: const ValueKey('library-content'),
                       child: NoteContentTransition(
                         fadeThrough: true,
-                        child: _syncOpen
+                        child: _devicesOpen
                             ? LibraryDrawerSwipe(
                                 enabled: !wide,
                                 canOpen: () => !busy,
@@ -2504,7 +2471,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 child: NoteSyncPanel(
                                   controller: NoteSyncScope.maybeOf(context)!,
                                   repository: repo,
-                                  onBack: _closeSync,
+                                  onBack: _closeDevices,
                                 ),
                               )
                             : child,
@@ -2773,11 +2740,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   return Padding(
                     padding: _sidebarItemInsets,
                     child: _sidebarTile(
-                      key: const ValueKey('library-sync'),
-                      selected: _syncOpen,
-                      icon: const Icon(LucideIcons.refreshCw, size: 21),
-                      title: '同步',
-                      onTap: _openSync,
+                      key: const ValueKey('library-send-devices'),
+                      selected: _devicesOpen,
+                      icon: const Icon(LucideIcons.send, size: 21),
+                      title: '发送到设备',
+                      onTap: _openDevices,
                     ),
                   );
                 },
@@ -2846,7 +2813,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       color: _folderDisplayColor(context, f.color),
                     ),
                     title: f.name,
-                    selected: !_syncOpen && folderId == f.id,
+                    selected: !_devicesOpen && folderId == f.id,
                     onTap: () => navigate('all', folder: f.id),
                   ),
                 ),
@@ -3251,7 +3218,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final favorite = item.$1 == 'favorite';
     if (item.$1 != 'all' && !trash && !favorite) {
       return _sidebarTile(
-        selected: !_syncOpen && mode == item.$1 && folderId == null,
+        selected: !_devicesOpen && mode == item.$1 && folderId == null,
         icon: Icon(item.$3, size: 21),
         title: item.$2,
         onTap: () => navigate(item.$1),
@@ -3283,7 +3250,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 : 'sidebar-root-folder',
           ),
           hovered: hovered,
-          selected: !_syncOpen && mode == item.$1 && folderId == null,
+          selected: !_devicesOpen && mode == item.$1 && folderId == null,
           icon: Icon(item.$3, size: 21),
           title: item.$2,
           onTap: () => navigate(item.$1),

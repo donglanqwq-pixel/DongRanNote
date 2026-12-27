@@ -17,7 +17,7 @@ T acquireNoteInstallationKey<T>({
     return open();
   } on GlobalSendNativeException catch (error) {
     if (error.callStatus == NativeCallStatus.recoveryRequired) {
-      throw NoteSyncIdentityError('本机同步身份校验失败（读取 20）');
+      throw NoteSyncIdentityError('本机设备身份校验失败（读取 20）');
     }
     if (error.callStatus != NativeCallStatus.noContent) rethrow;
     if (createIfMissing == null) {
@@ -37,7 +37,7 @@ T acquireNoteInstallationKey<T>({
           readback.callStatus != NativeCallStatus.recoveryRequired) {
         rethrow;
       }
-      throw NoteSyncIdentityError('未能建立本机同步身份（创建 20）');
+      throw NoteSyncIdentityError('未能建立本机设备身份（创建 20）');
     }
   }
 }
@@ -47,7 +47,7 @@ class NoteSyncIdentityError extends StateError {
 }
 
 class NoteSyncKeyAbsent extends NoteSyncIdentityError {
-  NoteSyncKeyAbsent() : super('未找到本机原有的同步密钥');
+  NoteSyncKeyAbsent() : super('未找到本机原有的设备密钥');
 }
 
 /// Owns the system-keystore identity and its persistent center on one SDK worker.
@@ -126,7 +126,7 @@ class NoteSyncKeyStoreIdentity {
       if (configuration.applicationId != applicationId ||
           configuration.installationId != installationId ||
           utf8.decode(configuration.certificatePem) != certificate) {
-        throw StateError('同步中心配置与本安装密钥不一致');
+        throw StateError('账号中心配置与本安装密钥不一致');
       }
       center = sdk.openPersistentCenterClient(
         configuration,

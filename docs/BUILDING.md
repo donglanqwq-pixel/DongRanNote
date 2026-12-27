@@ -18,6 +18,8 @@ bash tool/build_web.sh --no-pub
 node tool/test_offline_cache.mjs build/web
 ```
 
+`bash tool/verify.sh` 串行执行依赖解析、分析、Flutter 测试、合成 ML 回归、Web 构建与离线缓存检查；`--checks` 省略构建，`--ios` 在 Mac 上改为无签名 iOS release 构建。一次执行中，分析、测试和 Web 构建复用开头的 `pub get`；iOS release 仍保留默认 `--pub`，按 release 模式更新插件注册器。独立使用 `tool/build_web.sh` 时保留默认依赖解析，已准备好依赖时可传 `--no-pub`。日志位于 `artifacts/reports/verification/`。
+
 Windows 使用 PowerShell 7。构建、分析、测试及浏览器回归通过 `tool/run_project.ps1` 启动；临时编译文件、Flutter 测试产物和隔离浏览器配置统一写入本项目 `build/tool-temp/`，完成或失败后还原调用者的 `TEMP`、`TMP`、`TMPDIR`。只设置本次进程及子进程，不修改用户／系统环境，也不搬迁共享依赖缓存。普通构建产物仍位于 `build/` 的各目标子目录。
 
 ```powershell

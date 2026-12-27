@@ -53,7 +53,7 @@ internal class NotesSyncIdentityBridge(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         synchronized(admission) {
             if (disposed) {
-                main.post { result.error("closed", "同步身份接口已关闭", null) }
+                main.post { result.error("closed", "设备身份接口已关闭", null) }
                 return
             }
             if (NotesSyncLocalEnrollmentAvailability.isUnavailable(call.method)) {
@@ -74,7 +74,7 @@ internal class NotesSyncIdentityBridge(
                 } catch (error: Exception) {
                     failureReply(error, result)
                 } catch (_: LinkageError) {
-                    { result.error("sdk_unavailable", "同步 SDK 不可用", null) }
+                    { result.error("sdk_unavailable", "文件发送 SDK 不可用", null) }
                 }
                 main.post { reply() }
             }
@@ -107,7 +107,7 @@ internal class NotesSyncIdentityBridge(
                 APPLICATION_ID, args.string("installationId"))))
         }
         "prepareCenter" -> {
-            if (handoff != null) throw BridgeStateException("ticket_pending", "请先释放上一张同步中心票据")
+            if (handoff != null) throw BridgeStateException("ticket_pending", "请先释放上一张账号中心票据")
             val key = requireIdentity()
             val options = CenterClient.Options(args.string("origin"), args.string("prefix"),
                 byteArrayOf(), "", args.string("instanceId"), args.bytes("issuerPublicKeyPem"),
@@ -158,7 +158,7 @@ internal class NotesSyncIdentityBridge(
                 })
             if (source.instanceId() != args.string("instanceId") ||
                 !NotesLocalEnrollmentTrust.matchesCenter(source.centerUrl(), args.string("origin"), args.string("prefix"))) {
-                throw BridgeStateException("local_center_mismatch", "关联入口的同步中心不匹配")
+                throw BridgeStateException("local_center_mismatch", "关联入口的账号中心不匹配")
             }
             AndroidLocalEnrollment.request(context, source, installationId ?: throw IllegalStateException(),
                 requireIdentity().publicKeyPem()).use { invitation ->
@@ -218,7 +218,7 @@ internal class NotesSyncIdentityBridge(
     }
 
     private fun requireIdentity(): AndroidKeyStoreIdentity = identity
-        ?: throw BridgeStateException("closed", "请先打开同步安装身份")
+        ?: throw BridgeStateException("closed", "请先打开设备安装身份")
 
     /** Borrow only while the transport component retains its execution lease. */
     fun borrowIdentity(): AndroidKeyStoreIdentity = requireIdentity()
@@ -302,27 +302,27 @@ internal class NotesSyncIdentityBridge(
         val details: Map<String, Any>?
         when (error) {
             is CompletionException -> {
-                code = "engine_cleanup"; message = "上一引擎的同步资源尚未成功释放，请重试"; details = null
+                code = "engine_cleanup"; message = "上一引擎的发送资源尚未成功释放，请重试"; details = null
             }
             is BridgeStateException -> { code = error.code; message = error.publicMessage; details = null }
             is CenterClient.CenterException -> {
-                code = "sdk_center"; message = "同步中心操作失败"
+                code = "sdk_center"; message = "账号中心操作失败"
                 details = mapOf("status" to error.status(), "httpStatus" to error.httpStatus(),
                     "transportKind" to error.transportKind())
             }
             is Identity.IdentityException -> {
-                code = "sdk_identity"; message = "同步安装身份操作失败"
+                code = "sdk_identity"; message = "设备安装身份操作失败"
                 details = mapOf("status" to error.status())
             }
             is ProviderBatchStore.BatchException -> {
-                code = "sdk_batch"; message = "同步 SDK 工作句柄操作失败"
+                code = "sdk_batch"; message = "文件发送 SDK 工作句柄操作失败"
                 details = mapOf("status" to error.status())
             }
-            is IllegalArgumentException -> { code = "invalid_arguments"; message = "同步身份参数无效"; details = null }
+            is IllegalArgumentException -> { code = "invalid_arguments"; message = "设备身份参数无效"; details = null }
             is IllegalStateException -> { code = "identity_state"; message = "请先释放待领取票据并核对已打开的安装身份"; details = null }
-            is IOException -> { code = "io"; message = "无法访问同步身份或私有状态"; details = null }
+            is IOException -> { code = "io"; message = "无法访问设备身份或私有状态"; details = null }
             is GeneralSecurityException -> { code = "security"; message = "系统密钥操作失败"; details = null }
-            else -> { code = "identity_failed"; message = "同步身份操作失败"; details = null }
+            else -> { code = "identity_failed"; message = "设备身份操作失败"; details = null }
         }
         return { result.error(code, message, details) }
     }

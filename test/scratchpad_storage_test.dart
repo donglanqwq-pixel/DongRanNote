@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
-import 'package:lightweight_notes/data/note_sync_projection.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
 
 Notebook _note({bool scratchpadMode = false}) => Notebook(
@@ -152,37 +151,4 @@ void main() {
       },
     );
   }
-
-  test('sync projection and object delta retain notebook metadata', () {
-    NoteSyncProjection project(bool enabled) => NoteSyncProjection.fromSnapshot(
-      LibrarySnapshot(
-        notebooks: [_note(scratchpadMode: enabled)],
-        folders: const [],
-        settings: const {},
-        assets: const {},
-        assetBytes: const {},
-      ),
-    );
-    final base = project(false);
-    final next = project(true);
-    final received = NoteSyncProjection.fromRecords(
-      noteId: next.noteId,
-      records: next.records,
-      attachments: next.attachments,
-    );
-    expect(received.toSnapshot().notebooks.single.scratchpadMode, isTrue);
-    final delta = NoteSyncDelta.between(base, next);
-    expect(delta.upserts.keys.single.kind, NoteSyncRecordKind.notebook);
-    expect(
-      delta.materialize(base).toSnapshot().notebooks.single.scratchpadMode,
-      isTrue,
-    );
-    expect(
-      NoteSyncDelta.between(
-        next,
-        base,
-      ).materialize(next).toSnapshot().notebooks.single.scratchpadMode,
-      isFalse,
-    );
-  });
 }

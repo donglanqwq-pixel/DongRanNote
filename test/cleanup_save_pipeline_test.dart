@@ -110,7 +110,7 @@ void main() {
       queue.schedule(changed);
       final first = queue.flush();
       for (var i = 0; i < 100; i++) {
-        queue.schedule(changed, syncing: true);
+        queue.schedule(changed);
       }
       final second = queue.flush();
       gate.complete();
@@ -176,7 +176,7 @@ void main() {
     expect(writes, [note, distinct]);
   });
 
-  testWidgets('a shared successful save cancels stale sync and dirty timers', (
+  testWidgets('a shared successful save cancels the stale dirty timer', (
     tester,
   ) async {
     final gate = Completer<void>();
@@ -191,13 +191,13 @@ void main() {
     );
     queue.schedule(note);
     final first = queue.flush();
-    queue.schedule(note, syncing: true);
+    queue.schedule(note);
     gate.complete();
     await first;
     await tester.pump(const Duration(minutes: 3));
     expect(saves, 1);
-    queue.schedule(note.copyWith(title: 'new'), syncing: true);
-    await tester.pump(const Duration(milliseconds: 801));
+    queue.schedule(note.copyWith(title: 'new'));
+    await tester.pump(NotebookAutosave.maxDirtyAge);
     expect(saves, 2);
     expect(queue.hasPendingChanges, isFalse);
   });

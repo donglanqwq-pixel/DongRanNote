@@ -30,7 +30,7 @@ class NoteSyncRuntimeIdentity {
     final apple = Platform.isIOS || Platform.isMacOS;
     if (apple &&
         (appleEngineOwnerScope == null || appleEngineOwnerScope <= 0)) {
-      throw StateError('Apple 同步身份需要原 engine 的资源作用域');
+      throw StateError('Apple 设备身份需要原 engine 的资源作用域');
     }
     if (!apple && appleEngineOwnerScope != null) {
       throw ArgumentError('Apple engine 作用域只用于 Apple 平台');
@@ -88,7 +88,7 @@ class NoteSyncRuntimeIdentity {
   }) async {
     final exists = await android.identityExists(profile.installationId);
     if (!exists && profile.keyPrepared) {
-      throw StateError('原同步安装密钥缺失，请修复原安装');
+      throw StateError('原设备安装密钥缺失，请修复原安装');
     }
     return !exists;
   }
@@ -96,10 +96,10 @@ class NoteSyncRuntimeIdentity {
   int? _declaredSession;
   bool declarationPending = false;
 
-  // A failed capability update must not prevent offline notebook recovery.
+  // A failed capability update must not prevent local file access.
   // Retain the pending update and retry on the next successful refresh.
   void declareFiles() {
-    if (!Platform.isWindows && !Platform.isAndroid) return;
+    if (!Platform.isWindows && !Platform.isAndroid && !Platform.isIOS) return;
     final state = center.state();
     if (!state.hasSession ||
         state.sessionExpiresAtMs <= DateTime.now().millisecondsSinceEpoch) {

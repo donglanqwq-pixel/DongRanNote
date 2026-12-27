@@ -9,13 +9,13 @@ class NoteSyncAppleEngineBridge {
 
   final MethodChannel channel;
   int? _scope;
-  int get scope => _scope ?? (throw StateError('Apple 同步执行者尚未连接'));
+  int get scope => _scope ?? (throw StateError('Apple 发送执行者尚未连接'));
 
   Future<int> acquire() async {
     if (_scope != null) return _scope!;
     final value = await channel.invokeMethod<int>('acquire');
     if (value == null || value <= 0) {
-      throw StateError('Apple 同步宿主未返回有效资源作用域');
+      throw StateError('Apple 发送宿主未返回有效资源作用域');
     }
     _scope = value;
     return value;

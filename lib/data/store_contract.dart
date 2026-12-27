@@ -19,6 +19,16 @@ abstract interface class BatchKeyValueReader {
   Future<Map<String, Uint8List?>> readMany(Iterable<String> keys);
 }
 
+/// Optional reads authenticated against the final slash-separated SHA-256
+/// component of [key]. A non-null result owns its buffer and has had both its
+/// physical content and its logical key-to-content mapping verified during
+/// this read. Missing records return null; damaged content or mappings throw.
+/// This proof covers stored bytes only, not business metadata or projections.
+/// Ordinary [KeyValueStore.read] keeps its existing semantics.
+abstract interface class DigestVerifiedKeyValueReader {
+  Future<Uint8List?> readVerifiedDigest(String key);
+}
+
 /// Batch reader for a single logical page. Implementations may retain bounded
 /// physical buffers between its batches; drop the callback after the decode.
 /// Each returned buffer is owned and already authenticated against the

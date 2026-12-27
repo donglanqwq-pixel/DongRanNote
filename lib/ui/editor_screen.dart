@@ -26,8 +26,7 @@ import '../data/export_service.dart';
 import 'notebook_export.dart';
 import '../data/library_repository.dart';
 import '../data/notebook_autosave.dart';
-import '../platform/note_sync_controller.dart' show NoteSyncScope;
-import '../data/note_sync_editor_guard.dart';
+import '../data/notebook_editor_guard.dart';
 import '../data/media_service.dart';
 import '../data/note_search.dart';
 import 'note_search_results.dart';
@@ -48,7 +47,6 @@ import 'common.dart';
 import 'editor_clipboard_access.dart';
 import 'browser_fullscreen_button.dart';
 import 'note_menu.dart';
-import 'note_sync_status.dart';
 import 'card_menu.dart';
 import 'note_selection_checkbox.dart';
 import 'note_dialog.dart';
@@ -348,7 +346,7 @@ class _EditorScreenState extends State<EditorScreen>
     _settingsVisibility.value = value;
   }
 
-  bool get busy => _busyValue || _publishingSync;
+  bool get busy => _busyValue || _publishingLibrary;
   set busy(bool value) {
     if (value != _busyValue) _invalidateDrop();
     _busyValue = value;
@@ -391,7 +389,7 @@ class _EditorScreenState extends State<EditorScreen>
           identical(editor.notebook, source);
       final chapters = await media.recoverPdfChapters(source, active: active);
       if (!active() ||
-          _syncApplying != null ||
+          _libraryApplying != null ||
           coordinator.hasActiveTransaction) {
         return;
       }
@@ -462,9 +460,9 @@ class _EditorScreenState extends State<EditorScreen>
   String? _appliedFingerPreference;
   late final int _restoreEpoch;
   late final NotebookAutosave _autosave;
-  VoidCallback? _removeSyncEditor;
-  Future<void>? _syncApplying;
-  bool _publishingSync = false;
+  VoidCallback? _removeLibraryEditor;
+  Future<void>? _libraryApplying;
+  bool _publishingLibrary = false;
   final _documentInput = GlobalKey();
   int _activeEditorCommands = 0;
   Timer? _hydrationTimer, _positionTimer;
@@ -539,13 +537,7 @@ class _EditorScreenState extends State<EditorScreen>
           _partialOpeningSnapshots[note] = true;
           _openingDirty = true;
         }
-        final sync = mounted
-            ? context.getInheritedWidgetOfExactType<NoteSyncScope>()?.notifier
-            : null;
-        _autosave.schedule(
-          note,
-          syncing: sync != null && sync.registered && sync.targets.isNotEmpty,
-        );
+        _autosave.schedule(note);
       },
     );
     final opening = widget.opening;
@@ -605,8 +597,8 @@ class _EditorScreenState extends State<EditorScreen>
       });
     }
     editor.addListener(_dropPageChanged);
-    _removeSyncEditor = NoteSyncEditorGuard.forRepository(repo)
-        .register(editor.notebook.id, _withRemoteSync);
+    _removeLibraryEditor = NotebookEditorGuard.forRepository(repo)
+        .register(editor.notebook.id, _withLibraryUpdate);
     if (widget.initialSearchHit case final hit?
         when hit.source != NoteSearchSource.title) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -723,10 +715,8 @@ class _EditorScreenState extends State<EditorScreen>
     switch (event) {
       case PointerDownEvent():
         _heldOpeningPointers.add(event.pointer);
-        _autosave.setTouching(true);
       case PointerUpEvent() || PointerCancelEvent() || PointerRemovedEvent():
         if (!_heldOpeningPointers.remove(event.pointer)) return;
-        _autosave.setTouching(_heldOpeningPointers.isNotEmpty);
         if (_positionPending && _heldOpeningPointers.isEmpty) {
           _schedulePositionSave();
         }
@@ -1217,7 +1207,6 @@ class _EditorScreenState extends State<EditorScreen>
       _schedulePanelWarmup();
     } else {
       _heldOpeningPointers.clear();
-      _autosave.setTouching(false);
       _panelWarmup?.cancel();
       _panelWarmup = null;
     }
@@ -1272,7 +1261,7 @@ class _EditorScreenState extends State<EditorScreen>
   void dispose() {
     _entryBackTimer?.cancel();
     _entryBackLayout.dispose();
-    _removeSyncEditor?.call();
+    _removeLibraryEditor?.call();
     _panelWarmup?.cancel();
     _settingsWarm.dispose();
     _workspaceWarm.dispose();
@@ -1326,7 +1315,7 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   Future<void> _saveForClose() async {
-    if (_syncApplying case final applying?) await applying;
+    if (_libraryApplying case final applying?) await applying;
     if (busy) throw StateError('正在导入或导出，请等待完成后再关闭。');
     await NoteCanvasState.settleEditorInput(editor);
     await _endImageProperties();
@@ -1449,7 +1438,7 @@ class _EditorScreenState extends State<EditorScreen>
     });
   });
 
-  void _checkSyncIdle() {
+  void _checkLibraryIdle() {
     if (!mounted ||
         busy ||
         _settingsVisible ||
@@ -1465,33 +1454,33 @@ class _EditorScreenState extends State<EditorScreen>
         NoteCanvasState.hasPendingEditorInput(editor) ||
         editor.hasTransaction ||
         coordinator.hasActiveTransaction) {
-      throw const NoteSyncEditorBusyException();
+      throw const NotebookEditorBusyException();
     }
   }
 
   // Only the last storage write can replace this canvas. Set the existing
   // hit-test gate synchronously: a frame callback would leave a down-event race.
-  void _setPublishingSync(bool value) {
-    _publishingSync = value;
+  void _setPublishingLibrary(bool value) {
+    _publishingLibrary = value;
     if (_documentInput.currentContext?.findRenderObject()
         case final RenderAbsorbPointer input) {
       input.absorbing = busy;
     }
   }
 
-  Future<void> _withRemoteSync(Future<void> Function() apply) async {
-    _checkSyncIdle();
+  Future<void> _withLibraryUpdate(Future<void> Function() apply) async {
+    _checkLibraryIdle();
     final completion = Completer<void>();
-    _syncApplying = completion.future;
+    _libraryApplying = completion.future;
     final repository = repo;
     VoidCallback? stopWatching;
     try {
       await _ensureNotebookComplete();
-      _checkSyncIdle();
+      _checkLibraryIdle();
       await _autosave.flush();
       await repository.flushOrThrow(notebookId: editor.notebook.id);
       if (!mounted || repository.restoreEpoch != _restoreEpoch) {
-        throw const NoteSyncEditorBusyException();
+        throw const NotebookEditorBusyException();
       }
       final before = editor.notebook;
       final revision = editor.committedRevision;
@@ -1500,19 +1489,19 @@ class _EditorScreenState extends State<EditorScreen>
           await repository.loadNotebook(before.id);
       // The user owns input throughout preparation. If they started editing,
       // retry the original incoming batch against the newly saved revision.
-      stopWatching = NoteSyncEditorGuard.forRepository(repository)
+      stopWatching = NotebookEditorGuard.forRepository(repository)
           .watchPublication(before.id, () {
-            _checkSyncIdle();
+            _checkLibraryIdle();
             if (repository.restoreEpoch != _restoreEpoch ||
                 editor.committedRevision != revision ||
                 _autosave.hasPendingChanges ||
                 _openingDirty) {
-              throw const NoteSyncEditorBusyException();
+              throw const NotebookEditorBusyException();
             }
-            _setPublishingSync(true);
+            _setPublishingLibrary(true);
           });
       await apply();
-      if (!mounted || !_publishingSync) return;
+      if (!mounted || !_publishingLibrary) return;
       if (repo.restoreEpoch != _restoreEpoch) {
         _canLeave.value = true;
         await _closeEditorView();
@@ -1567,8 +1556,8 @@ class _EditorScreenState extends State<EditorScreen>
       }
     } finally {
       stopWatching?.call();
-      if (_publishingSync && mounted) _setPublishingSync(false);
-      _syncApplying = null;
+      if (_publishingLibrary && mounted) _setPublishingLibrary(false);
+      _libraryApplying = null;
       completion.complete();
     }
   }
@@ -3183,7 +3172,7 @@ class _EditorScreenState extends State<EditorScreen>
   });
 
   Future<void> _withPencilInput(Future<void> Function() command) async {
-    if (_publishingSync) await _syncApplying;
+    if (_publishingLibrary) await _libraryApplying;
     if (!mounted) return;
     _activeEditorCommands++;
     try {
@@ -3197,7 +3186,7 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   void _afterPencilInput(VoidCallback command) {
-    if (!_publishingSync && !NoteCanvasState.hasPendingEditorInput(editor)) {
+    if (!_publishingLibrary && !NoteCanvasState.hasPendingEditorInput(editor)) {
       command();
       return;
     }
@@ -3397,11 +3386,6 @@ class _EditorScreenState extends State<EditorScreen>
     child: Builder(
       key: _toolbarHostContextKey,
       builder: (context) {
-        final anchor = _commandKey('sync-status');
-        final active = _commandSession?.anchor == anchor;
-        final status = noteSyncToolbarIcon(context, menuOpen: active);
-        void details() =>
-            unawaited(_openCommandPopover(anchor, noteSyncToolbarMenu));
         return FloatingToolbar(
           key: _workspace?.toolbarKey,
           geometry: _toolbarGeometry,
@@ -3544,16 +3528,6 @@ class _EditorScreenState extends State<EditorScreen>
                 ),
             if (_browserFullscreen.available)
               BrowserFullscreenButton(controller: _browserFullscreen),
-            if (status != null)
-              ToolButton(
-                key: anchor,
-                compact: true,
-                icon: status,
-                label: '同步状态',
-                propertiesActive: active,
-                onPressed: details,
-                onLongPress: details,
-              ),
             ToolButton(
               compact: true,
               icon: LucideIcons.ellipsis,

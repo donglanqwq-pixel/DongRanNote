@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, debugPrint;
 import 'package:path_provider/path_provider.dart';
 
 import '../data/key_value_store.dart';
@@ -15,20 +15,30 @@ import '../data/page_block_store.dart';
 import '../data/note_snapshots.dart';
 import 'file_blob_packs.dart';
 import 'file_index.dart';
+import 'legacy_sync_cleanup.dart';
 
 Future<KeyValueStore> openPlatformStore() async {
   markLibraryPhase('native.support_directory.begin');
   final isolated = Platform.isWindows ? Platform.environment['DONRANNOTE_DATA_DIR'] : null;
   if (isolated != null && isolated.isNotEmpty) {
-    return PageBlockStore.open(await FileKeyValueStore.open(Directory(isolated)),
-      snapshots: AutomaticSnapshotPolicy.standard);
+    return openNativeLibraryStore(Directory(isolated));
   }
   final support = await getApplicationSupportDirectory();
   markLibraryPhase('native.support_directory.done');
+  return openNativeLibraryStore(Directory('${support.path}/lightweight_notes_v1'));
+}
+
+/// On a nearly full device even the snapshot pin can fail to fit. Reclaim the
+/// retired transport before the first library write, independently of login.
+Future<PageBlockStore> openNativeLibraryStore(Directory directory) async {
+  try {
+    final cleanup = await cleanupLegacySyncStorage(directory.path);
+    if (cleanup.incomplete) debugPrint('Legacy transfer cleanup deferred');
+  } on Exception {
+    debugPrint('Legacy transfer cleanup unavailable');
+  }
   return PageBlockStore.open(
-    await FileKeyValueStore.open(
-      Directory('${support.path}/lightweight_notes_v1'),
-    ),
+    await FileKeyValueStore.open(directory),
     snapshots: AutomaticSnapshotPolicy.standard,
   );
 }
@@ -51,6 +61,7 @@ class FileKeyValueStore
         StoreMaintenance,
         StoreKeyLookup,
         PageScopedBatchReader,
+        DigestVerifiedKeyValueReader,
         DerivedCacheProvider {
   FileKeyValueStore._(
     this.directory,
@@ -293,6 +304,14 @@ class FileKeyValueStore
   @override
   Future<Uint8List?> read(String key) => _readSnapshot(() => _readPinned(key));
 
+  @override
+  Future<Uint8List?> readVerifiedDigest(String key) {
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(key.split('/').last)) {
+      throw ArgumentError.value(key, 'key', 'Missing SHA-256 key component');
+    }
+    return _readSnapshot(() => _readPinned(key, verifyKeyDigest: true));
+  }
+
   Future<T> _readSnapshot<T>(FutureOr<T> Function() read) async {
     if (_pendingMutations != 0) {
       // A read submitted after a write or close must still observe its result.
@@ -324,7 +343,10 @@ class FileKeyValueStore
   }
 
   // The instance's pin protects the immutable bytes throughout this read.
-  Future<Uint8List?> _readPinned(String key) async {
+  Future<Uint8List?> _readPinned(
+    String key, {
+    bool verifyKeyDigest = false,
+  }) async {
     final hash = _index[key];
     if (hash == null) return null;
     if (hash.length != 64) {
@@ -346,6 +368,11 @@ class FileKeyValueStore
       } on PathNotFoundException {
         throw const FormatException('缺少已提交的数据块');
       }
+    }
+    // The content check below authenticates the bytes against this hash.
+    // Only the opt-in reader also proves the logical reference names it.
+    if (verifyKeyDigest && key.split('/').last != hash) {
+      throw FormatException('资源摘要与文件索引不匹配：$key');
     }
     final Uint8List bytes;
     try {

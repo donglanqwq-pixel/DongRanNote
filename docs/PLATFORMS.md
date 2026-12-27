@@ -8,13 +8,13 @@ Web 是日常开发与使用优先目标。构建命令与测试入口见[构建
 
 ## Android
 
-应用 ID：`com.donglan.dongrannote`；用户已批准最低系统提高到 Android 8.0 / API 26，以接入完整官方同步 SDK；SDK目标和构建版本由 `android/app/build.gradle.kts` 当前配置决定。构建需 Flutter、JDK 与对应 Android SDK/NDK，使用仓库 Gradle wrapper。命令：
+应用 ID：`com.donglan.dongrannote`；用户已批准最低系统提高到 Android 8.0 / API 26，保留官方 SDK 的账号与普通文件能力；SDK目标和构建版本由 `android/app/build.gradle.kts` 当前配置决定。构建需 Flutter、JDK 与对应 Android SDK/NDK，使用仓库 Gradle wrapper。命令：
 
 ```sh
 flutter build apk --release --split-per-abi
 ```
 
-产物位于 `build/app/outputs/flutter-apk/`。直接分发的单ABI APK上限为20,000,000字节，保留完整GlobalSend SDK；使用分离调试信息且不混淆的构建命令，见[构建指南](BUILDING.md)。缺少正式 `android/key.properties` 时，release 使用开发签名，只供开发/侧载体验，不代表商店签名；正式分发须使用应用所有者管理的签名身份。同包名覆盖安装通常要求签名一致。变更签名迁移前先导出 `.dlbackup`。安装包签名不需要也不得写入文档的密钥明文。
+产物位于 `build/app/outputs/flutter-apk/`。直接分发的单 ABI APK 上限为 25 MB（25,000,000 字节），保留完整GlobalSend SDK；使用分离调试信息且不混淆的构建命令，见[构建指南](BUILDING.md)。缺少正式 `android/key.properties` 时，release 使用开发签名，只供开发/侧载体验，不代表商店签名；正式分发须使用应用所有者管理的签名身份。同包名覆盖安装通常要求签名一致。变更签名迁移前先导出 `.dlbackup`。安装包签名不需要也不得写入文档的密钥明文。
 
 Android 原生文件桥接处理系统提供的 `content://` URI，不支持把任意路径或远端 URL当本地文件。单项入站传输受设备堆大小及安全上限约束；分享队列超限会报错。Android PDF导出可能栅格化原始 PDF 底稿；笔迹、形状与可嵌入字体文字仍按导出器处理。
 
@@ -36,7 +36,7 @@ iOS原生PDF组合能力可保留PDF底稿矢量内容；其他平台或桥接�
 
 窗口默认外框为1132×751逻辑像素，之后恢复上次的位置、大小与最大化状态。宿主在首帧前按当前显示器、DPI和工作区校正范围；最小化不作为下次的启动状态，副屏移除及窗口超出桌面时自动移回可见区域。窗口偏好与笔记数据分开，关闭前的笔记保存保护保持不变。
 
-Windows 桌面版使用 Flutter 原生 Windows Runner，与 Android/iOS 共用 Dart 笔记界面、模型及原生文件存储。网页版独立保留；Windows 不启动浏览器内核或本地 Web 服务。旧 Electron 工程及其依赖、安装器和打包流程已移除。
+Windows 桌面版使用 Flutter 原生 Windows Runner，与 Android/iOS 共用 Dart 笔记界面、模型及原生文件存储。网页版独立保留；Windows 不启动浏览器内核或本地 Web 服务，不再使用 Electron 打包。
 
 构建需要 Flutter 3.50、Visual Studio 的 C++ 桌面开发工具和 Windows SDK。运行 `./tool/build_windows.ps1`，完整运行目录在 `build/windows/x64/runner/Release/`，可分发 ZIP 在 `artifacts/releases/windows-native/`；运行时必须保留随包 DLL 和 data 目录。未配置发布者代码签名时，Windows 仍可能显示发布者未验证。
 

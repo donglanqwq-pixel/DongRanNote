@@ -14,7 +14,7 @@ class NoteSyncProfileStore {
     final path = provider is StorePrivateDirectory
         ? (provider as StorePrivateDirectory).privateDirectoryPath
         : null;
-    if (path == null) throw UnsupportedError('当前笔记库没有原生同步私有目录');
+    if (path == null) throw UnsupportedError('当前笔记库没有原生发送私有目录');
     final base = '$path/sync-sdk-v1/${NoteSyncProfile.applicationId}';
     final pointer = File('$base.active');
     _pointer = pointer;
@@ -24,7 +24,7 @@ class NoteSyncProfileStore {
     }
     final generation = pointer.readAsStringSync();
     if (!RegExp(r'^sync_[0-9a-z]+_[0-9a-z]+$').hasMatch(generation)) {
-      throw const FormatException('本机同步配置格式无效');
+      throw const FormatException('本机发送配置格式无效');
     }
     directory = Directory('$base.$generation');
   }
@@ -42,7 +42,7 @@ class NoteSyncProfileStore {
       await lock.lock(FileLock.exclusive);
       if (NoteSyncProfileStore.forProvider(provider).directory.path !=
           directory.path) {
-        throw StateError('本机同步安装已变化，请重新打开应用');
+        throw StateError('本机设备安装已变化，请重新打开应用');
       }
       final generation = newId('sync');
       final staged = File('${pointer.path}.$generation');
@@ -88,11 +88,11 @@ class NoteSyncProfileStore {
       final existing = await read();
       if (existing != null) {
         if (!existing.matches(profile)) {
-          throw StateError('本机同步安装或中心信任已绑定，原配置保持不变');
+          throw StateError('本机设备安装或中心信任已绑定，原配置保持不变');
         }
         if (!prepareKey || existing.keyPrepared) return;
       } else if (prepareKey) {
-        throw StateError('同步安装意图尚未保存');
+        throw StateError('设备安装意图尚未保存');
       }
       staged = File('${directory.path}/${newId('profile-stage')}.json');
       await staged.writeAsString(

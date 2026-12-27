@@ -22,21 +22,19 @@ GlobalSendNative loadNoteSyncSdk({String? packagedLibraryPath}) {
   } else if (Platform.isAndroid) {
     path = 'libglobalsend_sdk.so';
   } else {
-    throw UnsupportedError('当前平台尚未打包 GlobalSend 同步核心');
+    throw UnsupportedError('当前平台尚未打包 GlobalSend 发送组件');
   }
   return _checkNoteSyncCore(GlobalSendNative.open(path));
 }
 
 GlobalSendNative _checkNoteSyncCore(GlobalSendNative sdk) {
-  if (!sdk.supportsProviderBatch || !sdk.supportsProviderApply) {
-    throw UnsupportedError('GlobalSend 同步核心需要提供 ABI 1.18 批次与业务应用接口');
+  if (!sdk.supportsProviderBatch || !sdk.supportsFileTransfer) {
+    throw UnsupportedError('GlobalSend 组件缺少文件发送接口');
   }
   if (Platform.isIOS &&
       (!sdk.supportsAppleEngineCenter ||
-          !sdk.supportsAppleBatchListener ||
-          !sdk.supportsAppleBatchAttachmentListener ||
-          !sdk.supportsBatchDownloads)) {
-    throw UnsupportedError('GlobalSend 核心缺少 Apple 同步与资源作用域接口');
+          !sdk.supportsAppleBatchAttachmentListener)) {
+    throw UnsupportedError('GlobalSend 组件缺少 Apple 设备或附件服务接口');
   }
   return sdk;
 }

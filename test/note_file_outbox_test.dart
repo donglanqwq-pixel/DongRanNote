@@ -5,7 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/platform/native_sync_sdk.dart';
 import 'package:lightweight_notes/platform/note_file_delivery.dart';
 import 'package:lightweight_notes/platform/note_file_outbox.dart';
-import 'package:lightweight_notes/platform/note_sync_content_holds.dart';
+
+import 'package:lightweight_notes/platform/note_sync_outbound_index.dart';
 
 void main() {
   late Directory root;
@@ -114,7 +115,7 @@ void main() {
   );
 
   test(
-    'ordinary files and legacy Note tasks coexist without false body holds',
+    'ordinary files and legacy Note tasks are filtered separately',
     () async {
       store.submit(
         batchId: 'note-batch',
@@ -122,18 +123,6 @@ void main() {
         targets: ['target'],
       );
       await send('note-export_independent');
-      NoteSyncContentHolds(store).outbound(['note-body']);
-      expect(
-        store
-            .contentHold(NoteSyncContentHolds.taskOwner('note-batch'))
-            .contentIds,
-        ['note-body'],
-      );
-      final fileOwner = store.contentHold(
-        NoteSyncContentHolds.taskOwner('note-export_independent'),
-      );
-      expect(fileOwner.revision, 0);
-      expect(fileOwner.contentIds, isEmpty);
       final tasks = noteFileTransferSnapshots(store);
       expect(tasks, hasLength(1));
       expect(tasks.single['requestId'], 'note-export_independent');
@@ -145,18 +134,79 @@ void main() {
   test(
     'history keeps all active tasks and latest twenty completed originals',
     () async {
+      await send('note-export_old-active');
       for (var i = 0; i < 22; i++) {
+        if (i == 10) await send('note-export_middle-active');
         final id = 'note-export_$i';
         await send(id);
         store.cancel(id);
       }
       await send('note-export_active');
-      final tasks = noteFileTransferSnapshots(store);
-      expect(tasks, hasLength(21));
-      expect(tasks.first['requestId'], 'note-export_active');
-      expect(tasks[1]['requestId'], 'note-export_21');
-      expect(tasks.last['requestId'], 'note-export_2');
+      // A matching ID prefix alone is not a displayable ordinary file.
+      for (var i = 0; i < 3; i++) {
+        final id = 'note-export_legacy-$i';
+        store.submit(
+          batchId: id,
+          payload: Uint8List.fromList([1]),
+          targets: ['target'],
+        );
+        store.cancel(id);
+      }
+      final index = NoteSyncOutboundIndex(store);
+      void expectHistory(NoteSyncOutboundIndex current) {
+        final tasks = noteFileTransferSnapshots(store, index: current);
+        expect(tasks.map((task) => task['requestId']), [
+          'note-export_active',
+          'note-export_middle-active',
+          'note-export_old-active',
+          for (var i = 21; i >= 2; i--) 'note-export_$i',
+        ]);
+        expect(
+          tasks.take(3).map((task) => task['stage']),
+          everyElement('queued'),
+        );
+        expect(
+          tasks.skip(3).map((task) => task['stage']),
+          everyElement('cancelled'),
+        );
+      }
+
+      expectHistory(index);
+      expectHistory(index);
+      store.close();
+      store = sdk.openBatchStore(options());
+      expectHistory(NoteSyncOutboundIndex(store));
     },
     skip: !Platform.isWindows,
   );
+
+  test('history refreshes original cancellation without evicting older pending files', () async {
+    await send('note-export_old-active');
+    await send('note-export_cancel-later');
+    final index = NoteSyncOutboundIndex(store);
+    expect(
+      noteFileTransferSnapshots(
+        store,
+        index: index,
+      ).map((task) => task['stage']),
+      ['queued', 'queued'],
+    );
+    for (var i = 0; i < 21; i++) {
+      final id = 'note-export_completed-$i';
+      await send(id);
+      store.cancel(id);
+    }
+    store.cancel('note-export_cancel-later');
+    final tasks = noteFileTransferSnapshots(store, index: index);
+    expect(tasks.map((task) => task['requestId']), [
+      'note-export_old-active',
+      for (var i = 20; i >= 1; i--) 'note-export_completed-$i',
+    ]);
+    expect(tasks.first['stage'], 'queued');
+    // The original remains queryable even when outside the history window.
+    expect(
+      noteFileTransferSnapshot(store, 'note-export_cancel-later')!['stage'],
+      'cancelled',
+    );
+  }, skip: !Platform.isWindows);
 }
