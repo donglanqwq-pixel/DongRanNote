@@ -1,10 +1,9 @@
+import 'support/test_frame.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/ui/library_note_drag.dart';
 
@@ -99,27 +98,12 @@ void main() {
           ]);
           final output = Platform.environment['NOTE_DRAG_CAPTURE'];
           if (output != null) {
-            final shot =
-                await (capture.currentContext!.findRenderObject()!
-                        as RenderRepaintBoundary)
-                    .toImage();
-            try {
-              final pixels = await shot.toByteData(
-                format: ui.ImageByteFormat.rawRgba,
-              );
-              final raster = img.Image.fromBytes(
-                width: shot.width,
-                height: shot.height,
-                bytes: pixels!.buffer,
-                numChannels: 4,
-                order: img.ChannelOrder.rgba,
-              );
-              await File(
-                '$output/paper-${color.toARGB32().toRadixString(16)}.jpg',
-              ).writeAsBytes(img.encodeJpg(raster, quality: 90));
-            } finally {
-              shot.dispose();
-            }
+            await saveTestFrame(
+              capture,
+              '$output/paper-${color.toARGB32().toRadixString(16)}.jpg',
+              jpegQuality: 90,
+              rawRgba: true,
+            );
           }
         });
         await pointer.cancel();

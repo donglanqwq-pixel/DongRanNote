@@ -10,9 +10,11 @@ import 'package:lightweight_notes/platform/note_sync_controller.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_sync_panel.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
+import 'package:lightweight_notes/ui/settings_screen.dart';
 import 'package:lightweight_notes/ui/menu_motion.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 
+import 'support/test_view.dart';
 import 'support/file_account_controller.dart';
 import 'support/font_fixtures.dart';
 
@@ -37,6 +39,8 @@ class _Account extends FakeFileAccountController {
   }
   int refreshes = 0;
   int reads = 0;
+  @override
+  List<NoteFileRecipient> cachedFileRecipients = const [];
   Completer<List<NoteFileRecipient>>? recipientGate;
   @override
   bool get supportsFileDelivery => true;
@@ -45,6 +49,7 @@ class _Account extends FakeFileAccountController {
   @override
   Future<void> refresh() async {
     refreshes++;
+    cachedFileRecipients = await fileRecipients();
   }
 
   @override
@@ -81,10 +86,7 @@ Future<void> _mount(
   await tester.runAsync(() async {
     final bytes = await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
     await (FontLoader('sans-serif')..addFont(Future.value(bytes))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -96,13 +98,10 @@ Future<void> _mount(
           textScaler: TextScaler.linear(scale),
           padding: const EdgeInsets.only(top: 28, bottom: 20),
         ),
-        child: child!,
+        child: RepaintBoundary(key: capture, child: child!),
       ),
-      home: RepaintBoundary(
-        key: capture,
-        child: Scaffold(
-          body: SafeArea(child: NoteSyncPanel(controller: controller)),
-        ),
+      home: Scaffold(
+        body: SafeArea(child: NoteSyncPanel(controller: controller)),
       ),
     ),
   );
@@ -123,6 +122,64 @@ class _Login extends _Account {
   }
 }
 
+const _tablet = NoteSyncDevice(
+  deviceId: 'tablet',
+  name: '阅读平板',
+  platform: 'ipados',
+  applicationId: 'note',
+  installationId: 'tablet-install',
+);
+
+class _ExchangeAccount extends _Account {
+  _ExchangeAccount() {
+    devices = [_device, _tablet];
+  }
+  final states = <String, NoteExchangeState>{};
+  final changes = <(String, bool)>[];
+  Completer<void>? exchangeGate;
+  bool failExchange = false;
+
+  @override
+  bool get supportsLibraryExchange => true;
+  @override
+  NoteExchangeState exchangeState(NoteSyncDevice device) =>
+      states[device.installationId] ?? NoteExchangeState.off;
+  @override
+  Future<void> setLibraryExchange(NoteSyncDevice device, bool enabled) async {
+    changes.add((device.installationId, enabled));
+    await exchangeGate?.future;
+    if (failExchange) throw StateError('设置未完成，请重试');
+    states[device.installationId] = enabled
+        ? NoteExchangeState.waiting
+        : NoteExchangeState.off;
+    notifyListeners();
+  }
+}
+
+Finder _exchangeToggle(NoteSyncDevice device) =>
+    find.byKey(ValueKey(('note-exchange-toggle', device.route)));
+
+Future<void> _captureExchange(
+  WidgetTester tester,
+  GlobalKey capture,
+  String name,
+) async {
+  if (!const bool.fromEnvironment('NOTE_RENDER_EVIDENCE')) return;
+  final boundary =
+      capture.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 1);
+    try {
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      final file = File('build/ui-evidence/library-exchange/$name.png');
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(bytes!.buffer.asUint8List());
+    } finally {
+      image.dispose();
+    }
+  });
+}
+
 void main() {
   testWidgets('account and file recipients replace all library sync controls', (
     tester,
@@ -131,7 +188,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     final controller = _Account();
     await _mount(tester, controller);
-    expect(find.text('发送到设备'), findsOneWidget);
+    expect(find.text('同步与发送'), findsOneWidget);
     expect(find.text('随身手机'), findsOneWidget);
     for (final text in ['立即同步', '允许写入', '资料库同步', '冲突', '使用移动数据自动同步']) {
       expect(find.textContaining(text), findsNothing);
@@ -242,10 +299,7 @@ void main() {
   testWidgets(
     'library sidebar opens sending page and returns to local notebooks',
     (tester) async {
-      tester.view.physicalSize = const Size(1100, 760);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1100, 760));
       final repository = await LibraryRepository.open(
         store: MemoryKeyValueStore(),
       );
@@ -314,5 +368,214 @@ void main() {
         });
       }
     });
+  }
+  testWidgets(
+    'library exchange confirms exact device and can stop independently',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller = _ExchangeAccount();
+      await _mount(tester, controller);
+      expect(find.text('笔记同步'), findsOneWidget);
+      expect(tester.widget<Switch>(_exchangeToggle(_device)).value, isFalse);
+      await tester.tap(_exchangeToggle(_device));
+      await tester.pumpAndSettle();
+      expect(find.text('开启笔记同步？'), findsOneWidget);
+      expect(find.textContaining('两端均开启后'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(controller.changes, isEmpty);
+      await tester.tap(_exchangeToggle(_device));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('开启同步'));
+      await tester.pumpAndSettle();
+      expect(controller.changes, [('phone-install', true)]);
+      expect(find.text('等待对端'), findsOneWidget);
+      expect(find.text('已同步'), findsNothing);
+      await tester.tap(_exchangeToggle(_device));
+      await tester.pumpAndSettle();
+      expect(controller.changes.last, ('phone-install', false));
+      expect(tester.widget<Switch>(_exchangeToggle(_tablet)).value, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('pending exchange leaves refresh back and other devices usable', (
+    tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final controller = _ExchangeAccount()..exchangeGate = Completer<void>();
+    await _mount(tester, controller);
+    await tester.tap(_exchangeToggle(_device));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('开启同步'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(_exchangeToggle(_device)).onChanged, isNull);
+    expect(
+      tester.widget<Switch>(_exchangeToggle(_tablet)).onChanged,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<IconButton>(find.byKey(const ValueKey('note-sync-back')))
+          .onPressed,
+      isNotNull,
+    );
+    await tester.tap(find.byKey(const ValueKey('note-sync-refresh')));
+    await tester.pumpAndSettle();
+    expect(controller.refreshes, 1);
+    controller.failExchange = true;
+    controller.exchangeGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('设置未完成，请重试'), findsOneWidget);
+    expect(
+      tester.widget<Switch>(_exchangeToggle(_device)).onChanged,
+      isNotNull,
+    );
+    expect(tester.widget<Switch>(_exchangeToggle(_device)).value, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final entry in [
+    ('narrow-light', const Size(360, 800), 1.0, Brightness.light),
+    ('narrow-large-dark', const Size(360, 800), 1.8, Brightness.dark),
+    ('wide-light', const Size(1100, 760), 1.0, Brightness.light),
+    ('wide-large-dark', const Size(1100, 900), 1.8, Brightness.dark),
+  ]) {
+    testWidgets('library exchange layout ${entry.$1}', (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller = _ExchangeAccount()
+        ..states['phone-install'] = NoteExchangeState.connected
+        ..states['tablet-install'] = NoteExchangeState.conflict;
+      final capture = GlobalKey();
+      await _mount(
+        tester,
+        controller,
+        size: entry.$2,
+        scale: entry.$3,
+        brightness: entry.$4,
+        capture: capture,
+      );
+      final heading = find.text(
+        entry.$1 == 'narrow-large-dark' ? '同步\n与发送' : '同步与发送',
+      );
+      expect(heading, findsOneWidget);
+      expect(tester.widget<Text>(heading).semanticsLabel, '同步与发送');
+      expect(find.text('已连接'), findsOneWidget);
+      expect(find.text('已同步'), findsNothing);
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('note-sync-back'))).dy,
+        greaterThanOrEqualTo(28),
+      );
+      await _captureExchange(tester, capture, '${entry.$1}-top');
+      await tester.ensureVisible(_exchangeToggle(_tablet));
+      await tester.pumpAndSettle();
+      await _captureExchange(tester, capture, '${entry.$1}-devices');
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(_exchangeToggle(_device));
+      await tester.tap(_exchangeToggle(_device));
+      await tester.pumpAndSettle();
+      await tester.tap(_exchangeToggle(_device));
+      await tester.pumpAndSettle();
+      await _captureExchange(tester, capture, '${entry.$1}-confirmation');
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+    });
+  }
+  testWidgets('settings cross-device entry opens sync and send page', (
+    tester,
+  ) async {
+    tester.useView(const Size(1100, 900));
+    final repository = await LibraryRepository.open(
+      store: MemoryKeyValueStore(),
+    );
+    final controller = _ExchangeAccount();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildNoteTheme(Brightness.light),
+        home: NoteSyncScope(
+          controller: controller,
+          child: SettingsScreen(repository: repository),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('note-sync-open')),
+      400,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('跨设备'), findsOneWidget);
+    expect(find.text('同步与发送'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('note-sync-open')));
+    await tester.pumpAndSettle();
+    expect(find.byType(NoteSyncPanel), findsOneWidget);
+    expect(find.text('笔记同步'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await repository.close();
+  });
+  for (final brightness in Brightness.values) {
+    testWidgets(
+      'same-name installations confirm exact peer ${brightness.name}',
+      (tester) async {
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        const first = NoteSyncDevice(
+          deviceId: 'same-phone',
+          name: '随身手机',
+          platform: 'android',
+          applicationId: 'note',
+          installationId: 'abcdef01',
+        );
+        const second = NoteSyncDevice(
+          deviceId: 'same-phone',
+          name: '随身手机',
+          platform: 'android',
+          applicationId: 'note',
+          installationId: 'abcdef02',
+        );
+        final controller = _ExchangeAccount()
+          ..devices = [first, second, _tablet];
+        final capture = GlobalKey();
+        await _mount(
+          tester,
+          controller,
+          size: const Size(360, 800),
+          scale: 1.8,
+          brightness: brightness,
+          capture: capture,
+        );
+        const firstLabel = '随身手机 · Android · 安装 abcdef01';
+        const secondLabel = '随身手机 · Android · 安装 abcdef02';
+        expect(find.text(firstLabel), findsOneWidget);
+        expect(find.text(secondLabel), findsOneWidget);
+        expect(find.text('阅读平板 · iPadOS'), findsOneWidget);
+        await tester.ensureVisible(_exchangeToggle(second));
+        await tester.pumpAndSettle();
+        await _captureExchange(
+          tester,
+          capture,
+          'same-name-${brightness.name}-list',
+        );
+        await tester.tap(_exchangeToggle(second));
+        await tester.pumpAndSettle();
+        expect(find.text('开启笔记同步？'), findsOneWidget);
+        expect(find.textContaining('$secondLabel\n两端均开启后'), findsOneWidget);
+        await _captureExchange(
+          tester,
+          capture,
+          'same-name-${brightness.name}-confirmation',
+        );
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text('开启同步'));
+        await tester.pumpAndSettle();
+        expect(controller.changes, [('abcdef02', true)]);
+        expect(tester.widget<Switch>(_exchangeToggle(first)).value, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
   }
 }

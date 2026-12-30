@@ -1,8 +1,5 @@
-import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,22 +18,17 @@ import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart' show NoteGlassSurface;
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Future<void> capture(WidgetTester tester, GlobalKey key, String name) async {
   await tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    final bytes = (await image.toByteData(format: ui.ImageByteFormat.png))!
-        .buffer
-        .asUint8List();
-    final file = File(
+    await saveTestFrame(
+      key,
       'artifacts/reports/verification/frontend-toolbar-round/selection/$name.jpg',
+      jpegQuality: 85,
     );
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(img.encodeJpg(img.decodePng(bytes)!, quality: 85));
-    image.dispose();
   });
 }
 
@@ -48,21 +40,11 @@ void main() {
     testWidgets(
       'image edit stays anchored and commits before the next edit $width',
       (tester) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 32, bottom: 20);
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          for (final entry in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              entry.key,
-            )..addFont(loadFontFixture(entry.value))).load();
-          }
-        });
+        tester.useView(
+          Size(width, 844),
+          padding: const FakeViewPadding(top: 32, bottom: 20),
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'toolbarDock': width < 500 ? 'right' : 'top'});
         final asset = await repo.putAsset(
@@ -388,34 +370,17 @@ void main() {
       testWidgets('selection equal cells types $width ${brightness.name}', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(
-          left: 12,
-          top: 44,
-          right: 18,
-          bottom: 34,
+        tester.useView(
+          Size(width, 844),
+          safeArea: const FakeViewPadding(
+            left: 12,
+            top: 44,
+            right: 18,
+            bottom: 34,
+          ),
+          textScale: 1.6,
         );
-        tester.view.viewPadding = const FakeViewPadding(
-          left: 12,
-          top: 44,
-          right: 18,
-          bottom: 34,
-        );
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final empty = await repo.createNotebook('选区间距');
         final note = empty.copyWith(
@@ -633,9 +598,7 @@ void main() {
   testWidgets(
     'selection retargets along safe paths without fades, including reversals',
     (tester) async {
-      tester.view.physicalSize = const Size(800, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(800, 844));
       final geometry = FloatingToolbarGeometry();
       final root = GlobalKey(), captureKey = GlobalKey();
       var y = 300.0;
@@ -767,9 +730,7 @@ void main() {
   testWidgets(
     'continuous geometry advances visible same-side position during drag',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(390, 844));
       final geometry = FloatingToolbarGeometry();
       final root = GlobalKey();
       var y = 400.0;
@@ -845,9 +806,7 @@ void main() {
   testWidgets(
     'moving selection releases held focus and rejects keyboard activation',
     (tester) async {
-      tester.view.physicalSize = const Size(800, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(800, 844));
       final geometry = FloatingToolbarGeometry();
       final root = GlobalKey();
       final focus = FocusNode();

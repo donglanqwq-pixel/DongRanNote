@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/editor_navigation.dart';
 import 'support/library_actions.dart';
 
@@ -100,10 +101,7 @@ void main() {
     WidgetTester tester,
     _OpeningStore raw,
   ) async {
-    tester.view.physicalSize = const Size(1200, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1200, 900));
     final store = await PageBlockStore.open(
       raw,
       snapshots: AutomaticSnapshotPolicy.standard,
@@ -150,15 +148,7 @@ void main() {
             ),
       ),
     );
-    await tester.runAsync(() async {
-      await (FontLoader('NotoSansSC')
-            ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-          .load();
-      await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-            rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-          ))
-          .load();
-    });
+    await tester.runAsync(loadTestFonts);
     await tester.pumpWidget(
       RepaintBoundary(
         key: captureKey,

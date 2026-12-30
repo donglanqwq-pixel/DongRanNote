@@ -17,6 +17,13 @@ class CountingMarker extends NoteObject {
         points: const [InkPoint(0, 0), InkPoint(100, 0, time: 100)],
       );
 
+  int typeReads = 0;
+  @override
+  ObjectType get type {
+    typeReads++;
+    return super.type;
+  }
+
   int brushReads = 0;
 
   @override
@@ -31,6 +38,47 @@ List<Map<String, dynamic>> canonical(List<NoteObject> objects) => [
 ];
 
 void main() {
+  test(
+    'empty sweeps stay out of the object list; later contact still erases',
+    () {
+      final marker = CountingMarker();
+      final editor = EditorController(
+        Notebook(
+          id: 'empty',
+          title: '',
+          pages: [
+            NotePage(id: 'p', objects: [marker]),
+          ],
+        ),
+      );
+      addTearDown(editor.dispose);
+      editor.beginTransaction();
+      marker.typeReads = 0;
+      expect(
+        editor.eraseAcrossPages({
+          0: [
+            const [Offset(300, 300)],
+          ],
+        }),
+        isFalse,
+      );
+      expect(marker.typeReads, 0);
+      expect(
+        editor.eraseAcrossPages({
+          0: [
+            const [Offset(50, 1)],
+          ],
+        }, wholeStroke: true),
+        isTrue,
+      );
+      editor.commitTransaction();
+      expect(editor.page.objects, isEmpty);
+      expect(editor.undoCount, 1);
+      editor.undo();
+      expect(editor.page.objects.single, same(marker));
+    },
+  );
+
   test(
     'repeated eraser sweeps reuse the same rectangular edge preparation',
     () {

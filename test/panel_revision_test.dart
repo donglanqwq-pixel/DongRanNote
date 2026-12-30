@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/editor_navigation.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
@@ -6,7 +7,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -54,25 +54,14 @@ void main() {
       testWidgets(
         'unified panels square colors values outside close hug $dark $width',
         (tester) async {
-          tester.view.physicalSize = Size(width, 844);
-          tester.view.devicePixelRatio = 1;
-          tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-          tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-          tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-          addTearDown(tester.view.reset);
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await tester.runAsync(() async {
-            for (final font in {
-              'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-              'packages/lucide_icons_flutter/Lucide':
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-              'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-            }.entries) {
-              await (FontLoader(
-                font.key,
-              )..addFont(loadFontFixture(font.value))).load();
-            }
-          });
+          tester.useView(
+            Size(width, 844),
+            safeArea: const FakeViewPadding(top: 44, bottom: 34),
+            textScale: 1.6,
+          );
+          await tester.runAsync(
+            () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+          );
           final store = MemoryKeyValueStore();
           final repo = await LibraryRepository.open(store: store);
           await repo.saveSettings({'theme': dark ? 'dark' : 'light'});

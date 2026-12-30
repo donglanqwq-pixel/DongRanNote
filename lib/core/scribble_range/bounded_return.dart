@@ -67,11 +67,7 @@ Set<String> _completeBoundedBodyReturns(
       continue;
     }
     budget.take(entry.display.length);
-    final points = [
-      for (final sample in entry.display)
-        objectToPage(entry.object, sample.point.offset),
-    ];
-    final stats = _boundedOutsideArcs(points, hull, budget);
+    final stats = _boundedOutsideArcs(entry.page, hull, budget);
     if (stats.bounded <= 0) continue;
     // Two unowned endpoints still describe an open continuation unless the
     // original stroke already met the established coverage requirement.

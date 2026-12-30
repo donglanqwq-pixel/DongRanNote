@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -181,9 +182,7 @@ Future<(LibraryRepository, List<MethodCall>)> _open(
 }) async {
   debugDefaultTargetPlatformOverride = TargetPlatform.android;
   addTearDown(() => debugDefaultTargetPlatformOverride = null);
-  tester.view.physicalSize = const Size(390, 844);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  tester.useView(const Size(390, 844));
   final calls = <MethodCall>[];
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(NativeDragRegistry.channel, (call) async {

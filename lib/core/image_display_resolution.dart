@@ -86,11 +86,9 @@ Map<String, ImagePixelDemand> pageImagePixelDemands(
       ),
     );
   }
-  for (final object in page.objects) {
+  for (final object in page.images) {
     final id = object.assetId;
-    if (object.type != ObjectType.image ||
-        id == null ||
-        !objectBounds(object).overlaps(visible)) {
+    if (id == null || !objectBounds(object).overlaps(visible)) {
       continue;
     }
     add(

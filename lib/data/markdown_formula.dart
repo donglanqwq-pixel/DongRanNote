@@ -3,26 +3,39 @@ import 'dart:ui' as ui;
 import 'package:val_latex_flutter/val_latex_flutter.dart' as tex;
 
 typedef FormulaKey = (String, bool);
-typedef PackedFormulas = Map<FormulaKey, List<Object?>>;
+typedef PackedFormulas = Map<FormulaKey, ({int weight, List<Object?> data})>;
 
 const formulaInk = ui.Color(0xff202a36);
 
 /// Measurements in em are independent of the viewport, zoom and pixel ratio.
 /// The vector recording is created only if the formula actually becomes visible.
 class FormulaCache {
+  // Pagination measures many more equations than the viewport paints. Evict
+  // native pictures independently, so a forward scan cannot erase the next
+  // page's measurements as it records the previous page.
   final _entries = <FormulaKey, _Formula>{};
+  final _pictures = <FormulaKey, ui.Picture>{};
+  int get pictureCount => _pictures.length;
+  int get layoutWeight => _weight;
+
   PackedFormulas pack() => {
-    for (final e in _entries.entries) e.key: tex.encodeLayout(e.value.layout),
+    for (final e in _entries.entries)
+      e.key: (weight: e.value.weight, data: e.value.pack()),
   };
 
   void adopt(PackedFormulas packed) {
     for (final e in packed.entries) {
-      if (_entries.containsKey(e.key)) continue;
-      final layout = tex.decodeLayout(e.value, [
-        tex.MathFont.latinModern,
-        tex.MathFont.stixTwo,
-      ]);
-      _insert(e.key, _Formula(layout));
+      if (!_entries.containsKey(e.key)) {
+        _insert(e.key, _Formula.packed(e.value.weight, e.value.data));
+      }
+    }
+  }
+
+  // Only immutable formula data travels from the library to an editor.
+  // Each view owns and releases its own native drawing resources.
+  void reuseLayouts(FormulaCache source) {
+    for (final e in source._entries.entries) {
+      if (!_entries.containsKey(e.key)) _insert(e.key, e.value);
     }
   }
 
@@ -36,27 +49,24 @@ class FormulaCache {
 
   _Formula _get(String source, bool display) {
     final key = (source, display);
-    var entry = _entries.remove(key);
-    if (entry == null) {
-      final layout = tex.layoutFormula(
-        tex.parseLatex(source),
-        options: tex.LayoutOptions(displayMode: display),
-      );
-      layouts++;
-      entry = _Formula(layout);
-      _insert(key, entry);
-    } else {
-      _entries[key] = entry;
-    }
+    final existing = _entries.remove(key);
+    if (existing != null) return _entries[key] = existing;
+    final layout = tex.layoutFormula(
+      tex.parseLatex(source),
+      options: tex.LayoutOptions(displayMode: display),
+    );
+    layouts++;
+    final entry = _Formula(layout);
+    _insert(key, entry);
     return entry;
   }
 
   void _insert(FormulaKey key, _Formula entry) {
     _weight += entry.weight;
-    while (_entries.isNotEmpty && (_entries.length >= 384 || _weight > 24000)) {
-      final victim = _entries.remove(_entries.keys.first)!;
-      _weight -= victim.weight;
-      victim.picture?.dispose();
+    while (_entries.isNotEmpty && _weight > 24000) {
+      final oldest = _entries.keys.first;
+      _weight -= _entries.remove(oldest)!.weight;
+      _pictures.remove(oldest)?.dispose();
     }
     _entries[key] = entry;
   }
@@ -71,8 +81,10 @@ class FormulaCache {
     double size,
     ui.Offset baseline,
   ) {
-    final item = _get(source, display);
-    if (item.picture == null) {
+    final key = (source, display);
+    var picture = _pictures.remove(key);
+    if (picture == null) {
+      final item = _get(source, display);
       final recorder = ui.PictureRecorder();
       _painter.paint(
         ui.Canvas(recorder),
@@ -81,28 +93,50 @@ class FormulaCache {
         fontSize: 16,
         color: formulaInk,
       );
-      item.picture = recorder.endRecording();
+      picture = recorder.endRecording();
       recordings++;
     }
+    if (_pictures.length >= 384) {
+      _pictures.remove(_pictures.keys.first)!.dispose();
+    }
+    _pictures[key] = picture;
     canvas.save();
     canvas.translate(baseline.dx, baseline.dy);
     canvas.scale(size / 16);
-    canvas.drawPicture(item.picture!);
+    canvas.drawPicture(picture);
     canvas.restore();
   }
 
   void dispose() {
-    for (final item in _entries.values) {
-      item.picture?.dispose();
+    for (final picture in _pictures.values) {
+      picture.dispose();
     }
+    _pictures.clear();
     _entries.clear();
+    _weight = 0;
     if (recordings > 0) _painter.dispose();
   }
 }
 
 class _Formula {
-  _Formula(this.layout);
-  final tex.MathLayout layout;
-  int get weight => layout.items.length + 1;
-  ui.Picture? picture;
+  _Formula(tex.MathLayout layout)
+    : _layout = layout,
+      weight = layout.items.length + 1;
+  _Formula.packed(this.weight, this._packed);
+
+  final int weight;
+  tex.MathLayout? _layout;
+  List<Object?>? _packed;
+
+  List<Object?> pack() => _packed ?? tex.encodeLayout(_layout!);
+
+  tex.MathLayout get layout {
+    if (_layout != null) return _layout!;
+    final value = tex.decodeLayout(_packed!, [
+      tex.MathFont.latinModern,
+      tex.MathFont.stixTwo,
+    ]);
+    _packed = null;
+    return _layout = value;
+  }
 }

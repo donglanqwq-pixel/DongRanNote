@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -87,7 +88,6 @@ class LibraryNoteDragCoordinator {
     required this.onEnd,
     required this.onHover,
     this.onTouchHoldChanged,
-    this.pointTarget,
   }) {
     bridge = BrowserNoteDragImplementation(
       sourceAt: (point) {
@@ -143,8 +143,6 @@ class LibraryNoteDragCoordinator {
         point != null &&
         nativeActive &&
         _nativeId == id) {
-      final pointTarget = this.pointTarget;
-      if (pointTarget != null) return pointTarget(id, point, commit);
       for (final target in targets.toList()) {
         if (_hit(target._key, point) && target.widget.canDrop(id)) {
           onHover(target.token);
@@ -174,26 +172,6 @@ class LibraryNoteDragCoordinator {
       _touchHolds.remove(pointer);
     }
     if (before != touchHeld) onTouchHoldChanged?.call();
-  }
-
-  /// Paper targets need the pointer position as well as the source identity.
-  /// Flutter callers use a DragTarget; this is the native/browser counterpart.
-  final bool Function(String id, Offset point, bool commit)? pointTarget;
-  bool? _flutterPointAccepted;
-
-  Offset? flutterPointerFor(String id, Offset feedbackOrigin) {
-    for (final source in sources) {
-      if (source._flutterActive && source.widget.id == id) {
-        return feedbackOrigin + source._hotspot;
-      }
-    }
-    return null;
-  }
-
-  bool acceptFlutterPoint(String id, Offset feedbackOrigin) {
-    final point = flutterPointerFor(id, feedbackOrigin);
-    return _flutterPointAccepted =
-        point != null && pointTarget?.call(id, point, true) == true;
   }
 
   late final BrowserNoteDragImplementation bridge;
@@ -261,7 +239,6 @@ class LibraryNoteDragSource extends StatefulWidget {
     this.prepareFiles,
     this.count = 1,
     this.iconOnly = false,
-    this.keepPointerClear = false,
     this.liftAbovePointer = false,
     this.localOnly = false,
   });
@@ -272,8 +249,12 @@ class LibraryNoteDragSource extends StatefulWidget {
   final int count;
   final bool enabled, iconOnly, localOnly;
 
-  /// Keep a paper target indicator visible below the lifted preview.
-  final bool keepPointerClear;
+  // Local drags draw the captured image directly. Only system drags have a
+  // consumer for a PNG, including Android's multiple-file handoff.
+  bool get _systemDrag => localOnly
+      ? prepareFiles != null && NativeDragRegistry.supportsMultipleFiles
+      : kIsWeb || NativeDragRegistry.supported;
+
   final bool liftAbovePointer;
   final double aspectRatio;
   final LibraryNoteDragCoordinator coordinator;
@@ -292,8 +273,6 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
   Offset _hotspot = Offset.zero;
   Offset dragAnchor(Offset pointer, Rect rect) => widget.liftAbovePointer
       ? Offset(previewSize.width / 2, previewSize.height + 36)
-      : widget.keepPointerClear
-      ? Offset(-16, previewSize.height + 16)
       : libraryNoteDragAnchor(pointer, rect, previewSize);
   double _liftProgress = .9;
   int _generation = 0;
@@ -329,6 +308,13 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
       _snapshot = null;
       _nativePreview = null;
       widget.coordinator.bridge.removeImage(_imageKey);
+    } else if (oldWidget._systemDrag != widget._systemDrag) {
+      if (!widget._systemDrag) {
+        _nativePreview = null;
+        widget.coordinator.bridge.removeImage(_imageKey);
+      } else if (_snapshot case final image?) {
+        unawaited(_encodePreview(image));
+      }
     }
   }
 
@@ -397,20 +383,30 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
       final previous = _snapshot;
       setState(() => _snapshot = image);
       previous?.dispose();
-      final encodingImage = image.clone();
-      final ByteData? png;
-      try {
-        png = await encodingImage.toByteData(format: ui.ImageByteFormat.png);
-      } finally {
-        encodingImage.dispose();
-      }
-      if (mounted && generation == _generation && png != null) {
-        final bytes = png.buffer.asUint8List();
-        if (NativeDragRegistry.supported) _nativePreview = bytes;
-        widget.coordinator.bridge.cacheImage(_imageKey, bytes, previewSize);
-      }
+      if (widget._systemDrag) await _encodePreview(image);
     } finally {
       if (generation == _generation) _capturing = false;
+    }
+  }
+
+  Future<void> _encodePreview(ui.Image image) async {
+    final retained = image.clone();
+    try {
+      final png = await retained.toByteData(format: ui.ImageByteFormat.png);
+      if (!mounted ||
+          !identical(image, _snapshot) ||
+          !widget._systemDrag ||
+          png == null) {
+        return;
+      }
+      final bytes = png.buffer.asUint8List();
+      if (kIsWeb) {
+        widget.coordinator.bridge.cacheImage(_imageKey, bytes, previewSize);
+      } else {
+        _nativePreview = bytes;
+      }
+    } finally {
+      retained.dispose();
     }
   }
 
@@ -496,12 +492,7 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
         prepareFiles: widget.prepareFiles,
         count: widget.count,
         hitTest: (point) =>
-            (!widget.localOnly ||
-                    (widget.prepareFiles != null &&
-                        NativeDragRegistry.supportsMultipleFiles)) &&
-                _canStart(point)
-            ? _rect(_sourceKey)
-            : null,
+            widget._systemDrag && _canStart(point) ? _rect(_sourceKey) : null,
         preview: (origin) {
           final bytes = _nativePreview, rect = _rect(_previewKey);
           if (bytes == null || rect == null) return null;
@@ -538,7 +529,6 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
             _liftProgress = .9;
             _flutterActive = true;
             _handedOff = widget.coordinator.nativeActive;
-            widget.coordinator._flutterPointAccepted = null;
             if (!widget.coordinator.nativeActive) {
               widget.coordinator.onStart(widget.id);
             }
@@ -547,11 +537,7 @@ class _LibraryNoteDragSourceState extends State<LibraryNoteDragSource> {
             _flutterActive = false;
             if (!mounted) return;
             if (!_handedOff && !widget.coordinator.nativeActive) {
-              final accepted =
-                  widget.coordinator._flutterPointAccepted ??
-                  details.wasAccepted;
-              widget.coordinator._flutterPointAccepted = null;
-              if (!accepted) _returnPreview(details.offset);
+              if (!details.wasAccepted) _returnPreview(details.offset);
               widget.coordinator.onEnd();
             }
             _dragPreview?.image?.dispose();

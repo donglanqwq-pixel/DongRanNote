@@ -1,11 +1,9 @@
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -40,20 +38,9 @@ void main() {
       tester.platformDispatcher.textScaleFactorTestValue = scale;
       addTearDown(tester.view.reset);
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-        await (FontLoader(
-          'MaterialIcons',
-        )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
-      });
+      await tester.runAsync(
+        () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+      );
       final store = MemoryKeyValueStore();
       final repo = await LibraryRepository.open(store: store);
       await repo.saveSettings({'theme': theme, 'toolbarDock': 'top'});
@@ -81,18 +68,7 @@ void main() {
       void withinSafeArea(Finder finder) => withinBounds(finder, safe);
 
       Future<void> capture(String name) => tester.runAsync(() async {
-        final image =
-            await (boundary.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        try {
-          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File('$prefix-$name.png');
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes!.buffer.asUint8List());
-        } finally {
-          image.dispose();
-        }
+        await saveTestFrame(boundary, '$prefix-$name.png');
       });
 
       Future<void> tap(String tooltip, {Finder? within}) async {

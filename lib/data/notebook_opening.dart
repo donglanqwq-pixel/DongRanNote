@@ -15,5 +15,10 @@ class NotebookOpening {
   final Notebook notebook;
   final int restoreEpoch;
   final String initialPageId;
+  // Hydration requests neighbours by ID, not in storage order.
+  late final _indices = {
+    for (final (index, id) in entry.pageIds.indexed) id: index,
+  };
+  int indexOf(String id) => _indices[id] ?? -1;
   bool get complete => notebook.pages.length == entry.pageIds.length;
 }

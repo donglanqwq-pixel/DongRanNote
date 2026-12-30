@@ -15,6 +15,7 @@ Future<void> _pumpControl(
   Size screenSize = const Size(800, 600),
   Brightness brightness = Brightness.light,
   ValueChanged<int>? onJump,
+  List<int>? pageNumbers,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -32,6 +33,7 @@ Future<void> _pumpControl(
                 page: page,
                 count: count,
                 onJump: onJump ?? (_) {},
+                pageNumbers: pageNumbers,
               ),
             ),
           ),
@@ -50,6 +52,53 @@ TextField _field(WidgetTester tester) =>
     tester.widget<TextField>(find.byKey(_input));
 
 void main() {
+  testWidgets('filtered navigation keeps physical page numbers', (
+    tester,
+  ) async {
+    final jumps = <int>[];
+    await _pumpControl(
+      tester,
+      page: 3,
+      count: 7,
+      pageNumbers: [1, 3, 7],
+      onJump: jumps.add,
+    );
+    expect(find.text('/ 7'), findsOneWidget);
+    await tester.tap(find.byKey(_previous));
+    await tester.tap(find.byKey(_next));
+    await tester.enterText(find.byKey(_input), '2');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.enterText(find.byKey(_input), '7');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    expect(jumps, [1, 7, 7]);
+
+    await _pumpControl(tester, page: 7, count: 7, pageNumbers: [1, 3, 7]);
+    expect(_button(tester, _next).onPressed, isNull);
+    expect(_field(tester).controller!.text, '7');
+  });
+
+  testWidgets('current blank sheet can navigate to nearest visible pages', (
+    tester,
+  ) async {
+    final jumps = <int>[];
+    await _pumpControl(
+      tester,
+      page: 4,
+      count: 7,
+      pageNumbers: [1, 7],
+      onJump: jumps.add,
+    );
+    expect(_field(tester).controller!.text, isEmpty);
+    await tester.enterText(find.byKey(_input), '4');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    expect(_field(tester).controller!.text, isEmpty);
+    await tester.tap(find.byKey(_previous));
+    await tester.tap(find.byKey(_next));
+    expect(jumps, [1, 7]);
+    await _pumpControl(tester, page: 4, count: 7, pageNumbers: [1, 4, 7]);
+    expect(_field(tester).controller!.text, '4');
+  });
+
   testWidgets('page row is compact and left aligned independently of total', (
     tester,
   ) async {

@@ -12,6 +12,7 @@ import '../core/models.dart';
 import '../data/library_repository.dart';
 import '../data/media_service.dart';
 import 'common.dart';
+import 'continuous_paper_clip.dart';
 import 'menu_motion.dart';
 import 'note_dialog.dart';
 import 'note_dialog_route.dart';

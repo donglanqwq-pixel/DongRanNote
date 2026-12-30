@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
@@ -24,9 +25,7 @@ void main() {
   testWidgets(
     'closing glass releases its blur before removal, toolbar stays stable',
     (tester) async {
-      tester.view.physicalSize = const Size(900, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(900, 700));
       final boundary = GlobalKey(), anchor = GlobalKey();
       late StateSetter update;
       var visible = false;

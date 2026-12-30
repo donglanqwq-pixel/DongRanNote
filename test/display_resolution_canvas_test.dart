@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/editor_controller.dart';
@@ -35,9 +36,7 @@ void main() {
   testWidgets(
     'continuous PDF plan keeps one neighbour each side at bounded resolution',
     (tester) async {
-      tester.view.physicalSize = const Size(600, 600);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(600, 600));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final media = _RecordingMedia(repo);
       final editor = EditorController(

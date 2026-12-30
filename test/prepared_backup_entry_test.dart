@@ -55,6 +55,30 @@ Future<Uint8List> assemble(
 );
 
 void main() {
+  test('mixed export keeps catalog order and shares validation across sources', () async {
+    final first = note('a', pageId: 'p1');
+    final second = note('b', pageId: 'p2');
+    final third = note('c', pageId: 'p3');
+    final cached = await prepared(second);
+    Future<Uint8List> export(List<Notebook> live, List<String> order) =>
+        assemblePreparedBackup(
+          notebooks: [cached],
+          live: live,
+          order: order,
+          assets: const {},
+          assetBytes: const {},
+          folders: const [],
+          settings: const {},
+          recent: const {},
+        );
+    final bytes = await export([third, first], ['a', 'b', 'c']);
+    final result = const SafeArchiveCodec().decode(bytes, expectBackup: true);
+    expect(result.snapshot.notebooks.map((n) => n.id), ['a', 'b', 'c']);
+    await expectLater(export([first], ['a', 'a']), throwsFormatException);
+    final collision = note('a', pageId: 'p2');
+    await expectLater(export([collision], ['a', 'b']), throwsFormatException);
+  });
+
   test('ink budget follows pages across live and cached backup paths', () async {
     const samples = [InkPoint(1, 2), InkPoint(3, 4, pressure: .7)];
     final first = note('first', pageId: 'first-page', points: samples);

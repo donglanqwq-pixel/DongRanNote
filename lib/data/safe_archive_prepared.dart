@@ -111,20 +111,8 @@ Future<Uint8List?> _prepareNotebookEntry(
   return shouldContinue() ? bytes : null;
 }
 
-/// Prepare an entry directly from the current verified model for immediate
-/// archive assembly. No derived-cache envelope is written or read.
+/// Build the same entry directly, without a derived-cache envelope.
 Future<PreparedNotebookExportEntry> prepareLiveNotebookExportEntry(
-  Notebook note,
-) {
-  if (kIsWeb) return _prepareLiveNotebookWorker(note);
-  return compute(
-    _prepareLiveNotebookWorker,
-    note,
-    debugLabel: 'notes.archive.prepareLive',
-  );
-}
-
-Future<PreparedNotebookExportEntry> _prepareLiveNotebookWorker(
   Notebook note,
 ) async => (await _prepareNotebookForAssembly(note, () => true))!;
 
@@ -200,17 +188,6 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
     }
   }
 
-  final literals = <String, List<int>>{};
-  void literal(String value) =>
-      append(literals.putIfAbsent(value, () => utf8.encode(value)));
-
-  void openMap(Map<String, dynamic> value, String arrayKey) {
-    final map = encoder.convert(value);
-    append(map, 0, map.length - 1);
-    if (value.isNotEmpty) literal(',');
-    literal('"$arrayKey":[');
-  }
-
   final ids = <String>{};
   final assets = <String>{};
   var points = 0;
@@ -228,7 +205,6 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
 
   final watch = Stopwatch()..start();
   final sliceUs = collectIndex ? 2000 : 4000;
-  const samplesPerBatch = 128, objectsPerBatch = 16;
   Future<bool> pause() async {
     await yieldPageWork();
     watch.reset();
@@ -237,105 +213,52 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
 
   bool sliceExpired() => watch.elapsedMicroseconds >= sliceUs;
 
-  final metadata = note.copyWith(pages: []).toJson()..remove('pages');
+  final metadata = note.toJsonFields();
   if (collectIndex) {
     claim(note.id);
     if (note.folderId != null) codec._validateId(note.folderId!);
     // Validate metadata without traversing or serializing any ink samples.
-    Notebook.fromMetadata(metadata, note.pages);
+    note.validateMetadata();
   }
-  openMap(metadata, 'pages');
+  final header = encoder.convert(metadata);
+  append(header, 0, header.length - 1);
+  append(utf8.encode(',"pages":['));
   for (var pi = 0; pi < note.pages.length; pi++) {
     if (!shouldContinue() || (sliceExpired() && !await pause())) return null;
     final page = note.pages[pi];
     var pagePoints = 0;
-    final pageJson = page.copyWith(objects: []).toJson()..remove('objects');
     if (collectIndex) {
       claim(page.id);
-      NotePage.fromJson({...pageJson, 'objects': <dynamic>[]});
+      NotePage.fromJson(page.toJsonFields(objects: const []));
       if (page.background.kind.hasSource && page.background.assetId == null) {
         throw const FormatException('底稿缺少原始资源');
       }
       asset(page.background.assetId);
     }
-    if (pi != 0) literal(',');
-    openMap(pageJson, 'objects');
-    var wroteObject = false;
-    void prefixObject() {
-      if (wroteObject) literal(',');
-      wroteObject = true;
+    void index(NoteObject object, Map<String, dynamic> json) {
+      claim(object.id, object: true);
+      if (object.groupId != null) codec._validateId(object.groupId!);
+      if (object.type == ObjectType.image && object.assetId == null) {
+        throw const FormatException('图片对象缺少资源');
+      }
+      asset(object.assetId);
+      pagePoints += object.points.length;
+      points += object.points.length;
+      codec.limits._checkInk(pagePoints, points);
+      NoteObject.fromJson(json);
     }
 
-    // Cold foreground export has already validated the model. Encode small
-    // objects together, without rebuilding their metadata or opening a second
-    // JSON encoder for a short points array.
-    final objectBatch = <Map<String, dynamic>>[];
-    var batchSamples = 0;
-    void flushObjects() {
-      if (objectBatch.isEmpty) return;
-      prefixObject();
-      final encoded = encoder.convert(objectBatch);
-      append(encoded, 1, encoded.length - 1);
-      objectBatch.clear();
-      batchSamples = 0;
-    }
-
-    for (var oi = 0; oi < page.objects.length; oi++) {
+    if (pi != 0) append(const [44]);
+    for (final chunk in pageJsonChunks(
+      page,
+      validateAndIndex: collectIndex ? index : null,
+    )) {
       if (!shouldContinue() || (sliceExpired() && !await pause())) return null;
-      final object = page.objects[oi];
-      final samples = object.points.length;
-      if (!collectIndex && samples <= samplesPerBatch) {
-        if (objectBatch.length == objectsPerBatch ||
-            batchSamples + samples > samplesPerBatch) {
-          flushObjects();
-        }
-        objectBatch.add(object.toJson());
-        batchSamples += samples;
-        continue;
-      }
-      flushObjects();
-      final objectJson =
-          object
-              .copyWith(points: [], inkCompacted: object.inkCompacted)
-              .toJson()
-            ..remove('points');
-      if (collectIndex) {
-        claim(object.id, object: true);
-        if (object.groupId != null) codec._validateId(object.groupId!);
-        if (object.type == ObjectType.image && object.assetId == null) {
-          throw const FormatException('图片对象缺少资源');
-        }
-        asset(object.assetId);
-        pagePoints += samples;
-        points += samples;
-        codec.limits._checkInk(pagePoints, points);
-        NoteObject.fromJson({...objectJson, 'points': <dynamic>[]});
-      }
-      prefixObject();
-      openMap(objectJson, 'points');
-      for (var at = 0; at < samples; at += samplesPerBatch) {
-        if (!shouldContinue() || (sliceExpired() && !await pause())) {
-          return null;
-        }
-        final end = (at + samplesPerBatch).clamp(0, samples);
-        final batch = <List<double>>[];
-        for (var i = at; i < end; i++) {
-          final json = object.points[i].toJson();
-          if (collectIndex) InkPoint.fromJson(json);
-          batch.add(json);
-        }
-        // Bound both conversion work and retained byte segments per long stroke.
-        final encoded = encoder.convert(batch);
-        if (at != 0) literal(',');
-        append(encoded, 1, encoded.length - 1);
-      }
-      literal(']}');
+      append(chunk);
     }
-    flushObjects();
     if (pagePoints > peakPagePoints) peakPagePoints = pagePoints;
-    literal(']}');
   }
-  literal(']}');
+  append(utf8.encode(']}'));
   final json = Uint8List(length);
   for (var i = 0; i < slabs.length; i++) {
     if (!shouldContinue() || (sliceExpired() && !await pause())) return null;
@@ -356,7 +279,7 @@ Future<PreparedNotebookExportEntry> parsePreparedNotebookExportEntry(
 ) async {
   // Own the bytes before awaiting; callers cannot mutate a validated entry.
   final owned = Uint8List.fromList(bytes);
-  if (!kIsWeb) {
+  if (!kIsWeb && owned.length >= 64 * 1024) {
     return compute(
       _parsePreparedNotebookEntry,
       owned,
@@ -455,97 +378,21 @@ Future<Uint8List> assemblePreparedBackup({
   required Map<String, Uint8List> assetBytes,
   required Map<String, String> recent,
   ArchiveLimits limits = const ArchiveLimits(),
-}) async {
-  final task = _PreparedBackupTask(
-    notebooks,
-    folders,
-    settings,
-    assets,
-    assetBytes,
-    recent,
+  List<Notebook> live = const [],
+  List<String>? order,
+}) => _encodeAsync(
+  _ArchivePayload(
+    LibrarySnapshot(
+      notebooks: live,
+      folders: folders,
+      settings: settings,
+      assets: assets,
+      assetBytes: assetBytes,
+      recent: recent,
+    ),
+    true,
     limits,
-  );
-  if (kIsWeb) return _assemblePreparedBackup(task);
-  return compute(
-    _assemblePreparedBackup,
-    task,
-    debugLabel: 'notes.archive.assemble',
-  );
-}
-
-class _PreparedBackupTask {
-  const _PreparedBackupTask(
-    this.notebooks,
-    this.folders,
-    this.settings,
-    this.assets,
-    this.assetBytes,
-    this.recent,
-    this.limits,
-  );
-  final List<PreparedNotebookExportEntry> notebooks;
-  final List<NoteFolder> folders;
-  final Map<String, dynamic> settings;
-  final Map<String, AssetRecord> assets;
-  final Map<String, Uint8List> assetBytes;
-  final Map<String, String> recent;
-  final ArchiveLimits limits;
-}
-
-Future<Uint8List> _assemblePreparedBackup(_PreparedBackupTask task) async {
-  final codec = SafeArchiveCodec(limits: task.limits);
-  final snapshot = LibrarySnapshot(
-    notebooks: [],
-    folders: task.folders,
-    settings: task.settings,
-    assets: task.assets,
-    assetBytes: task.assetBytes,
-    recent: task.recent,
-  );
-  final digests = <String, String>{};
-  if (kIsWeb) {
-    for (final asset in task.assetBytes.entries) {
-      digests['assets/${asset.key}'] = await codec._digestWeb(asset.value);
-    }
-  }
-  codec._validateSnapshot(snapshot, kIsWeb ? digests : null);
-  final ids = task.folders.map((f) => f.id).toSet();
-  final folderIds = Set<String>.of(ids);
-  var points = 0;
-  for (final note in task.notebooks) {
-    for (final id in note.ids) {
-      if (!ids.add(id)) throw const FormatException('包含重复文档、页面或对象 ID');
-    }
-    if (note.folderId != null && !folderIds.contains(note.folderId)) {
-      throw const FormatException('笔记引用不存在的文件夹');
-    }
-    for (final id in note.assetIds) {
-      if (!task.assets.containsKey(id) || !task.assetBytes.containsKey(id)) {
-        throw FormatException('笔记引用缺失资源：$id');
-      }
-    }
-    points += note.pointCount;
-    task.limits._checkInk(note._peakPagePoints, points);
-    if (kIsWeb) await yieldPageWork();
-  }
-  final shells = LibrarySnapshot(
-    notebooks: [for (final n in task.notebooks) Notebook(id: n.id, title: '')],
-    folders: task.folders,
-    settings: task.settings,
-    assets: task.assets,
-    assetBytes: task.assetBytes,
-    recent: task.recent,
-  );
-  final prepared = {
-    for (final n in task.notebooks)
-      'notebooks/${n.id}.json': (bytes: n._json, digest: n.digest),
-  };
-  return kIsWeb
-      ? codec._encodeWeb(
-          shells,
-          backup: true,
-          prepared: prepared,
-          validated: true,
-        )
-      : codec._encodeValidated(shells, true, prepared);
-}
+    prepared: notebooks,
+    order: order,
+  ),
+);

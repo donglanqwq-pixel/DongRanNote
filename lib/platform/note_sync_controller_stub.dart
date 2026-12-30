@@ -26,15 +26,6 @@ class UnavailableNoteSyncController extends NoteSyncController {
   Future<void> initialize() async {}
   @override
   Future<void> close() async {}
-  Never _unsupported() => throw UnsupportedError('当前平台尚未接通文件发送服务');
   @override
-  Future<void> configure({
-    required String origin,
-    required String prefix,
-    required NoteSyncEnrollment mode,
-    required String name,
-    required String secret,
-  }) async => _unsupported();
-  @override
-  Future<void> refresh() async => _unsupported();
+  Future<void> refresh() async => throw UnsupportedError('当前平台尚未接通文件发送服务');
 }

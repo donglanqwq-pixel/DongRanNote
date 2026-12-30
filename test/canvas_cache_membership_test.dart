@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -34,9 +35,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(800, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(800, 700));
       final original = strokes(BrushKind.pencil, 6);
       final h = f.Harness(
         repo,

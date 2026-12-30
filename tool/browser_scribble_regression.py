@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import re
 import threading
 import time
 from functools import partial
@@ -9,7 +10,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urljoin
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from browser_records import READ_DB
 
 
@@ -25,11 +26,15 @@ def main():
     micro_mode = p.add_mutually_exclusive_group()
     micro_mode.add_argument('--micro', action='store_true', help='Expect micro erase to execute')
     micro_mode.add_argument('--micro-retained', action='store_true', help='Expect the old build to retain this gesture')
+    p.add_argument('--sweep', choices=('parallel', 'cross'), default='parallel',
+                   help='Original parallel passes or a tight perpendicular sweep for unified intent')
     p.add_argument('--partial', action='store_true', help='Exercise a curved clipping remainder')
     p.add_argument('--dense', action='store_true', help='Exercise intersecting contours in dense ink')
     p.add_argument('--detached-dot', action='store_true', help='Complete a detached dot over the swept stem')
     p.add_argument('--large-block', action='store_true', help='Exercise whole-block deletion and exterior retention')
     p.add_argument('--matrix', action='store_true', help='Exercise a compact matrix equation written with the pen')
+    p.add_argument('--reopen', action='store_true',
+                   help='Also split a line with the eraser, reload and continue writing')
     p.add_argument('--ink-version', type=int, default=10, help='Expected version of newly written ink')
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -64,13 +69,33 @@ def main():
             provenance = context.request.get(urljoin(page.url, 'build-provenance.json'))
             assert provenance.ok, provenance.status
             evidence['build'] = provenance.json()
-            page.wait_for_function("document.querySelector('flt-semantics-placeholder, flt-semantics-host flt-semantics') != null")
-            placeholder = page.locator('flt-semantics-placeholder')
-            if placeholder.count():
-                placeholder.evaluate('(e) => e.click()')
-            page.add_style_tag(content='flt-semantics-host, flt-semantics-host * { pointer-events:none!important; }')
-            session = context.new_cdp_session(page)
-            session.send('Emulation.setFocusEmulationEnabled', {'enabled': True})
+            def library_ready():
+                page.wait_for_function(
+                    "document.querySelector('flt-semantics-placeholder, flt-semantics-host flt-semantics') != null")
+                placeholder = page.locator('flt-semantics-placeholder')
+                if placeholder.count():
+                    placeholder.evaluate('(e) => e.click()')
+                page.get_by_role('button', name='新建笔记', exact=True).wait_for()
+
+            def editor_ready():
+                page.get_by_role('button', name='书写笔', exact=True).wait_for()
+                page.add_style_tag(content='flt-semantics-host, flt-semantics-host * { pointer-events:none!important; }')
+                page.wait_for_timeout(800)
+
+            def check_book(stage):
+                data = page.evaluate(READ_DB)
+                ids = data['catalog']['notebooks']
+                assert len(ids) == 1, (stage, ids)
+                saved = data['notebook/' + ids[0]]
+                evidence[stage] = {'id': ids[0], 'title': saved['title']}
+                assert saved['title'] == title, (stage, saved['title'])
+                return ids[0]
+
+            def capture_failure(stage):
+                page.screenshot(path=args.output/(stage + '.jpg'), type='jpeg', quality=85)
+                evidence[stage + '_view'] = page.locator('body').aria_snapshot()
+
+            library_ready()
 
             def use(label):
                 node = page.get_by_role('button', name=label, exact=True).or_(
@@ -112,10 +137,21 @@ def main():
                 raise AssertionError(f'{label}: persistence has {len(objects)} objects')
 
             use('新建笔记')
-            page.keyboard.press('Control+a')
-            page.keyboard.insert_text('划删回归')
-            use('开始写')
-            page.get_by_role('button', name='书写笔', exact=True).wait_for()
+            title = '划删回归'
+            try:
+                name = page.get_by_role('textbox')
+                # Flutter initializes the accessible input on focus, not mount.
+                name.focus()
+                expect(name).to_have_value(re.compile(r'\S+'))
+                name.fill(title)
+                expect(name).to_have_value(title)
+                name.press('Enter')
+                editor_ready()
+                book_id = check_book('created')
+            except Exception:
+                capture_failure('opening')
+                raise
+            session = context.new_cdp_session(page)
             # Complete initial viewport handoff before measuring screen-space
             # positions: the first ink commit can still shift the blank page.
             draw([(560,576),(620,576)], 12, 12)
@@ -129,9 +165,19 @@ def main():
             before = observe('four original strokes', lambda o: len(o)==4)
             assert all(o['type']=='ink' and o['inkVersion']==args.ink_version for o in before)
 
-            gesture = [(510,391),(680,403),(510,418),(680,433),
-                       (510,449),(680,464),(510,477)]
-            draw(gesture, 12, 9)
+            def sweep(dy=0):
+                if args.sweep == 'cross':
+                    points = [(525 + i * 130 / 14, 391 if i % 2 == 0 else 477)
+                              for i in range(15)]
+                    subdivisions = 4
+                else:
+                    points = [(510,391),(680,403),(510,418),(680,433),
+                              (510,449),(680,464),(510,477)]
+                    subdivisions = 12
+                draw([(x, y+dy) for x, y in points], subdivisions, 9)
+
+            evidence['sweep'] = args.sweep
+            sweep()
             neighbor = before[-1]
             try:
                 observe('exactly the neighbor survives', lambda o: o == [neighbor])
@@ -159,10 +205,10 @@ def main():
                 written = observe('nine equation strokes are stored beside existing ink',
                                   lambda o: len(o) == len(equation) + 1 and o[0] == neighbor)
                 page.screenshot(path=args.output/'matrix-before.jpg', type='jpeg', quality=85)
-                sweep = [(48, 26), (253, 42), (255, 45), (30, 44), (27, 48), (256, 62),
+                matrix_sweep = [(48, 26), (253, 42), (255, 45), (30, 44), (27, 48), (256, 62),
                          (254, 67), (23, 57), (24, 62), (256, 79), (255, 85), (25, 73),
                          (27, 78), (251, 97), (250, 103), (30, 90)]
-                draw(matrix_points(sweep), 8, 7)
+                draw(matrix_points(matrix_sweep), 8, 7)
                 try:
                     observe('one compact sweep removes the equation and keeps existing ink',
                             lambda o: o == [neighbor])
@@ -215,7 +261,7 @@ def main():
                 stroke = with_curve[-1]
                 assert stroke['smoothing'] > 0, stroke['smoothing']
                 page.screenshot(path=args.output/'partial-before.jpg', type='jpeg', quality=80)
-                draw([(x,y-95) for x,y in gesture], 12, 9)
+                sweep(-95)
                 try:
                     retained = observe('curved stroke is clipped without re-smoothing',
                         lambda o: len(o)==2 and o[0]==neighbor and o[1]['id']==stroke['id']
@@ -242,7 +288,7 @@ def main():
                     lambda o: len(o)==kept_count+18 and o[:kept_count]==kept)
                 page.screenshot(path=args.output/'dense-before.jpg', type='jpeg', quality=80)
                 for i in range(2):
-                    draw(gesture, 12, 9)
+                    sweep()
                     try:
                         observe('one sweep deletes dense group only', lambda o: o==kept)
                     finally:
@@ -308,12 +354,56 @@ def main():
                 use('重做')
                 observe('redo restores exact exterior ink', lambda objects: objects == preserved)
                 evidence['large_block_undo_redo_exact'] = True
+            if args.reopen:
+                # A different tool now cuts one new stroke on the same page.
+                prior = observe('existing ink', lambda o: o and o[0] == neighbor)
+                draw([(475, 655), (734, 655)], 24, 10)
+                written = observe('new line', lambda o: o[:-1] == prior)
+                use('橡皮擦')
+                draw([(600, 627), (600, 683)], 12, 12)
+                split = observe('two separate fragments and unchanged neighbors',
+                                lambda o: o[:-2] == prior and o[-2]['id'] == written[-1]['id']
+                                and o[-1]['id'] not in {item['id'] for item in written})
+                assert all(0 < part['width'] < written[-1]['width'] for part in split[-2:])
+                assert split[-2]['position'][0] + split[-2]['width'] < split[-1]['position'][0]
+                use('撤销')
+                observe('one undo restores unsplit line', lambda o: o == written)
+                use('重做')
+                observe('one redo restores both fragments', lambda o: o == split)
+                evidence['eraser_split_undo_redo_exact'] = True
+                use('书写笔')
+                use('更多工具')
+                use('返回笔记库')
+                page.get_by_role('button', name='新建笔记', exact=True).wait_for()
+                page.reload(wait_until='networkidle')
+                try:
+                    library_ready()
+                    assert check_book('reloaded') == book_id
+                    book = page.get_by_role('button', name=re.compile('^'+title)).or_(
+                        page.get_by_role('group', name=re.compile('^'+title))).first
+                    book.wait_for()
+                    page.wait_for_timeout(500)
+                    box = book.bounding_box()
+                    page.mouse.click(box['x']+box['width']/2, box['y']+box['height']/2)
+                    editor_ready()
+                except Exception:
+                    capture_failure('reopen')
+                    raise
+                observe('reopen exact retained ink', lambda o: o == split)
+                page.screenshot(path=args.output/'reopened.jpg', type='jpeg', quality=85)
+                draw([(530, 550), (570, 590), (690, 557)], 12, 10)
+                observe('continue writing after reopening', lambda o: o[:-1] == split)
+                page.screenshot(path=args.output/'continued.jpg', type='jpeg', quality=85)
+                evidence['reopened_and_continued_exact'] = True
             assert not errors, errors
             evidence.update(browser=browser.version, ink_version=args.ink_version, before_count=4, after_count=1,
                             undo_exact=True, redo_exact=True, passed=True)
             save_report()
             context.close()
             browser.close()
+    except Exception as error:
+        evidence['failure'] = str(error)
+        raise
     finally:
         if not report_path.exists():
             save_report()

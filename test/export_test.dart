@@ -45,9 +45,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
     // Deterministic host-only stand-in for the system sans family.
-    await (FontLoader(
-      'sans-serif',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
+    await loadTestFonts([FixtureFont.genericSans]);
   });
   late LibraryRepository repository;
   late MediaService media;

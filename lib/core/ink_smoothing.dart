@@ -341,41 +341,142 @@ class InkBezierSegment {
   }
 }
 
-List<InkDisplaySample> _rawSamples(NoteObject object) {
-  final brush = object.brushPreset;
-  final result = <InkDisplaySample>[];
-  for (var i = 0; i < object.points.length; i++) {
-    final point = inkGeometryPoint(
-      object.points[i],
-      result.isEmpty ? null : result.last.point,
-      brush,
-    );
-    if (result.isNotEmpty && sameInkGeometrySample(result.last.point, point)) {
-      // A pointer-up event commonly repeats the last sample with a later time.
-      // It must not turn zero velocity into a new, wider end-cap.
-      result[result.length - 1] = InkDisplaySample(point, result.last.width);
-      continue;
-    }
-    result.add(
-      InkDisplaySample(
-        point,
-        inkPointWidth(point, i == 0 ? null : object.points[i - 1], brush),
-      ),
-    );
-  }
-  return result;
-}
-
 /// Fraction of an adjacent edge rounded around each original corner.
 /// Invalid programmatic input uses the backward-compatible default.
 double inkSmoothingRadius(double strength) =>
     (strength.isFinite ? strength.clamp(0.0, 1.0) : 1.0) / 2;
 
+typedef InkDisplayEdge = void Function(InkDisplaySample, InkDisplaySample?);
+
+/// Incremental hardware normalization and midpoint-spline edges. Consumers own
+/// their output; only two controls and the replaceable pen-tip tail are kept.
+class InkDisplaySampler {
+  InkDisplaySampler(double smoothing) : radius = inkSmoothingRadius(smoothing);
+  final double radius;
+  InkDisplaySample? _hardwareSample;
+  InkDisplaySample? _last, _beforeLast;
+  InkDisplaySample? tailStart, tailEnd;
+
+  void copyFrom(InkDisplaySampler source) {
+    _hardwareSample = source._hardwareSample;
+    _last = source._last;
+    _beforeLast = source._beforeLast;
+    tailStart = source.tailStart;
+    tailEnd = source.tailEnd;
+  }
+
+  /// Duplicate pointer-up samples retain the evaluated width but advance time.
+  bool _evaluate(InkPoint point, BrushPreset brush) {
+    final previous = _hardwareSample;
+    point = inkGeometryPoint(point, previous?.point, brush);
+    final duplicate =
+        previous != null && sameInkGeometrySample(previous.point, point);
+    _hardwareSample = InkDisplaySample(
+      point,
+      duplicate ? previous.width : inkPointWidth(point, previous?.point, brush),
+    );
+    return !duplicate;
+  }
+
+  bool addPoint(InkPoint point, BrushPreset brush, InkDisplayEdge append) {
+    if (!_evaluate(point, brush)) {
+      _last = _hardwareSample;
+      return false;
+    }
+    addSample(_hardwareSample!, append);
+    return true;
+  }
+
+  /// A null sink counts edges only: compaction rejects oversized meshes
+  /// without allocating flattened samples or reimplementing the spline.
+  int addSample(
+    InkDisplaySample sample,
+    InkDisplayEdge? append, {
+    int? maxEdges,
+  }) {
+    final last = _last, before = _beforeLast;
+    _beforeLast = last;
+    _last = sample;
+    if (maxEdges != null && maxEdges < 1) return 0;
+    if (last == null || radius == 0) {
+      append?.call(sample, last);
+      return 1;
+    }
+    final midpoint = InkDisplaySample.lerp(last, sample, radius);
+    tailStart = midpoint;
+    tailEnd = sample;
+    if (before == null) {
+      append?.call(midpoint, last);
+      return 1;
+    }
+    var previous = InkDisplaySample.lerp(before, last, radius);
+    final start = radius < .5
+        ? InkDisplaySample.lerp(last, before, radius)
+        : previous;
+    final curve = InkBezierSegment(start, last, midpoint);
+    final count = curve.subdivisions;
+    final edges = count + (radius < .5 ? 1 : 0);
+    if (maxEdges != null && edges > maxEdges) return 0;
+    if (append == null) return edges;
+    if (radius < .5) {
+      append(start, previous);
+      previous = start;
+    }
+    for (var i = 1; i <= count; i++) {
+      final next = curve.at(i / count);
+      append(next, previous);
+      previous = next;
+    }
+    return edges;
+  }
+
+  /// Consume completed hardware input without a normalized intermediate list.
+  /// One delayed control preserves the timestamp of repeated pointer-up events.
+  bool addPoints(
+    Iterable<InkPoint> points,
+    BrushPreset brush,
+    InkDisplayEdge append, {
+    int? maxSamples,
+    void Function(InkPoint)? onPoint,
+  }) {
+    var count = 0;
+    bool settle(InkDisplaySample sample) {
+      final edges = addSample(
+        sample,
+        append,
+        maxEdges: maxSamples == null ? null : maxSamples - count,
+      );
+      count += edges;
+      return edges != 0;
+    }
+
+    for (final point in points) {
+      onPoint?.call(point);
+      final previous = _hardwareSample;
+      if (_evaluate(point, brush) && previous != null && !settle(previous)) {
+        return false;
+      }
+    }
+    if (_hardwareSample case final sample?) {
+      if (!settle(sample)) return false;
+    }
+    if (tailEnd case final tail?) {
+      if (maxSamples != null && count >= maxSamples) return false;
+      append(tail, tailStart);
+    }
+    return true;
+  }
+
+  void clear() {
+    _hardwareSample = _last = _beforeLast = null;
+    tailStart = tailEnd = null;
+  }
+}
+
 /// Shared geometry for raster/Canvas, PDF vectors, selection, and erasing.
 /// The first and last samples are reached exactly, including two-point lines.
-List<InkDisplaySample> inkDisplaySamples(NoteObject object) {
-  return smoothInkDisplaySamples(_rawSamples(object), object.smoothing);
-}
+List<InkDisplaySample> inkDisplaySamples(NoteObject object) =>
+    _sampleInkObject(object)!;
 
 /// Smooth already evaluated nib samples. Used by rendering and by the completed
 /// stroke compactor's before/after check; widths must be computed from the real
@@ -383,7 +484,18 @@ List<InkDisplaySample> inkDisplaySamples(NoteObject object) {
 List<InkDisplaySample> smoothInkDisplaySamples(
   List<InkDisplaySample> raw,
   double smoothing,
-) => _smoothInkDisplaySamples(raw, smoothing)!;
+) {
+  if (raw.length < 2 || inkSmoothingRadius(smoothing) == 0) return raw;
+  final sampler = InkDisplaySampler(smoothing);
+  final result = <InkDisplaySample>[];
+  void append(InkDisplaySample sample, InkDisplaySample? previous) =>
+      result.add(sample);
+  for (final sample in raw) {
+    sampler.addSample(sample, append);
+  }
+  result.add(sampler.tailEnd!);
+  return result;
+}
 
 /// Same production tessellation, with an output allocation ceiling. Callers
 /// must separately bound raw-point processing; repeated input samples may
@@ -393,74 +505,41 @@ List<InkDisplaySample>? inkDisplaySamplesWithinBudget(
   required int maxSamples,
 }) {
   if (maxSamples < 1) return null;
-  return _smoothInkDisplaySamples(
-    _rawSamples(object),
-    object.smoothing,
-    maxSamples: maxSamples,
-  );
+  return _sampleInkObject(object, maxSamples: maxSamples);
 }
 
-List<InkDisplaySample>? _smoothInkDisplaySamples(
-  List<InkDisplaySample> raw,
-  double smoothing, {
-  int? maxSamples,
-}) {
-  if (raw.length < 2 || inkSmoothingRadius(smoothing) == 0) {
-    return maxSamples == null || raw.length <= maxSamples ? raw : null;
-  }
-  final radius = inkSmoothingRadius(smoothing);
+List<InkDisplaySample>? _sampleInkObject(NoteObject object, {int? maxSamples}) {
+  final sampler = InkDisplaySampler(object.smoothing);
+  final brush = object.brushPreset;
   final result = <InkDisplaySample>[];
-  bool fits(int count) =>
-      maxSamples == null || result.length + count <= maxSamples;
-  if (!fits(2)) return null;
-  result.add(raw.first);
-  var start = InkDisplaySample.lerp(raw[0], raw[1], radius);
-  result.add(start);
-  for (var i = 1; i < raw.length - 1; i++) {
-    if (radius < 0.5) {
-      if (!fits(1)) return null;
-      final cornerStart = InkDisplaySample.lerp(raw[i], raw[i - 1], radius);
-      result.add(cornerStart);
-      start = cornerStart;
-    }
-    final end = InkDisplaySample.lerp(raw[i], raw[i + 1], radius);
-    final curve = InkBezierSegment(start, raw[i], end);
-    if (!fits(curve.subdivisions)) return null;
-    result.addAll(curve.samples);
-    start = end;
+  void append(InkDisplaySample sample, InkDisplaySample? previous) =>
+      result.add(sample);
+  if (!sampler.addPoints(
+    object.points,
+    brush,
+    append,
+    maxSamples: maxSamples,
+  )) {
+    return null;
   }
-  if (!fits(1)) return null;
-  result.add(raw.last);
   return result;
 }
 
-/// Stable pencil grain follows the smoothed centerline at each original anchor
-/// instead of leaving dots behind on a raw corner that was rounded away.
-Iterable<(Offset, double)> inkGrainDots(NoteObject object) sync* {
-  if (usesPaperTooth(object.brushPreset) ||
-      object.brush != BrushKind.pencil ||
-      object.strokeWidth <= 1.5) {
-    return;
+/// Legacy pencil specks are anchored to the same smoothed samples during
+/// preview, recording, selection measurement and export.
+bool usesInkGrainDots(BrushPreset brush) =>
+    brush.kind == BrushKind.pencil &&
+    brush.width > 1.5 &&
+    !usesPaperTooth(brush);
+
+Iterable<(Offset, double)> inkGrainDots(NoteObject object) {
+  final brush = object.brushPreset;
+  if (!usesInkGrainDots(brush)) return const [];
+  final builder = InkGrainBuilder(brush);
+  for (final point in object.points) {
+    builder.add(point);
   }
-  final raw = _rawSamples(object);
-  final radius = inkSmoothingRadius(object.smoothing);
-  for (var i = 0; i < raw.length; i += 3) {
-    var sample = raw[i];
-    if (i > 0 && i < raw.length - 1) {
-      sample = InkBezierSegment(
-        InkDisplaySample.lerp(raw[i], raw[i - 1], radius),
-        raw[i],
-        InkDisplaySample.lerp(raw[i], raw[i + 1], radius),
-      ).at(0.5);
-    }
-    final point = sample.point;
-    final angle = point.orientation + i * 2.399963;
-    yield (
-      point.offset +
-          Offset(math.cos(angle), math.sin(angle)) * sample.width * 0.23,
-      math.max(0.12, sample.width * 0.07),
-    );
-  }
+  return builder.dots;
 }
 
 /// Live pencil texture without rebuilding every earlier anchor on each frame.
@@ -476,7 +555,6 @@ class InkGrainBuilder {
     _InkGrainView(this),
   );
   InkDisplaySample? _last, _beforeLast;
-  InkPoint? _rawPrevious;
   int sampleCount = 0, generatedDots = 0;
 
   /// Shares settled dots, replacing at most the last dot when the tail bends.
@@ -486,13 +564,7 @@ class InkGrainBuilder {
     .._prefixLength = dots.length
     .._last = _last
     .._beforeLast = _beforeLast
-    .._rawPrevious = _rawPrevious
     ..sampleCount = sampleCount;
-
-  bool get _enabled =>
-      !usesPaperTooth(brush) &&
-      brush.kind == BrushKind.pencil &&
-      brush.width > 1.5;
 
   (Offset, double) _dot(InkDisplaySample sample, int index) {
     generatedDots++;
@@ -505,16 +577,15 @@ class InkGrainBuilder {
   }
 
   void add(InkPoint point) {
-    if (!_enabled) return;
+    if (!usesInkGrainDots(brush)) return;
     final last = _last;
     if (last != null && sameInkGeometrySample(last.point, point)) {
       _last = InkDisplaySample(point, last.width);
-      _rawPrevious = point;
       return;
     }
     final current = InkDisplaySample(
       point,
-      inkPointWidth(point, _rawPrevious, brush),
+      inkPointWidth(point, last?.point, brush),
     );
     final previousIndex = sampleCount - 1;
     if (previousIndex > 0 && previousIndex % 3 == 0) {
@@ -535,7 +606,6 @@ class InkGrainBuilder {
     if (sampleCount % 3 == 0) _dots.add(_dot(current, sampleCount));
     _beforeLast = last;
     _last = current;
-    _rawPrevious = point;
     sampleCount++;
   }
 
@@ -544,7 +614,6 @@ class InkGrainBuilder {
     _previewPrefix = null;
     _prefixLength = 0;
     _last = _beforeLast = null;
-    _rawPrevious = null;
     sampleCount = generatedDots = 0;
   }
 }

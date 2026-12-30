@@ -1,10 +1,10 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/core/models.dart';
@@ -114,15 +114,7 @@ List<_DialogEntry> _entries() => [
   ),
 ];
 
-Future<void> _loadFonts(WidgetTester tester) => tester.runAsync(() async {
-  await (FontLoader(
-    'NotoSansSC',
-  )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-  await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-        rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-      ))
-      .load();
-});
+Future<void> _loadFonts(WidgetTester tester) => tester.runAsync(loadTestFonts);
 
 Future<void> _captureJpg(
   WidgetTester tester,
@@ -211,13 +203,11 @@ void main() {
       testWidgets(
         '${entry.id} renders shared glass at 390/1.6 ${brightness.name}',
         (tester) async {
-          tester.view.physicalSize = const Size(390, 844);
-          tester.view.devicePixelRatio = 1;
-          tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-          tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-          tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-          addTearDown(tester.view.reset);
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          tester.useView(
+            const Size(390, 844),
+            safeArea: const FakeViewPadding(top: 44, bottom: 34),
+            textScale: 1.6,
+          );
           await _loadFonts(tester);
           final boundary = GlobalKey();
           Object? result;
@@ -288,13 +278,11 @@ void main() {
   testWidgets('request text keeps actions reachable above the keyboard', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-    addTearDown(tester.view.reset);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.useView(
+      const Size(390, 844),
+      safeArea: const FakeViewPadding(top: 44, bottom: 34),
+      textScale: 1.6,
+    );
     await _loadFonts(tester);
     Object? result;
     await _pumpHost(
@@ -431,13 +419,11 @@ void main() {
     testWidgets(
       'brush preset text keeps parameters on one line ${brightness.name}',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          const Size(390, 844),
+          safeArea: const FakeViewPadding(top: 44, bottom: 34),
+          textScale: 1.6,
+        );
         await _loadFonts(tester);
         final boundary = GlobalKey();
         await _pumpHost(
@@ -481,13 +467,11 @@ void main() {
   testWidgets('brush preset list scrolls to the last row and its actions', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-    addTearDown(tester.view.reset);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.useView(
+      const Size(390, 844),
+      safeArea: const FakeViewPadding(top: 44, bottom: 34),
+      textScale: 1.6,
+    );
     await _loadFonts(tester);
     final boundary = GlobalKey();
     await _pumpHost(
@@ -528,11 +512,7 @@ void main() {
   testWidgets('brush presets render at 1180 width without text squeeze', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1180, 900);
-    tester.view.devicePixelRatio = 1;
-    tester.platformDispatcher.textScaleFactorTestValue = 1;
-    addTearDown(tester.view.reset);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.useView(const Size(1180, 900), textScale: 1);
     await _loadFonts(tester);
     final boundary = GlobalKey();
     await _pumpHost(
@@ -569,13 +549,11 @@ void main() {
   testWidgets('brush presets enter and exit frames keep actions reachable', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-    addTearDown(tester.view.reset);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.useView(
+      const Size(390, 844),
+      safeArea: const FakeViewPadding(top: 44, bottom: 34),
+      textScale: 1.6,
+    );
     await _loadFonts(tester);
     final boundary = GlobalKey();
     await _pumpHost(

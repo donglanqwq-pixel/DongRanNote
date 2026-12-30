@@ -31,7 +31,8 @@ Map<String, List<double>>? researchMemberFeatures(
     }
   }
   final result = context?.features(ids, fragments);
-  assert((reason == 'allowed') == (result != null));
+  if (result != null && reason == 'member_distance_budget') reason = 'allowed_by_index';
+  assert(reason.startsWith('allowed') == (result != null));
   researchSelectionTrace.add({
     'stage': 'member_feature_refusal_reason', 'reason': reason,
     'segments': segments, 'estimated_checks_until_refusal': checks,
@@ -128,8 +129,10 @@ def prepare(trace, output, distance_work=False, turn_work=False):
                 source = "import 'measured_member_geometry.dart' as measured;\n" + source
             source = replace_once(source, 'final features = context?.features(',
                                   'final features = researchMemberFeatures(context,')
-            source = replace_once(source, 'final additional = context!.features(',
-                                  'final additional = researchMemberFeatures(context,')
+            # Archived paired traces measured the optional batch separately.
+            if 'final additional = context!.features(' in source:
+                source = replace_once(source, 'final additional = context!.features(',
+                                      'final additional = researchMemberFeatures(context,')
             source = replace_once(source, "  final delimiters = _pairedDelimiterDecisions(entries, clipped, recallAnchors);",
                 "  researchSelectionTrace.add({'stage':'initial_learned_gate_reason',\n"
                 "    'allow_learned':allowLearned,'entry_count':entries.length,\n"
@@ -142,7 +145,7 @@ def prepare(trace, output, distance_work=False, turn_work=False):
                 source = replace_once(source,
                     '  final result = context?.features(ids, fragments);',
                     "  final result = context?.features(ids, fragments);\n"
-                    "  if (context != null && reason == 'member_distance_budget') {\n"
+                    "  if (result == null && context != null && reason == 'member_distance_budget') {\n"
                     "    researchCountFeatureWork(context, ids, fragments);\n  }")
                 source += DISTANCE_WORK
             if turn_work:
@@ -168,8 +171,8 @@ def prepare(trace, output, distance_work=False, turn_work=False):
             'double _pointDistance(Offset q, Offset a, Offset b) {',
             'double _pointDistance(Offset q, Offset a, Offset b) {\n  researchDistanceWork++;')
         geometry = replace_once(geometry,
-            '        final c = starts[j], d = ends[j];',
-            '        researchDistanceWork++;\n        final c = starts[j], d = ends[j];')
+            '        final c = starts[i], d = ends[i];',
+            '        researchDistanceWork++;\n        final c = starts[i], d = ends[i];')
         partition = (root/'content_partition.dart').read_text(encoding='utf-8')
         partition = replace_once(partition, "part of 'member_geometry.dart';",
             "part of 'measured_member_geometry.dart';")

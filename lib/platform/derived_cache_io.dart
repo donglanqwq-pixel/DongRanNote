@@ -1,10 +1,10 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import '../core/serial_queue.dart';
 import '../data/derived_cache.dart';
 import '../data/derived_cache_codec.dart';
 import '../data/idle_page_scope.dart';
@@ -12,7 +12,7 @@ import '../data/idle_page_scope.dart';
 class FileDerivedCache implements DerivedCache {
   FileDerivedCache(this.directory);
   final Directory directory;
-  static final _queues = <String, Future<void>>{};
+  static final _writes = DirectoryQueue();
   bool _closed = false;
   String get _queueKey => directory.absolute.uri.normalizePath().toString();
   late final Future<bool> _trustedRoot = _checkRoot();
@@ -52,59 +52,54 @@ class FileDerivedCache implements DerivedCache {
     bool strict = false,
   }) async {
     if (_closed) return fallback;
-    final key = _queueKey;
-    final previous = _queues[key] ?? Future<void>.value();
-    final done = Completer<void>();
-    _queues[key] = done.future;
-    RandomAccessFile? lock;
-    try {
-      await previous;
-      if (_closed) return fallback;
-      final type = await FileSystemEntity.type(
-        directory.path,
-        followLinks: false,
-      );
-      if (existingOnly && type == FileSystemEntityType.notFound) {
-        return fallback;
-      }
-      if (!await _trustedRoot ||
-          (type != FileSystemEntityType.directory &&
-              type != FileSystemEntityType.notFound)) {
-        throw FileSystemException(
-          'Cache directory is not a regular private directory',
-          directory.path,
-        );
-      }
-      if (type == FileSystemEntityType.notFound) {
-        await directory.create(recursive: true);
-      }
-      if (!await _regular(
-        File('${directory.path}/cache.lock'),
-        allowMissing: true,
-      )) {
-        throw FileSystemException(
-          'Cache lock is not a regular file',
-          directory.path,
-        );
-      }
-      lock = await File('${directory.path}/cache.lock')
-          .open(mode: FileMode.append);
-      await lock.lock(strict ? FileLock.exclusive : FileLock.blockingExclusive);
-      return await body();
-    } catch (_) {
-      if (strict) rethrow;
-      return fallback;
-    } finally {
-      Object? closeError;
+    return _writes.run(_queueKey, () async {
+      RandomAccessFile? lock;
       try {
-        await lock?.close();
-      } catch (error) {
-        closeError = error;
+        if (_closed) return fallback;
+        final type = await FileSystemEntity.type(
+          directory.path,
+          followLinks: false,
+        );
+        if (existingOnly && type == FileSystemEntityType.notFound) {
+          return fallback;
+        }
+        if (!await _trustedRoot ||
+            (type != FileSystemEntityType.directory &&
+                type != FileSystemEntityType.notFound)) {
+          throw FileSystemException(
+            'Cache directory is not a regular private directory',
+            directory.path,
+          );
+        }
+        if (type == FileSystemEntityType.notFound) {
+          await directory.create(recursive: true);
+        }
+        if (!await _regular(
+          File('${directory.path}/cache.lock'),
+          allowMissing: true,
+        )) {
+          throw FileSystemException(
+            'Cache lock is not a regular file',
+            directory.path,
+          );
+        }
+        lock = await File('${directory.path}/cache.lock')
+            .open(mode: FileMode.append);
+        await lock.lock(
+          strict ? FileLock.exclusive : FileLock.blockingExclusive,
+        );
+        return await body();
+      } catch (_) {
+        if (strict) rethrow;
+        return fallback;
+      } finally {
+        try {
+          await lock?.close();
+        } catch (_) {
+          if (strict) rethrow;
+        }
       }
-      done.complete();
-      if (identical(_queues[key], done.future)) _queues.remove(key);
-      if (strict && closeError != null) throw closeError;
-    }
+    });
   }
 
   File _file(String key) =>
@@ -283,6 +278,6 @@ class FileDerivedCache implements DerivedCache {
   @override
   Future<void> close() async {
     _closed = true;
-    await _queues[_queueKey];
+    await _writes.pending(_queueKey);
   }
 }

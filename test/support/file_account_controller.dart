@@ -25,17 +25,6 @@ class FakeFileAccountController extends NoteSyncController {
   List<NoteSyncDevice> devices = [];
   @override
   Future<void> initialize() async {}
-  int configurations = 0;
-  @override
-  Future<void> configure({
-    required String origin,
-    required String prefix,
-    required NoteSyncEnrollment mode,
-    required String name,
-    required String secret,
-  }) async {
-    configurations++;
-  }
   @override
   Future<void> refresh() async {
     notifyListeners();

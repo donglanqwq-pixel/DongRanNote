@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:io';
@@ -5,7 +6,6 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -39,15 +39,7 @@ List<_ModalEntry> _entries() => [
   }),
 ];
 
-Future<void> _loadFonts(WidgetTester tester) => tester.runAsync(() async {
-  await (FontLoader(
-    'NotoSansSC',
-  )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-  await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-        rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-      ))
-      .load();
-});
+Future<void> _loadFonts(WidgetTester tester) => tester.runAsync(loadTestFonts);
 
 Future<void> _captureJpg(
   WidgetTester tester,
@@ -132,13 +124,11 @@ Future<void> _pumpHost(
   double textScale = 1.6,
   GlobalKey? boundary,
 }) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1;
-  tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-  tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-  tester.platformDispatcher.textScaleFactorTestValue = textScale;
-  addTearDown(tester.view.reset);
-  addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+  tester.useView(
+    size,
+    safeArea: const FakeViewPadding(top: 44, bottom: 34),
+    textScale: textScale,
+  );
   await tester.pumpWidget(
     RepaintBoundary(
       key: boundary,

@@ -38,6 +38,37 @@ Future<Uint8List> raster(InkOutlineBuilder outline) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'a burst builds only the visible tip, including an unread prefix',
+    () async {
+      const brush = BrushPreset(
+        kind: BrushKind.pencil,
+        width: 5,
+        smoothing: .8,
+      );
+      final source = InkOutlineBuilder(brush);
+      final direct = InkOutlineBuilder(brush);
+      final points = samples(40);
+      for (final point in points) {
+        source.add(point);
+        direct.add(point);
+        direct.path;
+      }
+      final edges = source.geometryEdges;
+      final next = source.previewContinuation();
+      final expected = await raster(direct);
+      expectSameRgba(
+        await raster(next),
+        expected,
+        'pending tip on a borrowed prefix',
+      );
+      expectSameRgba(await raster(source), expected, 'deferred tip');
+      expect(source.geometryEdges, edges + 1);
+      expect(direct.geometryEdges - source.geometryEdges, points.length - 2);
+    },
+  );
+
   test(
     'provisional continuation preserves all brush geometry and alpha',
     () async {

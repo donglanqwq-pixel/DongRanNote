@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/ui/editor_utility_panels.dart';
@@ -15,9 +16,7 @@ class _Control {
 }
 
 Future<void> _mount(WidgetTester tester, _Control control, double width) async {
-  tester.view.physicalSize = Size(width, 844);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  tester.useView(Size(width, 844));
   addTearDown(control.geometry.dispose);
   addTearDown(control.focus.dispose);
   await tester.pumpWidget(

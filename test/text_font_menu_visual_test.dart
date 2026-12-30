@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
@@ -6,7 +5,6 @@ import 'package:flutter/gestures.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
@@ -19,6 +17,8 @@ import 'package:lightweight_notes/ui/editor_dialogs.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 dynamic cardGeometry(WidgetTester tester) =>
@@ -41,26 +41,12 @@ Future<void> jpeg(
   String directory = 'artifacts/reports/verification/card-material-20261125',
 }) async {
   await tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final data = (await image.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      ))!;
-      final raster = img.Image.fromBytes(
-        width: image.width,
-        height: image.height,
-        bytes: data.buffer,
-        numChannels: 4,
-        order: img.ChannelOrder.rgba,
-      );
-      final file = File('$directory/$name.jpg');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(img.encodeJpg(raster, quality: 88));
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      key,
+      '$directory/$name.jpg',
+      jpegQuality: 88,
+      rawRgba: true,
+    );
   });
 }
 
@@ -81,24 +67,14 @@ Future<List<int>> pixel(
   }
 }))!;
 
-Future<void> loadMenuFonts(WidgetTester tester) => tester.runAsync(() async {
-  for (final font in {
-    'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-    'packages/lucide_icons_flutter/Lucide':
-        'packages/lucide_icons_flutter/assets/lucide.ttf',
-  }.entries) {
-    await (FontLoader(font.key)..addFont(loadFontFixture(font.value))).load();
-  }
-});
+Future<void> loadMenuFonts(WidgetTester tester) => tester.runAsync(loadTestFonts);
 
 void main() {
   for (final closeMode in ['canvas', 'escape', 'close-button']) {
     testWidgets(
       'editor settings nested menu clears after $closeMode dismissal and reopens',
       (tester) async {
-        tester.view.physicalSize = const Size(1280, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1280, 900));
         await loadMenuFonts(tester);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': 'dark'});
@@ -220,9 +196,7 @@ void main() {
   testWidgets(
     'source removal cancels a pointer already held on the live button',
     (tester) async {
-      tester.view.physicalSize = const Size(620, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(620, 700));
       await loadMenuFonts(tester);
       final capture = GlobalKey();
       final anchor = GlobalKey<NoteCardMenuAnchorState>();
@@ -303,9 +277,7 @@ void main() {
   testWidgets(
     'real editor settings value outside drawer preserves settings group and follows scroll',
     (tester) async {
-      tester.view.physicalSize = const Size(1280, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1280, 900));
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': 'dark'});
@@ -483,11 +455,7 @@ void main() {
   testWidgets(
     'real editor nested font and alignment menu preserve toolbar text panel',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 900);
-      tester.view.devicePixelRatio = 1;
-      tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.useView(const Size(390, 900), textScale: 1.6);
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': 'dark'});
@@ -580,9 +548,7 @@ void main() {
   testWidgets(
     'live button still hovers and background scrolls without dismissing menu',
     (tester) async {
-      tester.view.physicalSize = const Size(620, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(620, 700));
       await loadMenuFonts(tester);
       final capture = GlobalKey();
       final scroll = ScrollController();
@@ -731,9 +697,7 @@ void main() {
   testWidgets(
     'open menu keeps live source aligned after window width changes',
     (tester) async {
-      tester.view.physicalSize = const Size(620, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(620, 700));
       await loadMenuFonts(tester);
       final capture = GlobalKey();
       await tester.pumpWidget(
@@ -798,9 +762,7 @@ void main() {
   testWidgets(
     'removing source dispatches now and retains disabled exit for 280ms',
     (tester) async {
-      tester.view.physicalSize = const Size(620, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(620, 700));
       await loadMenuFonts(tester);
       final capture = GlobalKey();
       var visible = true, dispatches = 0, sourceOpens = 0;
@@ -914,9 +876,7 @@ void main() {
   testWidgets('menu first reveal and reverse fade have no opaque sliver', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(620, 700);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(620, 700));
     await loadMenuFonts(tester);
     final capture = GlobalKey();
     await tester.pumpWidget(
@@ -1023,9 +983,7 @@ void main() {
     testWidgets(
       'genuinely narrow font menu connects ${bottom ? 'up' : 'down'}',
       (tester) async {
-        tester.view.physicalSize = const Size(240, 800);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(240, 800));
         await loadMenuFonts(tester);
         final capture = GlobalKey();
         await tester.pumpWidget(
@@ -1083,9 +1041,7 @@ void main() {
       testWidgets(
         'real text panel font and alignment $width ${brightness.name}',
         (tester) async {
-          tester.view.physicalSize = Size(width, 900);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
+          tester.useView(Size(width, 900));
           await tester.runAsync(() async {
             for (final font in {
               'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',

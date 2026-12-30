@@ -1,9 +1,11 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
@@ -12,10 +14,10 @@ void main() {
   testWidgets('a secondary drag survives reflow, release, cancel and re-grab', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1180, 820);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-    addTearDown(tester.view.reset);
+    tester.useView(
+      const Size(1180, 820),
+      padding: const FakeViewPadding(top: 44, bottom: 34),
+    );
     final saved = <ToolbarPlacement>[];
     await tester.pumpWidget(
       MaterialApp(
@@ -79,19 +81,12 @@ void main() {
     testWidgets(
       'staged rotation painted envelopes stay inside toolbar throughout width=$width',
       (tester) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        addTearDown(tester.view.reset);
+        tester.useView(
+          Size(width, 844),
+          padding: const FakeViewPadding(top: 44, bottom: 34),
+        );
         final boundary = GlobalKey();
-        await tester.runAsync(() async {
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
         await tester.pumpWidget(
           MaterialApp(
             theme: ThemeData(
@@ -184,19 +179,10 @@ void main() {
             }
           }
           await tester.runAsync(() async {
-            final image =
-                await (boundary.currentContext!.findRenderObject()!
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            );
-            final file = File(
+            await saveTestFrame(
+              boundary,
               'artifacts/reports/verification/pencil/components/rotation-${width.toInt()}-$elapsed.png',
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(bytes!.buffer.asUint8List());
-            image.dispose();
           });
         }
         await gesture.up();
@@ -207,16 +193,8 @@ void main() {
   }
 
   testWidgets('toolbar transition preserves drag and controls', (tester) async {
-    tester.view.physicalSize = const Size(800, 600);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.runAsync(() async {
-      await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-            rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-          ))
-          .load();
-    });
+    tester.useView(const Size(800, 600));
+    await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
     final boundaryKey = GlobalKey();
     final saved = <ToolbarPlacement>[];
     var presses = 0;

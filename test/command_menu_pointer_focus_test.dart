@@ -1,15 +1,15 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -17,25 +17,12 @@ void main() {
     testWidgets(
       'one menu highlight follows pointer then keyboard connected=$connected',
       (tester) async {
-        tester.view.physicalSize = const Size(620, 600);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(620, 600));
         final strategy = FocusManager.instance.highlightStrategy;
         FocusManager.instance.highlightStrategy =
             FocusHighlightStrategy.alwaysTraditional;
         addTearDown(() => FocusManager.instance.highlightStrategy = strategy);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final boundary = GlobalKey();
         String? selected;
         final entries = <PopupMenuEntry<String>>[
@@ -149,26 +136,12 @@ void main() {
           );
         }
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = await image.toByteData(
-            format: ui.ImageByteFormat.rawRgba,
-          );
-          final raster = img.Image.fromBytes(
-            width: image.width,
-            height: image.height,
-            bytes: bytes!.buffer,
-            numChannels: 4,
-            order: img.ChannelOrder.rgba,
-          );
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/card-material-20261125/hover-$connected.jpg',
+            jpegQuality: 88,
+            rawRgba: true,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(img.encodeJpg(raster, quality: 88));
-          image.dispose();
         });
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pump();

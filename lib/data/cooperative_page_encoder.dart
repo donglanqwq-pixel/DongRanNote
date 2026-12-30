@@ -3,84 +3,116 @@ import 'dart:typed_data';
 
 import '../core/models.dart';
 
-/// Web compute() shares the UI event loop. Yield between small groups of
-/// samples instead of building and encoding a whole page in one synchronous
-/// turn. Models are immutable; no live editor state is read across a yield.
-/// JSON field order and values stay identical to NotePage.toJson().
+/// A bounded sequence of UTF-8 chunks. Save, exchange and archive writers use
+/// the same field order as the ordinary model serializer. Only the caller knows
+/// whether to pause, abort, or enforce a byte budget between chunks.
+Iterable<List<int>> pageJsonChunks(
+  NotePage page, {
+  void Function(NoteObject object, Map<String, dynamic> json)? validateAndIndex,
+}) {
+  const maxSamples = 128;
+  final encoder = JsonUtf8Encoder();
+  List<int> arrayContents(List<Object?> values) {
+    final bytes = encoder.convert(values);
+    return bytes is Uint8List
+        ? Uint8List.sublistView(bytes, 1, bytes.length - 1)
+        : bytes.sublist(1, bytes.length - 1);
+  }
+
+  Iterable<List<int>> samples(NoteObject object) sync* {
+    final points = object.points;
+    for (var i = 0; i < points.length; i += maxSamples) {
+      final end = (i + maxSamples).clamp(0, points.length);
+      final batch = [for (var j = i; j < end; j++) points[j].toJson()];
+      if (validateAndIndex != null) {
+        for (final point in batch) {
+          InkPoint.fromJson(point);
+        }
+      }
+      if (i > 0) yield const [44]; // comma between batches
+      yield arrayContents(batch);
+    }
+  }
+
+  Iterable<List<int>> objects() sync* {
+    var i = 0;
+    while (i < page.objects.length) {
+      if (i > 0) yield const [44];
+      final first = page.objects[i];
+      if (first.points.length > maxSamples) {
+        final fields = first.toJsonFields(points: const []);
+        validateAndIndex?.call(first, fields);
+        yield* _streamArray(fields, 'points', samples(first));
+        i++;
+        continue;
+      }
+      final batch = <Map<String, dynamic>>[];
+      var count = 0;
+      while (i < page.objects.length && batch.length < 16) {
+        final object = page.objects[i];
+        count += object.points.length;
+        if (count > maxSamples) break;
+        final json = object.toJson();
+        validateAndIndex?.call(object, json);
+        batch.add(json);
+        i++;
+      }
+      yield arrayContents(batch);
+    }
+  }
+
+  return _streamArray(
+    page.toJsonFields(objects: const []),
+    'objects',
+    objects(),
+  );
+}
+
+/// Keep the array in its declared position: exchange versions are byte-based.
+Iterable<List<int>> _streamArray(
+  Map<String, dynamic> fields,
+  String key,
+  Iterable<List<int>> contents,
+) sync* {
+  final buffer = StringBuffer('{');
+  var first = true;
+  for (final field in fields.entries) {
+    if (!first) buffer.write(',');
+    first = false;
+    buffer.write(jsonEncode(field.key));
+    buffer.write(':');
+    if (field.key == key) {
+      buffer.write('[');
+      yield utf8.encode(buffer.toString());
+      yield* contents;
+      buffer.clear();
+      buffer.write(']');
+    } else {
+      buffer.write(jsonEncode(field.value));
+    }
+  }
+  buffer.write('}');
+  yield utf8.encode(buffer.toString());
+}
+
 Future<Map<String, Uint8List>> encodePagesCooperatively(
   List<NotePage> pages, {
   Future<void> Function()? yieldControl,
 }) async {
-  final snapshot = List<NotePage>.of(pages);
   final result = <String, Uint8List>{};
   final watch = Stopwatch()..start();
-  var work = 0;
-  bool getCheckpoint() => ++work >= 2048 || watch.elapsedMicroseconds >= 4000;
-  Future<void> checkpoint(void Function() flush) async {
-    flush();
-    work = 0;
-    await (yieldControl?.call() ?? Future<void>.delayed(Duration.zero));
-    watch.reset();
-  }
-
-  for (final page in snapshot) {
+  var chunks = 0;
+  for (final page in List.of(pages)) {
     final bytes = BytesBuilder(copy: false);
-    final buffer = StringBuffer();
-    void emit(Object? value) => buffer.write(jsonEncode(value));
-    void raw(String text) => buffer.write(text);
-    void flush() {
-      if (buffer.isEmpty) return;
-      bytes.add(utf8.encode(buffer.toString()));
-      buffer.clear();
-    }
-
-    raw('{');
-    var firstField = true;
-    for (final field in page.copyWith(objects: const []).toJson().entries) {
-      if (!firstField) raw(',');
-      firstField = false;
-      emit(field.key);
-      raw(':');
-      if (field.key != 'objects') {
-        emit(field.value);
-        continue;
+    for (final chunk in pageJsonChunks(page)) {
+      bytes.add(chunk);
+      if (++chunks >= 16 || watch.elapsedMicroseconds >= 4000) {
+        await (yieldControl?.call() ?? Future<void>.delayed(Duration.zero));
+        watch.reset();
+        chunks = 0;
       }
-      raw('[');
-      for (var i = 0; i < page.objects.length; i++) {
-        if (i > 0) raw(',');
-        final object = page.objects[i];
-        raw('{');
-        var firstProperty = true;
-        for (final property
-            in object
-                .copyWith(points: const [], inkCompacted: object.inkCompacted)
-                .toJson()
-                .entries) {
-          if (!firstProperty) raw(',');
-          firstProperty = false;
-          emit(property.key);
-          raw(':');
-          if (property.key != 'points') {
-            emit(property.value);
-            continue;
-          }
-          raw('[');
-          for (var j = 0; j < object.points.length; j++) {
-            if (j > 0) raw(',');
-            emit(object.points[j].toJson());
-            if (getCheckpoint()) await checkpoint(flush);
-          }
-          raw(']');
-        }
-        raw('}');
-        if (getCheckpoint()) await checkpoint(flush);
-      }
-      raw(']');
     }
-    raw('}');
-    flush();
     result[page.id] = bytes.takeBytes();
-    if (getCheckpoint()) await checkpoint(flush);
   }
   return result;
 }

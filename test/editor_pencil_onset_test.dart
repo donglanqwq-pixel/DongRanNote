@@ -15,6 +15,8 @@ import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 import 'support/editor_navigation.dart';
 
 class _GatedStore extends MemoryKeyValueStore {
@@ -77,19 +79,9 @@ void main() {
     testWidgets(
       'first Pencil frame paints without rebuilding editor narrow=$narrow',
       (tester) async {
-        await tester.runAsync(() async {
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
         final size = narrow ? const Size(390, 820) : const Size(1024, 768);
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24);
-        addTearDown(tester.view.reset);
+        tester.useView(size, padding: const FakeViewPadding(top: 24));
         final store = _GatedStore();
         final repo = await LibraryRepository.open(store: store);
         final note = await repo.createNotebook('首帧', width: 1000, height: 1000);

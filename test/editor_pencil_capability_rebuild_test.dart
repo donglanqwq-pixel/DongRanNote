@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -14,10 +15,7 @@ void main() {
       testWidgets('Pencil capability $change refresh, workspace=$workspace', (
         tester,
       ) async {
-        tester.view.physicalSize = const Size(395, 858);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        tester.useView(const Size(395, 858));
         final response = Completer<Map<String, Object?>?>();
         var queries = 0;
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(

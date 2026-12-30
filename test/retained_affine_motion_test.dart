@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -24,9 +26,7 @@ void main() {
       ) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        tester.view.physicalSize = const Size(800, 700);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(800, 700));
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final objects = paper.strokes(kind, 50, width: 9);
         final h = native.Harness(
@@ -87,7 +87,6 @@ void main() {
             previousGenerations = generations;
           }
           expect(cache.batches.recordings, recordings);
-          h.editor.finishCrossPageMove();
           h.editor.commitTransaction();
           await tester.pump();
           expect(
@@ -148,9 +147,7 @@ void main() {
   testWidgets(
     'affine vector runs preserve mixed paint order and reflected axes',
     (tester) async {
-      tester.view.physicalSize = const Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(320, 240));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final h = paper.PaperHarness(MediaService(repo));
       final pixels = img.Image(width: 12, height: 8);
@@ -286,9 +283,7 @@ void main() {
   testWidgets('bounded packing retains common affine source groups', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(320, 240);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(320, 240));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final h = paper.PaperHarness(MediaService(repo));
     final base = NotePage(

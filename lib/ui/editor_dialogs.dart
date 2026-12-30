@@ -541,33 +541,154 @@ Future<void> showStrokeColorProperties(
   EditorController editor, {
   Rect? anchor,
   Rect? toolbar,
-  ValueChanged<VoidCallback?>? registerDismiss,
-}) async {
-  final edit = _StrokeColorEdit(editor);
-  try {
-    await showNoteDialog<void>(
-      context: context,
-      anchor: anchor,
-      toolbar: toolbar,
-      builder: (_) =>
-          _StrokeColorProperties(edit: edit, registerDismiss: registerDismiss),
-    );
-  } finally {
-    edit.finish();
+}) => _StrokeColorEdit(editor).show(context, anchor, toolbar);
+
+/// The canvas shows a live draft, but closing commits the entire edit once.
+Future<void> showImageProperties(
+  BuildContext context,
+  EditorController editor,
+  NoteObject image, {
+  Rect? anchor,
+  Rect? toolbar,
+}) => _ImagePropertiesEdit(editor, image).show(context, anchor, toolbar);
+
+abstract class _LiveEdit {
+  _LiveEdit(this.editor);
+  final EditorController editor;
+  Object? _transaction;
+  String get title;
+  bool get unchanged;
+  Widget? content(BuildContext context);
+
+  bool get canEdit =>
+      !editor.hasTransaction || editor.ownsTransaction(_transaction);
+
+  void finish() {
+    if (!editor.ownsTransaction(_transaction)) return;
+    if (unchanged) {
+      editor.cancelTransaction();
+    } else {
+      editor.commitTransaction();
+    }
+    _transaction = null;
+  }
+
+  Future<void> show(BuildContext context, Rect? anchor, Rect? toolbar) async {
+    try {
+      await showNoteDialog<void>(
+        context: context,
+        anchor: anchor,
+        toolbar: toolbar,
+        builder: (_) => _LiveProperties(this),
+      );
+    } finally {
+      if (context.mounted) finish();
+    }
   }
 }
 
-class _StrokeColorEdit {
-  _StrokeColorEdit(this.editor) {
+class _LiveProperties extends StatefulWidget {
+  const _LiveProperties(this.edit);
+  final _LiveEdit edit;
+
+  @override
+  State<_LiveProperties> createState() => _LivePropertiesState();
+}
+
+class _LivePropertiesState extends State<_LiveProperties> {
+  Widget? _lastContent;
+  bool _invalid = false;
+  VoidCallback? _stopListening;
+  ToolbarPopoverSession? _session;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final session = context
+        .dependOnInheritedWidgetOfExactType<ToolbarPopoverScope>()
+        ?.session;
+    if (session == _session) return;
+    _stopListening?.call();
+    _session = session;
+    _stopListening = session?.bindLiveEdit(_finish);
+  }
+
+  // Input commits synchronously. During a layout teardown, show() finishes
+  // the edit after unmount instead of notifying the editor during its build.
+  void _finish() {
+    if (SchedulerBinding.instance.schedulerPhase !=
+        SchedulerPhase.persistentCallbacks) {
+      widget.edit.finish();
+    }
+  }
+
+  void _close() {
+    if (_session case final session?) {
+      session.close();
+    } else if (ModalRoute.isCurrentOf(context) == true) {
+      _finish();
+      closeToolbarPopover(context);
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopListening?.call();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.edit.editor,
+    builder: (context, _) {
+      if (!_invalid) {
+        final content = widget.edit.content(context);
+        if (content != null) {
+          _lastContent = content;
+        } else {
+          _invalid = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _close();
+          });
+        }
+      }
+      final title = widget.edit.title;
+      if (_lastContent == null) return const SizedBox.shrink();
+      return IgnorePointer(
+        ignoring: _invalid,
+        child: ExcludeFocus(
+          excluding: _invalid,
+          child: ExcludeSemantics(
+            excluding: _invalid,
+            child: NoteDialog(
+              title: title,
+              titleTrailing: IconButton(
+                tooltip: '关闭$title',
+                onPressed: _close,
+                icon: const Icon(LucideIcons.x, size: 20),
+              ),
+              content: _lastContent!,
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+class _StrokeColorEdit extends _LiveEdit {
+  _StrokeColorEdit(super.editor) {
     ids = targets.map((o) => o.id).toSet();
     initialColor = color;
   }
-  final EditorController editor;
+
+  @override
+  String get title => '笔画改色';
+
   late final Set<String> ids;
   late final int? initialColor;
-  Object? _transaction;
   Map<String, int> _before = {};
-  List<NoteObject> get targets => editor.selectedObjects
+  List<NoteObject> get targets => editor.selectionView.objects
       .where((o) => o.type == ObjectType.ink && !o.locked)
       .toList();
   bool get valid {
@@ -585,151 +706,40 @@ class _StrokeColorEdit {
   void begin() {
     if (!valid || editor.hasTransaction) return;
     _before = {for (final o in targets) o.id: o.color};
-    _transaction = editor.beginTransaction('笔画改色');
+    _transaction = editor.beginTransaction(title);
   }
 
   void change(int value) {
-    if (!valid ||
-        (editor.hasTransaction && !editor.ownsTransaction(_transaction))) {
+    if (!valid || !canEdit) {
       return;
     }
     editor.recolorSelectedStrokes(value);
   }
 
-  void finish() {
-    if (!editor.ownsTransaction(_transaction)) return;
-    if (valid && targets.every((o) => _before[o.id] == o.color)) {
-      editor.cancelTransaction();
-    } else {
-      editor.commitTransaction();
-    }
-    _transaction = null;
-  }
+  @override
+  bool get unchanged => valid && targets.every((o) => _before[o.id] == o.color);
+
+  @override
+  Widget? content(BuildContext context) => !valid
+      ? null
+      : NoteColorControls(
+          keyPrefix: 'stroke',
+          initialColor: initialColor,
+          color: color,
+          onChanged: change,
+          onChangeStart: begin,
+          onChangeEnd: finish,
+        );
 }
 
-class _StrokeColorProperties extends StatefulWidget {
-  const _StrokeColorProperties({required this.edit, this.registerDismiss});
-  final _StrokeColorEdit edit;
-  final ValueChanged<VoidCallback?>? registerDismiss;
-  @override
-  State<_StrokeColorProperties> createState() => _StrokeColorPropertiesState();
-}
-
-class _StrokeColorPropertiesState extends State<_StrokeColorProperties> {
-  VoidCallback? _stopListening;
-  ToolbarPopoverSession? _session;
-  int? _lastColor;
-  bool _invalid = false;
-  @override
-  void initState() {
-    super.initState();
-    widget.registerDismiss?.call(_close);
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final session = context
-        .dependOnInheritedWidgetOfExactType<ToolbarPopoverScope>()
-        ?.session;
-    if (session == _session) return;
-    _stopListening?.call();
-    _session = session;
-    _stopListening = session?.listenToClose(_finish);
-  }
-
-  void _finish() {
-    if (SchedulerBinding.instance.schedulerPhase !=
-        SchedulerPhase.persistentCallbacks) {
-      widget.edit.finish();
-    }
-  }
-
-  void _close() {
-    _finish();
-    closeToolbarPopover(context);
-  }
-
-  @override
-  void dispose() {
-    _stopListening?.call();
-    widget.registerDismiss?.call(null);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.edit.editor,
-    builder: (context, _) {
-      final valid = !_invalid && widget.edit.valid;
-      if (valid) {
-        _lastColor = widget.edit.color;
-      } else if (!_invalid) {
-        _invalid = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _close();
-        });
-      }
-      return IgnorePointer(
-        ignoring: !valid,
-        child: ExcludeFocus(
-          excluding: !valid,
-          child: ExcludeSemantics(
-            excluding: !valid,
-            child: NoteDialog(
-              title: '笔画改色',
-              titleTrailing: IconButton(
-                tooltip: '关闭笔画改色',
-                onPressed: _close,
-                icon: const Icon(LucideIcons.x, size: 20),
-              ),
-              content: NoteColorControls(
-                keyPrefix: 'stroke',
-                initialColor: widget.edit.initialColor,
-                color: _lastColor,
-                onChanged: widget.edit.change,
-                onChangeStart: widget.edit.begin,
-                onChangeEnd: widget.edit.finish,
-              ),
-            ),
-          ),
-        ),
-      );
-    },
-  );
-}
-
-/// The canvas shows a live draft, but closing commits the entire edit once.
-Future<void> showImageProperties(
-  BuildContext context,
-  EditorController editor,
-  NoteObject image, {
-  Rect? anchor,
-  Rect? toolbar,
-  ValueChanged<VoidCallback?>? registerDismiss,
-}) async {
-  final edit = _ImagePropertiesEdit(editor, image);
-  try {
-    await showNoteDialog<void>(
-      context: context,
-      anchor: anchor,
-      toolbar: toolbar,
-      builder: (context) =>
-          _ImageProperties(edit: edit, registerDismiss: registerDismiss),
-    );
-  } finally {
-    if (context.mounted) edit.finish();
-  }
-}
-
-class _ImagePropertiesEdit {
-  _ImagePropertiesEdit(this.editor, this.image);
-  final EditorController editor;
+class _ImagePropertiesEdit extends _LiveEdit {
+  _ImagePropertiesEdit(super.editor, this.image);
   final NoteObject image;
-  Object? _transaction;
+  @override
+  String get title => '对象属性';
 
   NoteObject? get target {
-    final current = editor.selectedObjects.singleOrNull;
+    final current = editor.selectionView.objects.singleOrNull;
     if (current == null ||
         current.id != image.id ||
         current.type != ObjectType.image ||
@@ -741,8 +751,7 @@ class _ImagePropertiesEdit {
 
   void change(NoteObject Function(NoteObject) edit) {
     final current = target;
-    if (current == null ||
-        (editor.hasTransaction && !editor.ownsTransaction(_transaction))) {
+    if (current == null || !canEdit) {
       return;
     }
     final next = edit(current);
@@ -753,225 +762,117 @@ class _ImagePropertiesEdit {
     editor.updateObject(next);
   }
 
-  void finish() {
-    if (!editor.ownsTransaction(_transaction)) return;
+  @override
+  bool get unchanged {
     final current = target;
-    if (current != null &&
+    return current != null &&
         current.imageBorder == image.imageBorder &&
         current.color == image.color &&
         current.strokeWidth == image.strokeWidth &&
         current.opacity == image.opacity &&
         current.rotation == image.rotation &&
         (current.scaleX - image.scaleX).abs() < 1e-9 &&
-        (current.scaleY - image.scaleY).abs() < 1e-9) {
-      editor.cancelTransaction();
-    } else {
-      editor.commitTransaction();
-    }
-  }
-}
-
-class _ImageProperties extends StatefulWidget {
-  const _ImageProperties({required this.edit, this.registerDismiss});
-
-  final _ImagePropertiesEdit edit;
-  final ValueChanged<VoidCallback?>? registerDismiss;
-
-  @override
-  State<_ImageProperties> createState() => _ImagePropertiesState();
-}
-
-class _ImagePropertiesState extends State<_ImageProperties> {
-  NoteObject? _lastTarget;
-  bool _targetInvalid = false;
-  ToolbarPopoverSession? _session;
-  VoidCallback? _stopListening;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final session = context
-        .dependOnInheritedWidgetOfExactType<ToolbarPopoverScope>()
-        ?.session;
-    if (session == _session) return;
-    _stopListening?.call();
-    _session = session;
-    _stopListening = session?.listenToClose(_finish);
-  }
-
-  void _finish() {
-    // A layout/route teardown can dismiss the session during build. Foreground
-    // input always finishes synchronously; teardown uses the same end-of-frame
-    // completion as a modal result to avoid notifying a rebuilding editor.
-    if (SchedulerBinding.instance.schedulerPhase ==
-        SchedulerPhase.persistentCallbacks) {
-      return;
-    }
-    widget.edit.finish();
-  }
-
-  // Let lifecycle exits close the surface and commit before cancelling canvas
-  // input. Do not pop a route that has already started its exit.
-  void _close() {
-    final session = context
-        .getInheritedWidgetOfExactType<ToolbarPopoverScope>();
-    if (session != null) {
-      session.session.close();
-    } else if (ModalRoute.isCurrentOf(context) == true) {
-      widget.edit.finish();
-      closeToolbarPopover(context);
-    }
+        (current.scaleY - image.scaleY).abs() < 1e-9;
   }
 
   @override
-  void initState() {
-    super.initState();
-    widget.registerDismiss?.call(_close);
-  }
-
-  @override
-  void dispose() {
-    _stopListening?.call();
-    widget.registerDismiss?.call(null);
-    super.dispose();
-  }
-
-  void _edit(NoteObject Function(NoteObject) edit) => widget.edit.change(edit);
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.edit.editor,
-    builder: (context, _) {
-      final target = widget.edit.target;
-      if (target != null) {
-        _lastTarget = target;
-      } else if (!_targetInvalid) {
-        _targetInvalid = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _close();
-        });
-      }
-      final image = _lastTarget;
-      if (image == null) return const SizedBox.shrink();
-      final ink = Color(image.color);
-      final neutral = NoteColorSlider.neutralTrack(context);
-      return IgnorePointer(
-        ignoring: _targetInvalid,
-        child: ExcludeFocus(
-          excluding: _targetInvalid,
-          child: ExcludeSemantics(
-            excluding: _targetInvalid,
-            child: NoteDialog(
-              title: '对象属性',
-              titleTrailing: IconButton(
-                tooltip: '关闭对象属性',
-                onPressed: _close,
-                icon: const Icon(LucideIcons.x, size: 20),
+  Widget? content(BuildContext context) {
+    final image = target;
+    if (image == null) return null;
+    final ink = Color(image.color);
+    final neutral = NoteColorSlider.neutralTrack(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SwitchListTile(
+          key: const ValueKey('image-border-enabled'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('图片边框'),
+          value: image.imageBorder,
+          onChanged: (v) => change(
+            (o) => v == o.imageBorder ? o : o.copyWith(imageBorder: v),
+          ),
+        ),
+        const SizedBox(height: 8),
+        NotePresence(
+          visible: image.imageBorder,
+          axis: Axis.vertical,
+          alignment: Alignment.topLeft,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              NoteColorControls(
+                initialColor: this.image.color,
+                color: image.color,
+                keyPrefix: 'object',
+                onChanged: (v) =>
+                    change((o) => v == o.color ? o : o.copyWith(color: v)),
               ),
-              content: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SwitchListTile(
-                    key: const ValueKey('image-border-enabled'),
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('图片边框'),
-                    value: image.imageBorder,
-                    onChanged: (v) => _edit(
-                      (o) =>
-                          v == o.imageBorder ? o : o.copyWith(imageBorder: v),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  NotePresence(
-                    visible: image.imageBorder,
-                    axis: Axis.vertical,
-                    alignment: Alignment.topLeft,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        NoteColorControls(
-                          initialColor: widget.edit.image.color,
-                          color: image.color,
-                          keyPrefix: 'object',
-                          onChanged: (v) => _edit(
-                            (o) => v == o.color ? o : o.copyWith(color: v),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                      ],
-                    ),
-                  ),
-                  NoteColorSlider(
-                    label: '不透明度',
-                    sliderKey: const ValueKey('object-opacity'),
-                    value: image.opacity,
-                    displayValue: '${(image.opacity * 100).round()}%',
-                    colors: [ink.withValues(alpha: 0), ink],
-                    onChanged: (v) => _edit(
-                      (o) => v == o.opacity ? o : o.copyWith(opacity: v),
-                    ),
-                  ),
-                  NotePresence(
-                    visible: image.imageBorder,
-                    axis: Axis.vertical,
-                    alignment: Alignment.topLeft,
-                    child: NoteColorSlider(
-                      label: '线宽',
-                      sliderKey: const ValueKey('object-stroke-width'),
-                      value: image.strokeWidth,
-                      min: .5,
-                      max: 40,
-                      displayValue: image.strokeWidth.toStringAsFixed(1),
-                      colors: neutral,
-                      onChanged: (v) => _edit(
-                        (o) =>
-                            v == o.strokeWidth ? o : o.copyWith(strokeWidth: v),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  NoteColorSlider(
-                    label: '旋转',
-                    sliderKey: const ValueKey('object-rotation'),
-                    value: rotationDegrees(image.rotation),
-                    min: 0,
-                    max: 360,
-                    displayValue:
-                        '${rotationDegrees(image.rotation).round() % 360}°',
-                    colors: neutral,
-                    onChanged: (v) => _edit((o) {
-                      final radians = v * math.pi / 180;
-                      return radians == o.rotation
-                          ? o
-                          : o.copyWith(rotation: radians);
-                    }),
-                  ),
-                  NoteColorSlider(
-                    label: '缩放',
-                    value: image.scaleX.abs(),
-                    min: .1,
-                    max: 4,
-                    displayValue: '${(image.scaleX.abs() * 100).round()}%',
-                    colors: neutral,
-                    onChanged: (v) => _edit((o) {
-                      if (v == o.scaleX.abs()) return o;
-                      final ratio = v / o.scaleX.abs();
-                      return o.copyWith(
-                        scaleX: o.scaleX * ratio,
-                        scaleY: o.scaleY * ratio,
-                      );
-                    }),
-                  ),
-                ],
-              ),
+              const SizedBox(height: 14),
+            ],
+          ),
+        ),
+        NoteColorSlider(
+          label: '不透明度',
+          sliderKey: const ValueKey('object-opacity'),
+          value: image.opacity,
+          displayValue: '${(image.opacity * 100).round()}%',
+          colors: [ink.withValues(alpha: 0), ink],
+          onChanged: (v) =>
+              change((o) => v == o.opacity ? o : o.copyWith(opacity: v)),
+        ),
+        NotePresence(
+          visible: image.imageBorder,
+          axis: Axis.vertical,
+          alignment: Alignment.topLeft,
+          child: NoteColorSlider(
+            label: '线宽',
+            sliderKey: const ValueKey('object-stroke-width'),
+            value: image.strokeWidth,
+            min: .5,
+            max: 40,
+            displayValue: image.strokeWidth.toStringAsFixed(1),
+            colors: neutral,
+            onChanged: (v) => change(
+              (o) => v == o.strokeWidth ? o : o.copyWith(strokeWidth: v),
             ),
           ),
         ),
-      );
-    },
-  );
+        const SizedBox(height: 12),
+        NoteColorSlider(
+          label: '旋转',
+          sliderKey: const ValueKey('object-rotation'),
+          value: rotationDegrees(image.rotation),
+          min: 0,
+          max: 360,
+          displayValue: '${rotationDegrees(image.rotation).round() % 360}°',
+          colors: neutral,
+          onChanged: (v) => change((o) {
+            final radians = v * math.pi / 180;
+            return radians == o.rotation ? o : o.copyWith(rotation: radians);
+          }),
+        ),
+        NoteColorSlider(
+          label: '缩放',
+          value: image.scaleX.abs(),
+          min: .1,
+          max: 4,
+          displayValue: '${(image.scaleX.abs() * 100).round()}%',
+          colors: neutral,
+          onChanged: (v) => change((o) {
+            if (v == o.scaleX.abs()) return o;
+            final ratio = v / o.scaleX.abs();
+            return o.copyWith(
+              scaleX: o.scaleX * ratio,
+              scaleY: o.scaleY * ratio,
+            );
+          }),
+        ),
+      ],
+    );
+  }
 }
 
 class ExportRequest {
@@ -1035,6 +936,8 @@ class _ExportDialogState extends State<_ExportDialog> {
   ExportFormat format = ExportFormat.pdf;
   String range = 'all';
   bool background = true, watermark = false, busy = false;
+  // Hiding handwriting is local to this export, not a preference for the next book.
+  bool includeInk = true;
   PaperTheme paperTheme = PaperTheme.original;
   bool adaptInkLightness = true, adjustPdfBackground = false;
   double scale = 2, opacity = .35, size = 12, margin = 18;
@@ -1073,6 +976,7 @@ class _ExportDialogState extends State<_ExportDialog> {
     scale: scale,
     quality: quality,
     includeBackground: background,
+    includeInk: includeInk,
     watermark: watermark,
     watermarkText: brand.text,
     watermarkOpacity: opacity,
@@ -1083,25 +987,19 @@ class _ExportDialogState extends State<_ExportDialog> {
     adjustPdfBackground: adjustPdfBackground,
   );
 
+  List<int> get _indices {
+    if (range == 'current') return [widget.current!];
+    if (range == 'all') return const [];
+    if (pages.text.trim().isEmpty) throw const FormatException('请输入页码。');
+    return parsePageRange(pages.text, widget.note.pages.length);
+  }
+
   List<({int number, NotePage page})>? get _previewPages {
-    List<int> indices;
-    if (range == 'current') {
-      indices = [widget.current!];
-    } else if (range == 'range') {
-      if (pages.text.trim().isEmpty) return null;
-      try {
-        indices = parsePageRange(pages.text, widget.note.pages.length);
-      } on FormatException {
-        return null;
-      }
-    } else {
-      indices = List.generate(widget.note.pages.length, (i) => i);
+    try {
+      return _options(_indices).pagesOf(widget.note);
+    } on FormatException {
+      return null;
     }
-    return [
-      for (final index in indices)
-        if (!widget.note.pages[index].isBlank)
-          (number: index + 1, page: widget.note.pages[index]),
-    ];
   }
 
   // Remove only recognized output suffixes. Dots inside titles are preserved.
@@ -1133,14 +1031,7 @@ class _ExportDialogState extends State<_ExportDialog> {
     String? invalidPages;
     var indices = <int>[];
     try {
-      if (range == 'range' && pages.text.trim().isEmpty) {
-        throw const FormatException('请输入页码。');
-      }
-      indices = range == 'current'
-          ? [widget.current!]
-          : range == 'all'
-          ? <int>[]
-          : parsePageRange(pages.text, widget.note.pages.length);
+      indices = _indices;
     } on FormatException catch (error) {
       invalidPages = error.message;
     }
@@ -1363,6 +1254,12 @@ class _ExportDialogState extends State<_ExportDialog> {
                       ),
                 value: background,
                 onChanged: (v) => setState(() => background = v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('包含手写笔迹'),
+                value: includeInk,
+                onChanged: (v) => setState(() => includeInk = v),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,

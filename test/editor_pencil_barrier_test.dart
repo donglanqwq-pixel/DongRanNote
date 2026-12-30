@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -32,9 +34,7 @@ void main() {
     ) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(2200, 1800);
-      tester.view.devicePixelRatio = 2;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(2200, 1800), pixelRatio: 2);
       final gate = Completer<Map<String, Object>>();
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'claimStroke') {
@@ -124,7 +124,14 @@ void main() {
           await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
           await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
         case 'background':
-          state.didChangeAppLifecycleState(AppLifecycleState.paused);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          addTearDown(
+            () => tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            ),
+          );
         case 'close-guard':
           unawaited(appCloseGuards.prepareToClose().then((_) => closed = true));
       }

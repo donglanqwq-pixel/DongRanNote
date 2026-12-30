@@ -1,8 +1,8 @@
-import 'dart:io';
-import 'dart:ui' as ui;
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -26,10 +26,7 @@ const _icons = [
 void main() {
   final boundary = GlobalKey();
   setUpAll(() async {
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
 
   Future<GlobalKey> mount(
@@ -38,9 +35,7 @@ void main() {
     int secondary = 10,
     String dock = 'top',
   }) async {
-    tester.view.physicalSize = const Size(1100, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1100, 900));
     await tester.pumpWidget(
       MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -126,20 +121,7 @@ void main() {
         reason: 'Screenshot command remains fully visible in the normal ten-cell row',
       );
       await tester.runAsync(() async {
-        final image =
-            await (boundary.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        try {
-          final data = (await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!;
-          final outputFile = File('$_out/normal-ten-$dock.png');
-          await outputFile.parent.create(recursive: true);
-          await outputFile.writeAsBytes(data.buffer.asUint8List());
-        } finally {
-          image.dispose();
-        }
+        await saveTestFrame(boundary, '$_out/normal-ten-$dock.png');
       });
     });
   }

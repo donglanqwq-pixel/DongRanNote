@@ -128,7 +128,7 @@ List<NoteObject>? _localMemberSource(
     neighborhood = _latestNeighborhood = _MemberNeighborhood(source);
   }
   final bounds = neighborhood.bounds;
-  if (!bounds.keys.toSet().containsAll(requiredIds)) return null;
+  if (!requiredIds.every(bounds.containsKey)) return null;
   final seeds = {
     ...requiredIds,
     for (final entry in bounds.entries)
@@ -148,6 +148,7 @@ MemberContext? prepareMemberContext(
   List<NoteObject> source, {
   Rect? region,
   Set<String> requiredIds = const {},
+  List<Offset>? Function(NoteObject)? projected,
 }) {
   if (region != null) {
     final local = _localMemberSource(source, region, requiredIds);
@@ -174,11 +175,13 @@ MemberContext? prepareMemberContext(
   final geometry = <String, List<Offset>>{};
   var remaining = memberMaxDisplayPoints;
   for (final o in source) {
+    // The contact graph already used the same smoothed page coordinates.
+    // Reuse them without changing the raw or display sample ceilings.
     final retained = identical(priorObjects[o.id], o)
         ? old!.geometry[o.id]
-        : null;
+        : projected?.call(o);
     if (retained != null) {
-      if (retained.length > remaining) return null;
+      if (retained.isEmpty || retained.length > remaining) return null;
       remaining -= retained.length;
       geometry[o.id] = retained;
       continue;
@@ -190,6 +193,11 @@ MemberContext? prepareMemberContext(
   }
   return _latest = MemberContext._(List.unmodifiable(source), geometry);
 }
+
+// Minimum: n endpoint projections, 2(n-1) projections and (n-1)
+// intersections. Distribution adds up to 128 probe projections.
+int memberDistanceWork(int points, int segments) =>
+    (4 * points + 125) * segments;
 
 class MemberContext {
   MemberContext._(this.source, this.geometry);
@@ -209,11 +217,12 @@ class MemberContext {
     for (final id in ids) {
       final points = geometry[id];
       if (points == null) return null;
-      // Minimum: n endpoint projections + 2(n-1) projections + (n-1)
-      // intersection tests. Distribution: at most 128 probe projections.
-      checks += (4 * points.length + 125) * segments;
+      checks += memberDistanceWork(points.length, segments);
     }
-    final missing = ids.difference(scales.keys.toSet());
+    final missing = {
+      for (final id in ids)
+        if (!scales.containsKey(id)) id,
+    };
     if (missing.isNotEmpty) {
       scales.addAll(intrinsicLocalScales(geometry, requestedIds: missing));
     }

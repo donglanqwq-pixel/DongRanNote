@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -145,9 +146,7 @@ void main() {
     if (_phase == 'after') ('phone-large', false, 390.0, 1.6),
   ]) {
     testWidgets('winter library ${scene.$1} material', (tester) async {
-      tester.view.physicalSize = Size(scene.$3, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(Size(scene.$3, 900));
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('冬日材质');
@@ -199,9 +198,7 @@ void main() {
   }
 
   testWidgets('real editor text properties over white paper', (tester) async {
-    tester.view.physicalSize = const Size(1280, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1280, 900));
     await loadMenuFonts(tester);
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.saveSettings({'theme': 'light'});

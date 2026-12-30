@@ -3,7 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
-import 'package:lightweight_notes/ui/settings_base.dart';
+import 'package:lightweight_notes/ui/settings_screen.dart';
 
 void main() {
   testWidgets('about and licenses use the published app version', (

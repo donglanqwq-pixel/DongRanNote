@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -126,9 +127,7 @@ void main() {
   testWidgets('explicit glass endpoints keep priority over ambient motion', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(700, 420);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(700, 420));
     await loadMenuFonts(tester);
     final capture = GlobalKey();
     final routeContext = GlobalKey();
@@ -419,9 +418,7 @@ void main() {
     testWidgets('shared material transmits actual backdrop color dark=$dark', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(680, 420);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(680, 420));
       await loadMenuFonts(tester);
       final root = GlobalKey();
       late Color current;
@@ -517,9 +514,7 @@ void main() {
     testWidgets('real winter library transmits backdrop ${scene.$1}', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(scene.$3, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(Size(scene.$3, 900));
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('冬日材质');
@@ -645,9 +640,7 @@ void main() {
     ),
   ]) {
     testWidgets(scene.label, (tester) async {
-      tester.view.physicalSize = const Size(1280, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1280, 900));
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': scene.darkApp ? 'dark' : 'light'});

@@ -1,10 +1,10 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
@@ -20,24 +20,8 @@ void main() {
         testWidgets('pen long press renders $name without overflow', (
           tester,
         ) async {
-          tester.view.physicalSize = device.value;
-          tester.view.devicePixelRatio = 1;
-          tester.platformDispatcher.textScaleFactorTestValue = scale;
-          addTearDown(tester.view.resetPhysicalSize);
-          addTearDown(tester.view.resetDevicePixelRatio);
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await tester.runAsync(() async {
-            await (FontLoader('NotoSansSC')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-            await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                  rootBundle.load(
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-                  ),
-                ))
-                .load();
-          });
+          tester.useView(device.value, textScale: scale);
+          await tester.runAsync(loadTestFonts);
           final repo = await LibraryRepository.open(
             store: MemoryKeyValueStore(),
           );

@@ -1,5 +1,3 @@
-import 'dart:collection';
-
 import 'continuous_layout.dart';
 import 'ink.dart';
 import 'models.dart';
@@ -14,7 +12,7 @@ class ContinuousInkFragment {
     add(first);
   }
 
-  ContinuousInkFragment._preview(ContinuousInkFragment source)
+  ContinuousInkFragment.previewContinuation(ContinuousInkFragment source)
     : outline = source.outline.previewContinuation(),
       grain = source.grain.previewContinuation(),
       last = source.last,
@@ -35,80 +33,24 @@ class ContinuousInkFragment {
 /// Incremental equivalent of ContinuousPageLayout.splitInk for one gesture.
 /// Input is in document coordinates; outputs are page-local. Recreate this
 /// builder when the layout or the source-page coordinate frame changes.
-class ContinuousInkPreview {
-  ContinuousInkPreview(this.layout, this.brush);
-  final ContinuousPageLayout layout;
+class ContinuousInkPreview extends PageInkStream<ContinuousInkFragment> {
+  ContinuousInkPreview(super.layout, this.brush);
   final BrushPreset brush;
-  final Map<int, List<ContinuousInkFragment>> _fragments = {};
-  late final Map<int, List<ContinuousInkFragment>> fragments =
-      UnmodifiableMapView(_fragments);
-  Map<int, ContinuousInkFragment> _active = {};
-  InkPoint? _previous;
-  int sampleCount = 0, clippedSegments = 0, appendedPoints = 0;
 
-  /// Reuses completed page fragments and borrows only active fragment prefixes.
+  ContinuousInkPreview._preview(ContinuousInkPreview source)
+    : brush = source.brush,
+      super.continuation(source, ContinuousInkFragment.previewContinuation);
+
   /// The returned preview expires when this source receives another sample.
-  ContinuousInkPreview previewContinuation() {
-    final next = ContinuousInkPreview(layout, brush)
-      .._previous = _previous
-      ..sampleCount = sampleCount;
-    for (final entry in _fragments.entries) {
-      final active = _active[entry.key];
-      next._fragments[entry.key] = [
-        for (final fragment in entry.value)
-          if (identical(fragment, active))
-            ContinuousInkFragment._preview(fragment)
-          else
-            fragment,
-      ];
-      if (active != null) {
-        next._active[entry.key] = next._fragments[entry.key]!.last;
-      }
-    }
-    return next;
-  }
+  ContinuousInkPreview previewContinuation() =>
+      ContinuousInkPreview._preview(this);
 
-  void add(InkPoint point) {
-    final previous = _previous;
-    _previous = point;
-    sampleCount++;
-    if (previous == null) {
-      final index = layout.pageAt(point.offset);
-      if (index != null) {
-        _fragments[index] = [
-          ContinuousInkFragment(
-            brush,
-            point.translated(-layout.offsetOf(index)),
-          ),
-        ];
-        appendedPoints++;
-      }
-      return;
-    }
-    // Batch splitting treats the singleton separately; at the second input
-    // its first real clipped segment replaces the provisional dot.
-    if (sampleCount == 2) _fragments.clear();
-    final nextActive = <int, ContinuousInkFragment>{};
-    for (final (index, start, end, endsInside) in layout.clipInkSegment(
-      previous,
-      point,
-    )) {
-      clippedSegments++;
-      var current = _active[index];
-      if (current == null ||
-          (current.last.offset - start.offset).distance > 1e-7 ||
-          (current.last.time - start.time).abs() > 1e-7) {
-        current = ContinuousInkFragment(brush, start);
-        (_fragments[index] ??= []).add(current);
-        appendedPoints++;
-      }
-      if (!end.sameSampleAs(current.last)) {
-        current.add(end);
-        appendedPoints++;
-      }
-      if (endsInside) nextActive[index] = current;
-    }
-    // A segment missing a page or exiting it breaks that page's continuity.
-    _active = nextActive;
-  }
+  @override
+  ContinuousInkFragment startFragment(InkPoint point) =>
+      ContinuousInkFragment(brush, point);
+  @override
+  InkPoint lastPoint(ContinuousInkFragment fragment) => fragment.last;
+  @override
+  void appendPoint(ContinuousInkFragment fragment, InkPoint point) =>
+      fragment.add(point);
 }

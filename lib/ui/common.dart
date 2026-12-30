@@ -18,7 +18,6 @@ import 'toolbar_hold.dart';
 
 const inkColor = Color(0xff29282d);
 const accentColor = Color(0xff59545e);
-const warmPaper = Color(0xfff7f5ef);
 
 /// Shared bubble content for both scaffold notifications and modal workspaces.
 class NoteNotice extends StatelessWidget {

@@ -6,9 +6,12 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import '../core/serial_queue.dart';
 import '../core/models.dart';
 import '../core/paper_appearance.dart';
+import '../core/pdf_viewport_tiles.dart';
 import 'pdf_lightness.dart';
+import 'pdf_notes.dart';
 import 'markdown_paper.dart';
 import 'pdf_search_text.dart';
 import 'pdf_import.dart';
@@ -20,12 +23,19 @@ import 'library_repository.dart';
 import 'image_import.dart';
 import 'encoded_image_size.dart';
 
+part 'pdf_viewport_cache.dart';
+
 /// Invalid input content, distinguished from repository and runtime failures.
 class MediaContentFormatException extends FormatException {
   const MediaContentFormatException(super.message);
 }
 
 class _ObsoleteImageRequest implements Exception {}
+
+typedef _PageMedia = ({
+  Map<String, ({NotePage page, int pixels})> documents,
+  Set<String> images,
+});
 
 /// Rebuildable display caches. Original bytes always stay in the repository.
 /// Active-page resources are pinned; their decode sizes share a pixel budget.
@@ -67,35 +77,118 @@ class MediaService extends ChangeNotifier {
   int _pixelBytes = 0;
   int _pdfRenderCount = 0;
   bool _disposed = false;
-  Future<void> _decodeQueue = Future<void>.value();
+  final _decodes = SerialQueue();
+  final _tiles = _PdfViewportCache();
   static const maxPixelBytes = 96 * 1024 * 1024;
   static const maxCacheEntries = 24;
   // PDFium shares its font mapper across editor, preview and export caches.
   static Future<void>? _pdfInit;
   final bool reuseSourcePdf;
-  String? _sourcePdfId;
-  PdfDocument? _sourcePdf;
+  ({(String, bool) key, PdfDocument document})? _source;
+  ({String id, Future<PdfNotes> result})? _notes;
+
+  // A single derived source per asset, shared by the preview and export caches.
+  // Ordinary PDF imports, searches and renders never run the layer parser.
+  Future<PdfNotes> pdfNotes(String id) {
+    final cached = _notes;
+    if (cached != null && cached.id == id) return cached.result;
+    final result = _separateNotes(id);
+    _notes = (id: id, result: result);
+    return result;
+  }
+
+  Future<PdfNotes> _separateNotes(String id) async {
+    try {
+      return await compute(separatePdfNotes, await bytes(id));
+    } catch (_) {
+      if (_notes?.id == id) _notes = null;
+      rethrow;
+    }
+  }
+
+  Future<Uint8List> pdfBytes(PageBackground bg) async {
+    final id = bg.assetId!;
+    if (!bg.pdfNotesHidden) return bytes(id);
+    final notes = await pdfNotes(id);
+    if (notes.clean == null || !notes.pages.contains(bg.sourcePage)) {
+      throw const FormatException('无法分离此页的原笔记，请恢复显示后重试');
+    }
+    return notes.clean!;
+  }
+
+  /// Display decodes are already serialized. Search uses a short-lived handle
+  /// so it never occupies the foreground raster queue.
+  Future<T> _withPdfPage<T>(
+    PageBackground bg,
+    Future<T> Function(PdfPage) read, {
+    bool reuse = false,
+    void Function()? checkCurrent,
+  }) async {
+    await initializePdf();
+    checkCurrent?.call();
+    final key = (bg.assetId!, bg.pdfNotesHidden);
+    if (reuse && _source != null && _source!.key != key) {
+      await _source!.document.dispose();
+      _source = null;
+    }
+    Future<PdfDocument> open() async {
+      final data = await pdfBytes(bg);
+      checkCurrent?.call();
+      return PdfDocument.openData(data);
+    }
+
+    final document = (reuse ? _source?.document : null) ?? await open();
+    if (reuse) _source = (key: key, document: document);
+    try {
+      if (bg.sourcePage < 0 || bg.sourcePage >= document.pages.length) {
+        throw const FormatException('PDF 页面映射损坏');
+      }
+      return await read(document.pages[bg.sourcePage]);
+    } finally {
+      if (!reuse) await document.dispose();
+    }
+  }
 
   /// Each sequential export owns its pixel cache and at most one source PDF.
   /// Never share the editor's lower-resolution previews or its decode queue.
-  Future<T> withExportCache<T>(Future<T> Function(MediaService) run) async {
+  Future<T> withExportCache<T>(
+    Future<T> Function(MediaService) run, {
+    bool preview = false,
+  }) async {
     final cache = MediaService(
       repository,
-      preserveImagePixels: true,
+      pixelBudget: preview ? 12 * 1024 * 1024 : maxPixelBytes,
+      preserveImagePixels: !preview,
       reuseSourcePdf: true,
       readOriginal: readOriginal,
-    );
+    ).._notes = _notes;
     try {
       return await run(cache);
     } finally {
       cache.dispose();
-      await cache._decodeQueue;
+      await cache._decodes.settled;
     }
   }
 
   /// Retained RGBA bytes, used by owners that bound several display caches.
   /// This excludes source PDF handles and temporary decoder memory.
-  int get cachedPixelBytes => _pixelBytes;
+  int get cachedPixelBytes => _pixelBytes + _tiles.bytes;
+  @visibleForTesting
+  int get pdfTileCount => _tiles.images.length;
+  Listenable get pdfTileChanges => _tiles;
+
+  void suspendPdfViewport() => _tiles.suspend();
+
+  Future<void> preparePdfViewport(
+    Map<NotePage, ui.Rect> visible,
+    double pixelScale,
+  ) => _tiles.prepare(this, visible, pixelScale);
+
+  void paintPdfViewport(ui.Canvas canvas, NotePage page, PdfLightness tone) {
+    if (_tiles.images.isNotEmpty) {
+      _tiles.paint(canvas, _pdfPrefix(page, tone), page.background.crop);
+    }
+  }
   @visibleForTesting
   int get cachedImageCount => _images.length;
   @visibleForTesting
@@ -119,14 +212,11 @@ class MediaService extends ChangeNotifier {
 
   String imageKey(String assetId) => 'image:$assetId';
   PdfLightness _pdfLightness(NotePage page, PdfLightness? requested) =>
-      requested ??
-      (page.background.pdfBrightnessInverted
-          ? PdfLightness.inverted
-          : PdfLightness.original);
+      requested ?? const PaperRenderOptions().pdfLightness(page.background);
 
   String _pdfPrefix(NotePage page, PdfLightness? pdfLightness) =>
       'pdf:${page.background.assetId}:${page.background.sourcePage}:'
-      '${_pdfLightness(page, pdfLightness).name}:'
+      '${page.background.pdfNotesHidden}:${_pdfLightness(page, pdfLightness).name}:'
       '${page.width / page.background.crop.width}:'
       '${page.height / page.background.crop.height}:';
 
@@ -163,19 +253,22 @@ class MediaService extends ChangeNotifier {
     }
     // Display-only fallback keeps the old preview visible during an upgrade.
     // Exports and thumbnail callers retain exact-resolution lookup by default.
-    final prefix = _pdfPrefix(page, pdfLightness);
+    final best = _bestPreview(_pdfPrefix(page, pdfLightness));
+    return best == null ? null : cached(best);
+  }
+
+  String? _bestPreview(String prefix) {
     String? best;
-    var bestPixels = 0;
+    var largest = 0;
     for (final entry in _images.entries) {
-      if (entry.key.startsWith(prefix)) {
-        final count = entry.value.width * entry.value.height;
-        if (count > bestPixels) {
-          bestPixels = count;
-          best = entry.key;
-        }
+      if (!entry.key.startsWith(prefix)) continue;
+      final size = _imageBytes(entry.value);
+      if (size > largest) {
+        largest = size;
+        best = entry.key;
       }
     }
-    return best == null ? null : cached(best);
+    return best;
   }
 
   /// Only the main editor should pin. Thumbnails and fine-writing mirrors use
@@ -192,26 +285,55 @@ class MediaService extends ChangeNotifier {
     Map<String, int>? pdfPixelsByPage,
     Map<String, ImagePixelDemand>? imageDemandsByAsset,
   }) {
-    markdown.pinned = {
-      for (final page in pages)
-        if (page.background.kind == BackgroundKind.markdown) markdown.key(page),
-    };
-    final keys = <String>{
-      for (final page in pages) ...[
-        if (page.background.assetId != null &&
-            page.background.kind != BackgroundKind.markdown &&
-            (page.background.kind == BackgroundKind.pdf ||
-                imageDemandsByAsset == null ||
-                imageDemandsByAsset.containsKey(page.background.assetId)))
-          backgroundKey(page, pixels: pdfPixelsByPage?[page.id] ?? pixels),
-        for (final object in page.objects)
-          if (object.type == ObjectType.image &&
-              object.assetId != null &&
-              (imageDemandsByAsset == null ||
-                  imageDemandsByAsset.containsKey(object.assetId)))
-            imageKey(object.assetId!),
-      ],
-    };
+    final resources = _pageMedia(
+      pages,
+      pixels,
+      pdfPixelsByPage,
+      imageDemandsByAsset,
+    );
+    _pin(pages, resources, imageDemandsByAsset);
+  }
+
+  _PageMedia _pageMedia(
+    List<NotePage> pages,
+    int pixels,
+    Map<String, int>? resolutions,
+    Map<String, ImagePixelDemand>? demands,
+  ) {
+    final documents = <String, ({NotePage page, int pixels})>{};
+    final images = <String>{};
+    for (final page in pages) {
+      final bg = page.background;
+      if (bg.kind.isDocument) {
+        final edge = resolutions?[page.id] ?? pixels;
+        final key = backgroundKey(page, pixels: edge);
+        documents[key] = (page: page, pixels: edge);
+      } else if (bg.assetId != null) {
+        images.add(bg.assetId!);
+      }
+      for (final image in page.images) {
+        if (image.assetId case final id?) images.add(id);
+      }
+    }
+    if (demands != null) images.retainAll(demands.keys);
+    return (documents: documents, images: images);
+  }
+
+  void _pin(
+    List<NotePage> pages,
+    _PageMedia media,
+    Map<String, ImagePixelDemand>? imageDemandsByAsset,
+  ) {
+    final keys = media.images.map(imageKey).toSet();
+    final markdownKeys = <String>{};
+    for (final entry in media.documents.entries) {
+      if (entry.value.page.background.kind == BackgroundKind.markdown) {
+        markdownKeys.add(entry.key);
+      } else {
+        keys.add(entry.key);
+      }
+    }
+    markdown.pinned = markdownKeys;
     final pageId = pages.map((p) => p.id).join('|');
     if (_activePage == pageId &&
         setEquals(keys, _pinned) &&
@@ -225,23 +347,12 @@ class MediaService extends ChangeNotifier {
     _pinned = keys;
     _pinGeneration++;
     _pdfPreviews.clear();
-    for (final page in pages) {
+    for (final entry in media.documents.entries) {
+      final page = entry.value.page;
       if (page.background.kind != BackgroundKind.pdf) continue;
-      final key = backgroundKey(
-        page,
-        pixels: pdfPixelsByPage?[page.id] ?? pixels,
-      );
+      final key = entry.key;
       if (_images.containsKey(key)) continue;
-      final prefix = _pdfPrefix(page, null);
-      String? best;
-      for (final candidate in _images.keys) {
-        if (candidate.startsWith(prefix) &&
-            (best == null ||
-                _imageBytes(_images[candidate]!) >
-                    _imageBytes(_images[best]!))) {
-          best = candidate;
-        }
-      }
+      final best = _bestPreview(_pdfPrefix(page, null));
       if (best != null) _pdfPreviews[key] = best;
     }
     // PDF previews remain visible while a replacement is prepared. A changed
@@ -261,6 +372,7 @@ class MediaService extends ChangeNotifier {
 
   void unpinPage([String? pageId]) {
     if (pageId != null && pageId != _activePage) return;
+    _tiles.clear();
     _activePage = null;
     markdown.pinned = {};
     _pinned = {};
@@ -294,7 +406,7 @@ class MediaService extends ChangeNotifier {
 
   void _trim({String? protect}) {
     final entryLimit = math.max(maxCacheEntries, _pinned.length + 1);
-    while (_pixelBytes > pixelBudget || _images.length > entryLimit) {
+    while (cachedPixelBytes > pixelBudget || _images.length > entryLimit) {
       String? victim;
       for (final key in _images.keys) {
         if (!_retained(key) && key != protect) {
@@ -305,6 +417,7 @@ class MediaService extends ChangeNotifier {
       if (victim == null) break;
       _remove(victim);
     }
+    _tiles.trim(pixelBudget - _pixelBytes);
   }
 
   bool _retained(String key) =>
@@ -397,11 +510,9 @@ class MediaService extends ChangeNotifier {
       if (cached(key) case final image?) return Future.value(image);
     }
     if (_pending[key] case final pending?) return pending;
-    final completer = Completer<ui.Image>();
-    _pending[key] = completer.future;
     // Even concurrent thumbnail requests decode sequentially to bound transient
     // decoded-image memory. The pending future includes insertion and trimming.
-    _decodeQueue = _decodeQueue.then((_) async {
+    return _pending[key] = _decodes.run(() async {
       try {
         if (_disposed) throw StateError('资源管理器已关闭');
         if (isCurrent != null && !isCurrent()) throw _ObsoleteImageRequest();
@@ -441,18 +552,17 @@ class MediaService extends ChangeNotifier {
         _trim(protect: key);
         errors.remove(key);
         notifyListeners();
-        completer.complete(image);
-      } catch (error, stack) {
+        return image;
+      } catch (error) {
         if (error is! _ObsoleteImageRequest) {
           errors[key] = error.toString();
           if (!_disposed) notifyListeners();
         }
-        completer.completeError(error, stack);
+        rethrow;
       } finally {
         _pending.remove(key);
       }
     });
-    return completer.future;
   }
 
   ({int width, int height}) _wantedImageSize(String id, int width, int height) {
@@ -557,106 +667,88 @@ class MediaService extends ChangeNotifier {
           return _resizeToCurrentBudget(key, existing.clone());
         }
         checkCurrent();
-        await initializePdf();
-        checkCurrent();
-        var document = _sourcePdfId == bg.assetId ? _sourcePdf : null;
-        if (document == null) {
-          if (_sourcePdf != null) {
-            await _sourcePdf!.dispose();
-            _sourcePdf = null;
-            _sourcePdfId = null;
-          }
-          final data = await bytes(bg.assetId!);
-          checkCurrent();
-          document = await PdfDocument.openData(data);
-          if (reuseSourcePdf) {
-            _sourcePdf = document;
-            _sourcePdfId = bg.assetId;
-          }
-        }
-        try {
-          checkCurrent();
-          if (bg.sourcePage < 0 || bg.sourcePage >= document.pages.length) {
-            throw const FormatException('PDF 原始页码无效');
-          }
-          final source = document.pages[bg.sourcePage];
-          // Both axes matter when a source page has been stretched or cropped.
-          final projectedWidth = page.width / bg.crop.width;
-          final projectedHeight = page.height / bg.crop.height;
-          final adjustedPixels =
-              (pixels *
-                      math.max(
-                        projectedWidth / source.width,
-                        projectedHeight / source.height,
-                      ) *
-                      math.max(source.width, source.height) /
-                      math.max(projectedWidth, projectedHeight))
-                  .ceil()
-                  .clamp(320, 8192);
-          // Make room using the existing LRU, without evicting active resources.
-          // Export caches instead report their cumulative original-pixel limit.
-          if (tone != PdfLightness.original && !preserveImagePixels) {
-            for (final candidate in _images.keys.toList()) {
-              if (pixelBudget - _pixelBytes >= _byteBudget(key)) break;
-              if (!_retained(candidate)) _remove(candidate);
-            }
-          }
-          final workingCopies = tone == PdfLightness.original
-              ? 1
-              : pdfLightnessWorkingCopies;
-          final availableBytes =
-              tone == PdfLightness.original && !preserveImagePixels
-              ? _byteBudget(key)
-              : math.min(_byteBudget(key), pixelBudget - _pixelBytes);
-          if (availableBytes < 4 * workingCopies) {
-            throw const FormatException('PDF 明度处理超过图像内存预算，请分批导出');
-          }
-          final renderBudget = availableBytes ~/ workingCopies;
-          if (preserveImagePixels) {
-            final requestedScale =
-                adjustedPixels / math.max(source.width, source.height);
-            final requestedBytes =
-                (source.width * requestedScale).ceil() *
-                (source.height * requestedScale).ceil() *
-                4;
-            if (requestedBytes > renderBudget) {
-              throw const FormatException('PDF 展开超过图像内存预算，请分批导出或调整输出尺寸');
-            }
-          }
-          final size = _decodeSize(
-            source.width.ceil(),
-            source.height.ceil(),
-            key,
-            maxDimension: adjustedPixels,
-            allowUpscale: true,
-            byteBudget: renderBudget,
-          );
-          final scale = math.min(
-            size.width / source.width,
-            size.height / source.height,
-          );
-          _pdfRenderCount++;
-          final image = await source.renderForDisplay(
-            fullWidth: source.width * scale,
-            fullHeight: source.height * scale,
-          );
-          if (image == null) throw StateError('PDF 页面无法渲染');
-          try {
+        return _withPdfPage(
+          bg,
+          (source) async {
             checkCurrent();
-            final result = await applyPdfLightness(
-              image,
-              tone,
-              maxWorkingBytes: availableBytes,
+            // Both axes matter when a source page has been stretched or cropped.
+            final projectedWidth = page.width / bg.crop.width;
+            final projectedHeight = page.height / bg.crop.height;
+            final adjustedPixels =
+                (pixels *
+                        math.max(
+                          projectedWidth / source.width,
+                          projectedHeight / source.height,
+                        ) *
+                        math.max(source.width, source.height) /
+                        math.max(projectedWidth, projectedHeight))
+                    .ceil()
+                    .clamp(320, 8192);
+            // Make room using the existing LRU, without evicting active resources.
+            // Export caches instead report their cumulative original-pixel limit.
+            if (tone != PdfLightness.original && !preserveImagePixels) {
+              for (final candidate in _images.keys.toList()) {
+                if (pixelBudget - _pixelBytes >= _byteBudget(key)) break;
+                if (!_retained(candidate)) _remove(candidate);
+              }
+            }
+            final workingCopies = tone == PdfLightness.original
+                ? 1
+                : pdfLightnessWorkingCopies;
+            final availableBytes =
+                tone == PdfLightness.original && !preserveImagePixels
+                ? _byteBudget(key)
+                : math.min(_byteBudget(key), pixelBudget - _pixelBytes);
+            if (availableBytes < 4 * workingCopies) {
+              throw const FormatException('PDF 明度处理超过图像内存预算，请分批导出');
+            }
+            final renderBudget = availableBytes ~/ workingCopies;
+            if (preserveImagePixels) {
+              final requestedScale =
+                  adjustedPixels / math.max(source.width, source.height);
+              final requestedBytes =
+                  (source.width * requestedScale).ceil() *
+                  (source.height * requestedScale).ceil() *
+                  4;
+              if (requestedBytes > renderBudget) {
+                throw const FormatException('PDF 展开超过图像内存预算，请分批导出或调整输出尺寸');
+              }
+            }
+            final size = _decodeSize(
+              source.width.ceil(),
+              source.height.ceil(),
+              key,
+              maxDimension: adjustedPixels,
+              allowUpscale: true,
+              byteBudget: renderBudget,
             );
-            if (!identical(result, image)) image.dispose();
-            return result;
-          } catch (_) {
-            image.dispose();
-            rethrow;
-          }
-        } finally {
-          if (!reuseSourcePdf) await document.dispose();
-        }
+            final scale = math.min(
+              size.width / source.width,
+              size.height / source.height,
+            );
+            _pdfRenderCount++;
+            final image = await source.renderForDisplay(
+              fullWidth: source.width * scale,
+              fullHeight: source.height * scale,
+            );
+            if (image == null) throw StateError('PDF 页面无法渲染');
+            try {
+              checkCurrent();
+              final result = await applyPdfLightness(
+                image,
+                tone,
+                maxWorkingBytes: availableBytes,
+              );
+              if (!identical(result, image)) image.dispose();
+              return result;
+            } catch (_) {
+              image.dispose();
+              rethrow;
+            }
+          },
+          reuse: reuseSourcePdf,
+          checkCurrent: checkCurrent,
+        );
       },
       refresh: existing != null && _imageBytes(existing) > _commitBudget(key),
       isCurrent: current,
@@ -688,54 +780,12 @@ class MediaService extends ChangeNotifier {
     bool pin = true,
     Map<String, ImagePixelDemand>? imageDemandsByAsset,
   }) async {
-    if (pin) {
-      pinPages(
-        [page],
-        pixels: pixels,
-        imageDemandsByAsset: imageDemandsByAsset,
-      );
-    }
-    final generation = _pinGeneration;
-    Object? firstError;
-    Future<void> safely(Future<Object> Function() load) async {
-      try {
-        await load();
-      } on _ObsoleteImageRequest {
-        // The user moved away before this queued display decode began.
-      } catch (error) {
-        firstError ??= error;
-      }
-    }
-
-    if (page.background.kind == BackgroundKind.markdown) {
-      await safely(() => loadMarkdown(page));
-    } else if (page.background.assetId != null &&
-        (page.background.kind == BackgroundKind.pdf ||
-            imageDemandsByAsset == null ||
-            imageDemandsByAsset.containsKey(page.background.assetId))) {
-      await safely(
-        () => loadBackground(
-          page,
-          pixels: pixels,
-          displayImageRequest: imageDemandsByAsset != null,
-        ),
-      );
-    }
-    for (final id
-        in page.objects
-            .where((o) => o.type == ObjectType.image)
-            .map((o) => o.assetId)
-            .whereType<String>()
-            .toSet()) {
-      if (pin && generation != _pinGeneration) break;
-      if (imageDemandsByAsset != null && !imageDemandsByAsset.containsKey(id)) {
-        continue;
-      }
-      await safely(
-        () => loadImage(id, displayRequest: imageDemandsByAsset != null),
-      );
-    }
-    if (firstError != null) throw firstError!;
+    await preparePages(
+      [page],
+      pixels: pixels,
+      pin: pin,
+      imageDemandsByAsset: imageDemandsByAsset,
+    );
   }
 
   Future<void> preparePages(
@@ -745,39 +795,53 @@ class MediaService extends ChangeNotifier {
     bool pin = true,
     Map<String, ImagePixelDemand>? imageDemandsByAsset,
   }) async {
-    if (pin) {
-      pinPages(
-        pages,
-        pixels: pixels,
-        pdfPixelsByPage: pdfPixelsByPage,
-        imageDemandsByAsset: imageDemandsByAsset,
-      );
-    }
+    final media = _pageMedia(
+      pages,
+      pixels,
+      pdfPixelsByPage,
+      imageDemandsByAsset,
+    );
+    if (pin) _pin(pages, media, imageDemandsByAsset);
     final generation = _pinGeneration;
+    final display = imageDemandsByAsset != null;
     Object? firstError;
-    // Rebalance cached pages before admitting new ones, without clearing the
-    // images that the painter is currently using.
-    final ordered = [...pages]
-      ..sort((a, b) {
-        bool ready(NotePage p) => _images.containsKey(
-          backgroundKey(p, pixels: pdfPixelsByPage?[p.id] ?? pixels),
-        );
-        return (ready(b) ? 1 : 0) - (ready(a) ? 1 : 0);
-      });
-    for (final page in ordered) {
-      if (_disposed || generation != _pinGeneration) break;
+    Future<void> safely(Future<Object> Function() load) async {
       try {
-        await preparePage(
-          page,
-          pixels: pdfPixelsByPage?[page.id] ?? pixels,
-          pin: false,
-          imageDemandsByAsset: imageDemandsByAsset,
-        );
+        await load();
+      } on _ObsoleteImageRequest {
+        // A newer viewport now owns this request.
       } catch (error) {
         firstError ??= error;
       }
     }
-    if (firstError != null) throw firstError;
+
+    // Shrink cached previews first, then admit new pages in viewport order.
+    final documents = media.documents.entries;
+    final ordered = [
+      for (final entry in documents)
+        if (_images.containsKey(entry.key)) entry.value,
+      for (final entry in documents)
+        if (!_images.containsKey(entry.key)) entry.value,
+    ];
+    for (final (:page, :pixels) in ordered) {
+      if (_disposed || generation != _pinGeneration) break;
+      if (page.background.kind == BackgroundKind.markdown) {
+        await safely(() => loadMarkdown(page));
+      } else {
+        await safely(
+          () => loadBackground(
+            page,
+            pixels: pixels,
+            displayImageRequest: display,
+          ),
+        );
+      }
+    }
+    for (final id in media.images) {
+      if (_disposed || generation != _pinGeneration) break;
+      await safely(() => loadImage(id, displayRequest: display));
+    }
+    if (firstError != null) throw firstError!;
   }
 
   /// Password-protected PDFs must be unlocked by the user before import. A
@@ -818,6 +882,7 @@ class MediaService extends ChangeNotifier {
             assetId: assetId,
             sourcePage: i,
             markdownRange: plan.pages[i],
+            markdownContinuous: true,
           ),
         ),
     ];
@@ -945,9 +1010,20 @@ class MediaService extends ChangeNotifier {
     ui.Rect crop = const ui.Rect.fromLTWH(0, 0, 1, 1),
     int? dropPixelLimit,
   }) async {
-    final prepared = await prepareImageImport(data, filename);
-    data = prepared.bytes;
-    filename = prepared.filename;
+    return importPreparedImage(
+      await prepareImageImport(data, filename),
+      crop: crop,
+      dropPixelLimit: dropPixelLimit,
+    );
+  }
+
+  Future<NoteObject> importPreparedImage(
+    PreparedImageImport prepared, {
+    ui.Rect crop = const ui.Rect.fromLTWH(0, 0, 1, 1),
+    int? dropPixelLimit,
+  }) async {
+    final data = prepared.bytes;
+    final filename = prepared.filename;
     if (data.length > 64 * 1024 * 1024) {
       throw const FormatException('图片超过 64 MB 导入上限');
     }
@@ -1020,13 +1096,7 @@ class MediaService extends ChangeNotifier {
   Future<PdfSearchText?> readPdfSearchText(NotePage page) async {
     final bg = page.background;
     if (bg.kind != BackgroundKind.pdf || bg.assetId == null) return null;
-    await initializePdf();
-    final document = await PdfDocument.openData(await bytes(bg.assetId!));
-    try {
-      if (bg.sourcePage < 0 || bg.sourcePage >= document.pages.length) {
-        throw const FormatException('PDF 页面映射损坏');
-      }
-      final source = document.pages[bg.sourcePage];
+    return _withPdfPage(bg, (source) async {
       final text = await source.loadText();
       if (text == null) return null;
       return pdfSearchTextForPage(
@@ -1035,61 +1105,22 @@ class MediaService extends ChangeNotifier {
         crop: bg.crop,
         paperSize: page.size,
       );
-    } finally {
-      await document.dispose();
-    }
-  }
-
-  Future<List<({int page, String text})>> searchPdf(
-    Notebook notebook,
-    String query,
-  ) async {
-    if (query.trim().isEmpty) return [];
-    await initializePdf();
-    final results = <({int page, String text})>[];
-    final documents = <String, PdfDocument>{};
-    try {
-      for (var i = 0; i < notebook.pages.length; i++) {
-        final bg = notebook.pages[i].background;
-        final assetId = bg.assetId;
-        if (bg.kind != BackgroundKind.pdf || assetId == null) continue;
-        final doc = documents[assetId] ??= await PdfDocument.openData(
-          await bytes(assetId),
-        );
-        if (bg.sourcePage < 0 || bg.sourcePage >= doc.pages.length) {
-          throw const FormatException('PDF 页面映射损坏');
-        }
-        final text =
-            (await doc.pages[bg.sourcePage].loadText())?.fullText ?? '';
-        final index = text.toLowerCase().indexOf(query.toLowerCase());
-        if (index >= 0) {
-          results.add((
-            page: i,
-            text: text.substring(
-              math.max(0, index - 30),
-              math.min(text.length, index + query.length + 80),
-            ),
-          ));
-        }
-      }
-    } finally {
-      for (final doc in documents.values) {
-        await doc.dispose();
-      }
-    }
-    return results;
+    });
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _tiles.dispose();
     markdown.dispose();
+    _notes = null;
     if (reuseSourcePdf) {
-      _decodeQueue = _decodeQueue.then((_) async {
-        await _sourcePdf?.dispose();
-        _sourcePdf = null;
-        _sourcePdfId = null;
-      });
+      unawaited(
+        _decodes.run(() async {
+          await _source?.document.dispose();
+          _source = null;
+        }),
+      );
     }
     for (final image in _images.values) {
       image.dispose();

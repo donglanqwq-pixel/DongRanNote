@@ -11,6 +11,7 @@ import 'menu_motion.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../data/library_repository.dart';
+import '../data/draft_save.dart';
 import 'app_theme.dart';
 import 'note_color_controls.dart';
 import 'note_dialog_route.dart';
@@ -60,9 +61,13 @@ class _AppearanceDialogState extends State<AppearanceDialog> {
   };
   late HSLColor selected;
   late int initialColor;
-  String? pending;
   String? error;
-  Completer<void>? writing;
+  late final PreferenceDraft _theme = PreferenceDraft(
+    widget.repository.saveSettings,
+    onSettled: () {
+      if (mounted && _theme.failed) setState(() => error = '保存失败，请重试');
+    },
+  );
   bool closing = false;
   bool allowPop = false;
   bool adjusting = false;
@@ -94,13 +99,13 @@ class _AppearanceDialogState extends State<AppearanceDialog> {
   void commitSelection() {
     if (isForbiddenThemeGreen(selected.toColor())) return;
     final value = hex(selected.toColor());
-    if (pending == null &&
+    if (!_theme.hasPending &&
         value ==
             hex(parseThemeSeed(widget.repository.settings['themeColor']))) {
       return;
     }
-    pending = value;
-    unawaited(flush());
+    _theme.edit({'themeColor': value});
+    unawaited(_theme.flush());
   }
 
   void endAdjustment() {
@@ -108,36 +113,11 @@ class _AppearanceDialogState extends State<AppearanceDialog> {
     commitSelection();
   }
 
-  // Only one settings commit runs at a time. While it awaits storage, replace
-  // the pending value with the latest input rather than enqueueing every frame.
-  Future<bool> flush() async {
-    if (writing != null) {
-      await writing!.future;
-      return pending == null;
-    }
-    final completion = Completer<void>();
-    writing = completion;
-    while (pending != null) {
-      final value = pending!;
-      try {
-        await widget.repository.saveSettings({'themeColor': value});
-        if (pending == value) pending = null;
-      } catch (_) {
-        if (mounted) setState(() => error = '保存失败，请重试');
-        break;
-      }
-    }
-    writing = null;
-    completion.complete();
-    if (mounted) setState(() {});
-    return pending == null;
-  }
-
   Future<void> close() async {
     if (closing) return;
     if (adjusting) endAdjustment();
     setState(() => closing = true);
-    final success = await flush();
+    final success = await _theme.flush();
     if (!mounted) return;
     if (!success) {
       setState(() => closing = false);
@@ -269,13 +249,13 @@ class _AppearanceDialogState extends State<AppearanceDialog> {
                                 ),
                               ),
                               NotePresence(
-                                visible: pending != null,
+                                visible: _theme.failed,
                                 axis: Axis.horizontal,
                                 child: IconButton(
                                   tooltip: '重试保存主题',
                                   onPressed: () {
                                     setState(() => error = null);
-                                    unawaited(flush());
+                                    unawaited(_theme.flush());
                                   },
                                   icon: const Icon(
                                     LucideIcons.refreshCw,

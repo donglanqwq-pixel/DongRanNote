@@ -10,6 +10,7 @@ import 'package:lightweight_notes/core/interaction.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/tool_properties.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -28,14 +29,12 @@ void main() {
       testWidgets('tool menu glass and dismissal $dark ${size.width}', (
         tester,
       ) async {
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        tester.platformDispatcher.textScaleFactorTestValue = size.width == 390
-            ? 1.6
-            : 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          size,
+          textScale: size.width == 390
+              ? 1.6
+              : 1,
+        );
         final capture = GlobalKey();
         final changes = <Map<String, dynamic>>[];
         await tester.pumpWidget(

@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -12,6 +14,8 @@ import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/ui/note_painter.dart';
 import 'package:lightweight_notes/ui/retained_paper_paint.dart';
 import 'package:lightweight_notes/ui/ink_raster_cache.dart';
+
+import 'ink_raster_progressive_test.dart' show drain;
 
 List<NoteObject> strokes(BrushKind kind, int count, {double width = 3}) => [
   for (var i = 0; i < count; i++)
@@ -118,6 +122,7 @@ class PaperHarness {
     int pdfPixels = 1600,
     bool canRasterize = true,
     bool allowReplacementRaster = false,
+    bool settleRaster = false,
   }) async {
     await tester.pumpWidget(
       Directionality(
@@ -149,6 +154,9 @@ class PaperHarness {
         ),
       ),
     );
+    if (settleRaster && rasterCache != null) {
+      await drain(tester, rasterCache);
+    }
   }
 
   Future<List<int>> pixels(WidgetTester tester) async =>
@@ -225,9 +233,7 @@ void main() {
         testWidgets('$kind $count strokes retain run pictures mixed=$mixed', (
           tester,
         ) async {
-          tester.view.physicalSize = const Size(320, 240);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
+          tester.useView(const Size(320, 240));
           final page = NotePage(
             id: 'page',
             width: 320,
@@ -274,9 +280,7 @@ void main() {
   testWidgets(
     'interleaved objects, paper appearance, edits, clipping and bounded packing',
     (tester) async {
-      tester.view.physicalSize = const Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(320, 240));
       final ink = strokes(BrushKind.brush, 12, width: 9);
       final page = NotePage(
         id: 'mixed',
@@ -381,9 +385,7 @@ void main() {
   testWidgets(
     'viewport revisits reuse budget and reveal previously hidden ink',
     (tester) async {
-      tester.view.physicalSize = const Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(320, 240));
       final page = NotePage(
         id: 'viewport',
         width: 320,

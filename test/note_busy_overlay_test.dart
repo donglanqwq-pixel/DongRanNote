@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +9,7 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_busy_overlay.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 typedef BusyState = ({bool visible, double? progress, String? label});
@@ -31,10 +31,7 @@ Future<void> _mount(
   GlobalKey? capture,
   VoidCallback? onTap,
 }) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  tester.useView(size);
   await tester.pumpWidget(
     MaterialApp(
       theme: buildNoteTheme(brightness),
@@ -219,12 +216,7 @@ void main() {
       testWidgets('busy frames width=$width $brightness large text safe area', (
         tester,
       ) async {
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-        });
+        await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
         final state = ValueNotifier<BusyState>(_hidden);
         addTearDown(state.dispose);
         final capture = GlobalKey();

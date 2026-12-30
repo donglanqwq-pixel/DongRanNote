@@ -1,10 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -13,6 +7,8 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_background.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -26,20 +22,8 @@ void main() {
       testWidgets(
         'library and settings wallpaper $width dark=$dark scale=$scale',
         (tester) async {
-          tester.view.physicalSize = Size(width, 900);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
-          await tester.runAsync(() async {
-            for (final font in {
-              'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-              'packages/lucide_icons_flutter/Lucide':
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-            }.entries) {
-              await (FontLoader(
-                font.key,
-              )..addFont(loadFontFixture(font.value))).load();
-            }
-          });
+          tester.useView(Size(width, 900));
+          await tester.runAsync(loadTestFonts);
           final repo = await LibraryRepository.open(
             store: MemoryKeyValueStore(),
           );
@@ -183,21 +167,11 @@ void main() {
           expect(find.byTooltip('新建笔记').hitTestable(), findsOneWidget);
           Future<void> captureScreen(String screen) => tester
               .runAsync(() async {
-                final image =
-                    await (capture.currentContext!.findRenderObject()
-                            as RenderRepaintBoundary)
-                        .toImage();
-                final png = (await image.toByteData(
-                  format: ui.ImageByteFormat.png,
-                ))!.buffer.asUint8List();
-                final file = File(
+                await saveTestFrame(
+                  capture,
                   'artifacts/reports/verification/library-card-footer/$screen-$width-$dark-$scale.jpg',
+                  jpegQuality: 86,
                 );
-                await file.parent.create(recursive: true);
-                await file.writeAsBytes(
-                  img.encodeJpg(img.decodePng(png)!, quality: 86),
-                );
-                image.dispose();
               })
               .then((_) {});
           await captureScreen('library');

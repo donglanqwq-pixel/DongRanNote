@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/editor_navigation.dart';
 import 'support/font_fixtures.dart';
 
@@ -23,7 +24,7 @@ import 'package:lightweight_notes/ui/crop_dialog.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_busy_overlay.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'package:lightweight_notes/ui/settings_screen.dart' as settings;
 import 'support/host_pdfium.dart';
 
 class _Picker extends FilePicker {
@@ -169,9 +170,7 @@ void main() {
   });
 
   Future<LibraryRepository> mount(WidgetTester tester, String screen) async {
-    tester.view.physicalSize = const Size(1200, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1200, 1000));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     Widget home;
     if (screen == 'editor') {
@@ -229,17 +228,7 @@ void main() {
       final raw = _GatedImportStore();
       final repo = await LibraryRepository.open(store: raw);
       await repo.saveSettings({'theme': compact ? 'dark' : 'light'});
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      await tester.runAsync(loadTestFonts);
       final capture = GlobalKey();
       await tester.pumpWidget(
         RepaintBoundary(

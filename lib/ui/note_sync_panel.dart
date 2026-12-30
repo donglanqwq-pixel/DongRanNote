@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show SynchronousFuture;
 import 'package:flutter/services.dart';
 
 import '../data/library_repository.dart';
@@ -16,15 +17,11 @@ import 'note_dialog.dart';
 import 'note_dialog_route.dart';
 import 'menu_motion.dart';
 import 'preference_group.dart';
+import 'note_device_presentation.dart';
 import 'note_menu.dart' show NoteGlassSurface, noteDestructiveButtonStyleFor;
 
 part 'note_sync_account_section.dart';
-
-IconData _platformIcon(String platform) => switch (platform.toLowerCase()) {
-  'android' || 'ios' => LucideIcons.smartphone,
-  'ipados' => LucideIcons.tablet,
-  _ => LucideIcons.monitor,
-};
+part 'note_sync_library_section.dart';
 
 Future<void> showNoteSyncPanel(
   BuildContext context,
@@ -87,56 +84,8 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
   String? _error;
   final _scroll = ScrollController();
   int _accountRefresh = 0;
-  List<NoteFileRecipient> _recipients = const [];
-  String? _recipientError;
-  bool _readingRecipients = false;
   String? _recipientOwner;
-  int _recipientGeneration = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    controller.addListener(_accountChanged);
-    _accountChanged();
-  }
-
-  void _accountChanged() {
-    final owner = controller.registered ? controller.installationId : null;
-    if (owner == _recipientOwner) return;
-    _recipientOwner = owner;
-    _recipientGeneration++;
-    _readingRecipients = false;
-    _recipients = const [];
-    _recipientError = null;
-    if (owner != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _recipientOwner == owner) unawaited(_loadRecipients());
-      });
-    }
-  }
-
-  Future<void> _loadRecipients() async {
-    if (_readingRecipients || !controller.registered) return;
-    final generation = ++_recipientGeneration;
-    setState(() {
-      _readingRecipients = true;
-      _recipientError = null;
-    });
-    try {
-      final recipients = await controller.fileRecipients();
-      if (mounted && generation == _recipientGeneration) {
-        setState(() => _recipients = recipients);
-      }
-    } catch (error) {
-      if (mounted && generation == _recipientGeneration) {
-        setState(() => _recipientError = '无法读取发送设备，请重试');
-      }
-    } finally {
-      if (mounted && generation == _recipientGeneration) {
-        setState(() => _readingRecipients = false);
-      }
-    }
-  }
+  Future<List<NoteFileRecipient>>? _recipientRead;
 
   Future<void> _refresh() => _run(() async {
     if (controller.initializationFailed) {
@@ -144,7 +93,9 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     } else {
       await controller.refresh();
       _accountRefresh++;
-      await _loadRecipients();
+      _recipientRead = SynchronousFuture(
+        orderedFileRecipients(controller.cachedFileRecipients),
+      );
     }
   });
   NoteSyncController get controller => widget.controller;
@@ -266,7 +217,6 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
 
   @override
   void dispose() {
-    controller.removeListener(_accountChanged);
     _scroll.dispose();
     _pollTimer?.cancel();
     if (_request case final request?) {
@@ -326,7 +276,9 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     final confirmed = await confirmAction(
       context,
       '退出账号？',
-      '取消本机未完成的文件发送任务，保留本地笔记。',
+      controller.supportsLibraryExchange
+          ? '停止本机笔记同步并取消未完成的文件发送任务，保留本地笔记。'
+          : '取消本机未完成的文件发送任务，保留本地笔记。',
       action: '退出',
     );
     if (!confirmed || !mounted) return;
@@ -354,23 +306,40 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     ),
   );
 
-  Widget _devices() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      const PreferenceHeading('发送设备'),
-      PreferenceGroup(children: [_transition(_deviceContents())]),
-    ],
-  );
+  Widget _devices() {
+    final owner = controller.installationId;
+    if (_recipientOwner != owner) {
+      _recipientOwner = owner;
+      _recipientRead = null;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const PreferenceHeading('发送设备'),
+        PreferenceGroup(
+          children: [
+            FutureBuilder(
+              key: ValueKey((controller, owner)),
+              future: _recipientRead ??= controller.fileRecipients().then(
+                orderedFileRecipients,
+              ),
+              builder: (_, state) => _transition(_deviceContents(state)),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 
-  Widget _deviceContents() {
-    if (_readingRecipients && _recipients.isEmpty) {
+  Widget _deviceContents(AsyncSnapshot<List<NoteFileRecipient>> state) {
+    if (state.connectionState == ConnectionState.waiting) {
       return const Padding(
         key: ValueKey('recipients-loading'),
         padding: EdgeInsets.all(14),
         child: LinearProgressIndicator(),
       );
     }
-    if (_recipientError case final message?) {
+    if (state.hasError) {
       return Padding(
         key: const ValueKey('recipients-error'),
         padding: const EdgeInsets.all(14),
@@ -378,13 +347,17 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
           spacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Text(message),
-            TextButton(onPressed: _loadRecipients, child: const Text('重试')),
+            const Text('无法读取发送设备，请重试'),
+            TextButton(
+              onPressed: () => setState(() => _recipientRead = null),
+              child: const Text('重试'),
+            ),
           ],
         ),
       );
     }
-    if (_recipients.isEmpty) {
+    final recipients = state.requireData;
+    if (recipients.isEmpty) {
       return const Padding(
         key: ValueKey('recipients-empty'),
         padding: EdgeInsets.all(14),
@@ -394,19 +367,13 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     return Column(
       key: const ValueKey('recipients-list'),
       children: [
-        for (final recipient in _recipients)
+        for (final recipient in recipients)
           ListTile(
-            leading: Icon(_platformIcon(recipient.platform), size: 20),
+            leading: Icon(noteDeviceIcon(recipient.platform), size: 20),
             title: Text(recipient.name),
             subtitle: Text(
               [
-                NoteSyncDevice(
-                  deviceId: recipient.deviceId,
-                  name: recipient.name,
-                  platform: recipient.platform,
-                  applicationId: recipient.applicationId,
-                  installationId: recipient.installationId,
-                ).platformName,
+                notePlatformName(recipient.platform),
                 recipient.applicationName,
               ].where((label) => label.isNotEmpty).join(' · '),
             ),
@@ -415,92 +382,101 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
     );
   }
 
-  Widget _content() => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      _transition(
-        controller.registered
-            ? Column(
-                key: const ValueKey('account-content'),
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  PreferenceHeading(
-                    controller.supportsAccountManagement ? '账号与本机' : '本机',
-                  ),
-                  PreferenceGroup(
-                    children: [
-                      if (controller.supportsAccountManagement)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(14, 6, 4, 0),
-                          child: _AccountSection(
-                            key: ValueKey((
-                              controller,
-                              controller.installationId,
-                            )),
-                            controller: controller,
-                            refresh: _accountRefresh,
-                            onLoaded: (_) {},
+  Widget _content() {
+    if (!controller.registered) _recipientRead = null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _transition(
+          controller.registered
+              ? Column(
+                  key: const ValueKey('account-content'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    PreferenceHeading(
+                      controller.supportsAccountManagement ? '账号与本机' : '本机',
+                    ),
+                    PreferenceGroup(
+                      children: [
+                        if (controller.supportsAccountManagement)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 6, 4, 0),
+                            child: _AccountSection(
+                              key: ValueKey((
+                                controller,
+                                controller.installationId,
+                              )),
+                              controller: controller,
+                              refresh: _accountRefresh,
+                            ),
                           ),
+                        ListTile(
+                          title: Text('本机：${controller.deviceName ?? '未命名设备'}'),
+                          trailing: const Icon(
+                            LucideIcons.chevronRight,
+                            size: 18,
+                          ),
+                          onTap: _showConnection,
                         ),
-                      ListTile(
-                        title: Text('本机：${controller.deviceName ?? '未命名设备'}'),
-                        trailing: const Icon(
-                          LucideIcons.chevronRight,
-                          size: 18,
-                        ),
-                        onTap: _showConnection,
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    if (controller.supportsLibraryExchange) ...[
+                      _LibraryExchangeSection(
+                        key: ValueKey((controller, controller.installationId)),
+                        controller: controller,
                       ),
+                      const SizedBox(height: 16),
                     ],
-                  ),
-                  const SizedBox(height: 16),
-                  if (controller.supportsFileDelivery) _devices(),
-                ],
-              )
-            : Column(
-                key: const ValueKey('login-content'),
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (controller.supportsIndependentLogin)
-                    _transition(_loginOptions()),
-                  const SizedBox(height: 12),
-                  _transition(
-                    _request != null
-                        ? Align(
-                            key: const ValueKey('cancel-login'),
-                            alignment: Alignment.centerLeft,
-                            child: OutlinedButton(
-                              onPressed: _cancelLogin,
-                              child: const Text('取消登录'),
-                            ),
-                          )
-                        : controller.supportsLocalAssociation
-                        ? Align(
-                            key: const ValueKey('associate-login'),
-                            alignment: Alignment.centerLeft,
-                            child: FilledButton(
-                              key: const ValueKey('note-sync-configure'),
-                              onPressed: _busy ? null : _associate,
-                              child: const Text('关联 GlobalSend'),
-                            ),
-                          )
-                        : const SizedBox.shrink(),
-                  ),
-                ],
-              ),
-      ),
-      NotePresence(
-        visible: (_error ?? controller.failure) != null,
-        axis: Axis.vertical,
-        child: Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Text(
-            _error ?? controller.failure ?? '',
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
+                    if (controller.supportsFileDelivery) _devices(),
+                  ],
+                )
+              : Column(
+                  key: const ValueKey('login-content'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (controller.supportsIndependentLogin)
+                      _transition(_loginOptions()),
+                    const SizedBox(height: 12),
+                    _transition(
+                      _request != null
+                          ? Align(
+                              key: const ValueKey('cancel-login'),
+                              alignment: Alignment.centerLeft,
+                              child: OutlinedButton(
+                                onPressed: _cancelLogin,
+                                child: const Text('取消登录'),
+                              ),
+                            )
+                          : controller.supportsLocalAssociation
+                          ? Align(
+                              key: const ValueKey('associate-login'),
+                              alignment: Alignment.centerLeft,
+                              child: FilledButton(
+                                key: const ValueKey('note-sync-configure'),
+                                onPressed: _busy ? null : _associate,
+                                child: const Text('关联 GlobalSend'),
+                              ),
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                ),
+        ),
+        NotePresence(
+          visible: (_error ?? controller.failure) != null,
+          axis: Axis.vertical,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Text(
+              _error ?? controller.failure ?? '',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
           ),
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 
   void _showConnection() => showNoteDialog<void>(
     context: context,
@@ -584,13 +560,7 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
                         icon: const Icon(LucideIcons.arrowLeft, size: 21),
                       ),
                       const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '发送到设备',
-                          style: Theme.of(context).textTheme.headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.bold),
-                        ),
-                      ),
+                      const Expanded(child: _SyncPanelTitle()),
                       if (controller.registered)
                         IconButton(
                           key: const ValueKey('note-sync-info'),
@@ -623,6 +593,33 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
       ),
     ),
   );
+}
+
+class _SyncPanelTitle extends StatelessWidget {
+  const _SyncPanelTitle();
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.headlineSmall
+        ?.copyWith(fontWeight: FontWeight.bold);
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final measure = TextPainter(
+          text: TextSpan(text: '同步与发送', style: style),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        )..layout();
+        final fits = measure.width <= bounds.maxWidth;
+        measure.dispose();
+        return Text(
+          fits ? '同步与发送' : '同步\n与发送',
+          semanticsLabel: '同步与发送',
+          style: style,
+        );
+      },
+    );
+  }
 }
 
 class _PairCode extends CustomPainter {

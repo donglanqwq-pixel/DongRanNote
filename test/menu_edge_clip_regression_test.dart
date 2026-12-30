@@ -10,20 +10,13 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 const _outputDir = 'artifacts/reports/verification/frontend-toolbar-round/menu';
 
 void main() {
-  Future<void> loadFonts(WidgetTester tester) => tester.runAsync(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
-  });
+  Future<void> loadFonts(WidgetTester tester) => tester.runAsync(loadTestFonts);
 
   Future<void> host(
     WidgetTester tester, {
@@ -32,10 +25,7 @@ void main() {
     int count = 3,
     Size size = const Size(390, 844),
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(size);
     await tester.pumpWidget(
       RepaintBoundary(
         key: boundary,
@@ -406,10 +396,7 @@ void main() {
   ) async {
     final selected = <String>[];
     final boundary = GlobalKey();
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(390, 844));
     await tester.pumpWidget(
       RepaintBoundary(
         key: boundary,

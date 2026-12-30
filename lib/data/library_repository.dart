@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/serial_queue.dart';
 import '../core/models.dart';
 import '../core/note_names.dart';
 import '../platform/storage.dart';
@@ -31,69 +33,9 @@ export 'notebook_opening.dart';
 export 'notebook_cover_raster.dart';
 
 part 'library_idle_maintenance.dart';
-
-extension on NotebookCatalogEntry {
-  // The catalog has already validated the outline against every page ID.
-  // A partial opening must keep even chapters on pages not yet decoded.
-  Notebook withLoadedPages(List<NotePage> pages) => Notebook(
-    id: id,
-    title: title,
-    kind: kind,
-    scratchpadMode: scratchpadMode,
-    folderId: folderId,
-    createdAt: createdAt,
-    updatedAt: updatedAt,
-    deletedAt: deletedAt,
-    pinned: pinned,
-    favorite: favorite,
-    newPageStyle: newPageStyle,
-    chapters: chapters,
-    chaptersCleared: chaptersCleared,
-    pages: pages,
-  );
-}
-
-class _NoteWritePlan {
-  const _NoteWritePlan(this.records, [this.pages = const {}]);
-  final Map<String, Uint8List> records;
-  final Map<String, NotePage> pages;
-}
-
-/// Allocate destination identities before remapping forward/cross-book links.
-class _LinkImportIdentity {
-  _LinkImportIdentity(Iterable<Notebook> notes) {
-    for (final note in notes) {
-      noteIds[note.id] = newId('note');
-      for (final page in note.pages) {
-        pageIds[(note.id, page.id)] = newId('page');
-      }
-    }
-  }
-
-  final noteIds = <String, String>{};
-  final pageIds = <(String, String), String>{};
-
-  NoteLink? remap(NoteLink? link, List<_LinkImportIdentity> batch) {
-    if (link == null) return null;
-    final key = (link.noteId, link.pageId);
-    _LinkImportIdentity? target;
-    if (noteIds.containsKey(link.noteId)) {
-      target = this;
-    } else {
-      final candidates = batch.where(
-        (item) => item.noteIds.containsKey(link.noteId),
-      );
-      if (candidates.length == 1) target = candidates.single;
-    }
-    final pageId = target?.pageIds[key];
-    if (target == null || pageId == null) return link;
-    return NoteLink(
-      noteId: target.noteIds[link.noteId]!,
-      pageId: pageId,
-      region: link.region,
-    );
-  }
-}
+part 'library_exchange_source.dart';
+part 'library_exchange_apply.dart';
+part 'library_import.dart';
 
 /// Opaque verified input retained only while the user confirms restoration.
 class PreparedBackup {
@@ -110,38 +52,62 @@ int _compareDeletionTime(DateTime? a, DateTime? b) {
   return b.compareTo(a);
 }
 
+/// One committed incarnation. Loading the first page or the entire notebook
+/// never changes the entry identity used by editors and speculative readers.
+class _StoredNote {
+  _StoredNote(this.entry, this.revision, {this.loaded, this.cover});
+
+  final NotebookCatalogEntry entry;
+  final int revision;
+  Notebook? loaded;
+  NotePage? cover;
+  String? exchangeVersion;
+  Map<String, _PageExchange>? pageVersions;
+
+  NotePage? page(int index) =>
+      loaded?.pages[index] ?? (index == 0 ? cover : null);
+
+  _StoredNote withMetadata(NotebookCatalogEntry next, int revision) =>
+      _StoredNote(
+        next,
+        revision,
+        loaded: loaded == null ? null : next.withLoadedPages(loaded!.pages),
+        cover: cover,
+      )..pageVersions = pageVersions;
+}
+
 /// Serialized durable transactions. All visible state is replaced only after
 /// the storage commit succeeds; failures leave the previous library intact.
 class LibraryRepository extends ChangeNotifier {
-  static const _archiveRemapSliceMicroseconds = 4000;
-
   LibraryRepository._(this.store);
   final KeyValueStore store;
   final SafeArchiveCodec archiveCodec = const SafeArchiveCodec();
-  final Map<String, Notebook> _notebooks = {};
-  final Map<String, NotebookCatalogEntry> _entries = {};
-  final Map<String, NotePage> _covers = {};
-  List<NotebookCatalogEntry> get catalogEntries =>
-      List.unmodifiable(_entries.values);
-  NotebookCatalogEntry? catalogEntry(String id) => _entries[id];
-  final Map<String, NoteFolder> _folders = {};
-  final Map<String, AssetRecord> _assets = {};
+  final _notes = <String, _StoredNote>{};
+  Iterable<NotebookCatalogEntry> get _entries =>
+      _notes.values.map((note) => note.entry);
+  List<NotebookCatalogEntry> get catalogEntries => List.unmodifiable(_entries);
+  NotebookCatalogEntry? catalogEntry(String id) => _notes[id]?.entry;
+  Map<String, NoteFolder> _folders = {};
+  Map<String, AssetRecord> _assets = {};
   final _preferences = ValueNotifier<Map<String, dynamic>>(const {});
   Map<String, dynamic> get _settings => _preferences.value;
 
   /// Committed preferences only; ordinary document saves have no UI settings effect.
   ValueListenable<Map<String, dynamic>> get preferences => _preferences;
   Map<String, String> _recent = {};
-  Future<void> _pending = Future<void>.value();
+  final _operations = SerialQueue();
   String? lastError;
   String? recoveryWarning;
   DateTime? lastSaved;
-  bool isSaving = false;
+  int _pendingWrites = 0;
+  bool get isSaving => _pendingWrites != 0;
   bool hasRecoveryBackup = false;
   bool _closed = false;
   int _restoreEpoch = 0;
   int _catalogRevision = 0;
-  final Map<String, int> _noteRevisions = {};
+  int _exchangeRevision = 0;
+  LibraryExchangeInventory? _exchangeInventory;
+  Future<LibraryExchangeInventory>? _exchangeScan;
   int _foregroundEpoch = 0, _foregroundWork = 0;
   late final _idle = _IdleLibraryWork(this);
   void _notifyIdleWork() => notifyListeners();
@@ -179,19 +145,25 @@ class LibraryRepository extends ChangeNotifier {
   /// Successful catalog publication, including saved note/folder changes.
   int get committedCatalogRevision => _catalogRevision;
 
+  /// Last publication visible to peers. Local preferences and the recent list
+  /// still advance the physical catalog revision used by the writer fence.
+  int get committedExchangeRevision => _exchangeRevision;
+
   bool get hasUnsavedChanges => _unsavedNotebooks.isNotEmpty;
 
-  List<Notebook> get notebooks => List.unmodifiable(_notebooks.values);
+  List<Notebook> get notebooks => List.unmodifiable(
+    _notes.values.map((record) => record.loaded).whereType<Notebook>(),
+  );
   List<NoteFolder> get folders => List.unmodifiable(_folders.values);
   Map<String, AssetRecord> get assets => Map.unmodifiable(_assets);
   Map<String, dynamic> get settings => _settings;
   Map<String, String> get recent => Map.unmodifiable(_recent);
-  Notebook? notebook(String id) => _notebooks[id];
+  Notebook? notebook(String id) => _notes[id]?.loaded;
   NoteFolder? folder(String id) => _folders[id];
   AssetRecord? asset(String? id) => _assets[id];
   bool get supportsAutomaticSnapshots => store is NoteSnapshotStore;
 
-  Future<List<NoteSnapshotInfo>> noteSnapshots(String id) => _enqueue(() async {
+  Future<List<NoteSnapshotInfo>> noteSnapshots(String id) => _ordered(() async {
     final target = store;
     if (target is! NoteSnapshotStore) return const <NoteSnapshotInfo>[];
     return (target as NoteSnapshotStore).listNoteSnapshots(id);
@@ -235,12 +207,10 @@ class LibraryRepository extends ChangeNotifier {
     String pageId, {
     bool Function()? shouldContinue,
   }) => _snapshotRead(
-    (target, active) => target.readNoteSnapshotPage(
+    (target, active) async => (await target.openNoteSnapshot(
       noteId,
       snapshotId,
-      pageId,
-      shouldContinue: active,
-    ),
+    )).readPage(pageId, shouldContinue: active),
     shouldContinue: shouldContinue,
   );
 
@@ -255,95 +225,35 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> undoNoteSnapshotRestore(NoteSnapshotRestoreResult result) =>
       _enqueue(() async {
-        if (_noteRevisions[result.noteId] != result.revision) {
+        if (_notes[result.noteId]?.revision != result.revision) {
           throw StateError('笔记已在恢复后修改，无法撤回此次恢复');
         }
         await _restoreNoteSnapshot(result.noteId, result.previousSnapshotId);
       });
 
-  Future<LibrarySnapshot> _snapshotSelection(
-    String noteId,
-    String snapshotId, {
-    Set<String>? pageIds,
-    NoteSnapshotPreview? selectionPreview,
-  }) async {
+  Future<NoteSnapshotReader> _openSnapshot(String noteId, String snapshotId) {
     final target = store;
     if (target is! NoteSnapshotStore) throw StateError('自动快照后端不可用');
-    final snapshots = target as NoteSnapshotStore;
-    late Notebook notebook;
-    Map<String, AssetRecord> assets;
-    if (pageIds == null) {
-      final content = await snapshots.readNoteSnapshot(noteId, snapshotId);
-      notebook = content.notebook;
-      assets = content.assets;
-    } else {
-      final preview =
-          selectionPreview ??
-          await snapshots.readNoteSnapshotPreview(noteId, snapshotId);
-      if (pageIds.isEmpty || !preview.pageIds.toSet().containsAll(pageIds)) {
-        throw const FormatException('请选择快照中存在的页面');
-      }
-      final pages = <NotePage>[];
-      for (final id in preview.pageIds) {
-        if (pageIds.contains(id)) {
-          pages.add(
-            await snapshots.readNoteSnapshotPage(noteId, snapshotId, id),
-          );
-        }
-      }
-      notebook = Notebook(id: noteId, title: preview.info.title, pages: pages);
-      final needed = notebookAssetIds(notebook);
-      assets = {for (final id in needed) id: preview.assets[id]!};
-    }
-    final bytes = <String, Uint8List>{};
-    for (final asset in assets.values) {
-      bytes[asset.id] = await snapshots.readNoteSnapshotAsset(
-        noteId,
-        snapshotId,
-        asset.id,
-      );
-    }
-    return LibrarySnapshot(
-      notebooks: [notebook],
-      folders: const [],
-      settings: const {},
-      assets: assets,
-      assetBytes: bytes,
-      recent: const {},
-    );
+    return (target as NoteSnapshotStore).openNoteSnapshot(noteId, snapshotId);
   }
 
   Future<Notebook> copyNoteSnapshot(String noteId, String snapshotId) =>
       _enqueue(() async {
-        final current = _entries[noteId];
+        final current = catalogEntry(noteId);
         if (current == null || current.deletedAt != null) {
           throw StateError('笔记不存在');
         }
-        final incoming = await _snapshotSelection(noteId, snapshotId);
-        final remapped = await _mergeSnapshot(
-          incoming,
-          nativeFolderId: current.folderId,
+        final reader = await _openSnapshot(noteId, snapshotId);
+        final source = await reader.readNotebook();
+        final media = _IncomingMedia(_assets);
+        final ids = await media.fromSnapshot(reader);
+        return _saveCopy(
+          source,
+          '${source.title}（快照副本）',
+          folderId: current.folderId,
+          media: media,
+          assetIds: ids,
         );
-        final copy = remapped.notebooks.single.copyWith(
-          title: '${incoming.notebooks.single.title}（快照副本）',
-          favorite: false,
-          pinned: false,
-          deletedAt: null,
-          createdAt: DateTime.now().toUtc(),
-          updatedAt: DateTime.now().toUtc(),
-        );
-        await _applySnapshot(
-          LibrarySnapshot(
-            notebooks: [copy],
-            folders: remapped.folders,
-            settings: remapped.settings,
-            assets: remapped.assets,
-            assetBytes: remapped.assetBytes,
-            recent: remapped.recent,
-          ),
-          additive: true,
-        );
-        return copy;
       });
 
   Future<NoteSnapshotRestoreResult> recoverNoteSnapshotPages(
@@ -351,133 +261,10 @@ class LibraryRepository extends ChangeNotifier {
     String snapshotId,
     Set<String> pageIds,
   ) {
-    final selected = Set<String>.of(pageIds);
-    return _enqueue(() async {
-      if (_unsavedNotebooks.isNotEmpty) throw StateError('请先保存或导出未保存的编辑，再恢复快照');
-      final current = _entries.containsKey(noteId)
-          ? await _loadNotebook(noteId)
-          : null;
-      if (current == null || current.deletedAt != null) {
-        throw StateError('笔记不存在');
-      }
-      final target = store;
-      if (target is! NoteSnapshotStore) throw StateError('自动快照后端不可用');
-      final preview = await (target as NoteSnapshotStore)
-          .readNoteSnapshotPreview(noteId, snapshotId);
-      final incoming = await _snapshotSelection(
-        noteId,
-        snapshotId,
-        pageIds: selected,
-        selectionPreview: preview,
-      );
-      final remapped = await _mergeSnapshot(incoming, remapLinks: false);
-      final pages = current.pages.toList();
-      final untouchedObjects = current.pages
-          .where((page) => !selected.contains(page.id))
-          .expand((page) => page.objects)
-          .toList();
-      final occupiedObjectIds = untouchedObjects
-          .map((object) => object.id)
-          .toSet();
-      final occupiedGroupIds = untouchedObjects
-          .map((object) => object.groupId)
-          .whereType<String>()
-          .toSet();
-      final occupiedCrossPageIds = untouchedObjects
-          .map((object) => object.crossPageId)
-          .whereType<String>()
-          .toSet();
-      NoteObject restoreIdentity(NoteObject original, NoteObject remapped) =>
-          remapped.copyWith(
-            id: occupiedObjectIds.contains(original.id)
-                ? remapped.id
-                : original.id,
-            groupId: occupiedGroupIds.contains(original.groupId)
-                ? remapped.groupId
-                : original.groupId,
-            crossPageId: occupiedCrossPageIds.contains(original.crossPageId)
-                ? remapped.crossPageId
-                : original.crossPageId,
-          );
-      final recovered = {
-        for (final (index, page) in incoming.notebooks.single.pages.indexed)
-          page.id: remapped.notebooks.single.pages[index].copyWith(
-            id: page.id,
-            automaticBlank: false,
-            objects: [
-              for (final (objectIndex, original) in page.objects.indexed)
-                restoreIdentity(
-                  original,
-                  remapped.notebooks.single.pages[index].objects[objectIndex],
-                ),
-            ],
-          ),
-      };
-      // Stable page identities keep current ordering, chapters and links intact.
-      // Replace first so a missing page can anchor to any surviving neighbour.
-      for (var index = 0; index < pages.length; index++) {
-        final replacement = recovered[pages[index].id];
-        if (replacement != null) pages[index] = replacement;
-      }
-      for (final (historicalIndex, pageId) in preview.pageIds.indexed) {
-        final page = recovered[pageId];
-        if (page == null || pages.any((current) => current.id == pageId)) {
-          continue;
-        }
-        var contentEnd = pages.length;
-        while (contentEnd > 0 && pages[contentEnd - 1].automaticBlank) {
-          contentEnd--;
-        }
-        int? insertion;
-        for (var index = historicalIndex - 1; index >= 0; index--) {
-          final anchor = pages.indexWhere(
-            (current) => current.id == preview.pageIds[index],
-          );
-          if (anchor >= 0 && anchor < contentEnd) {
-            insertion = anchor + 1;
-            break;
-          }
-        }
-        if (insertion == null) {
-          for (
-            var index = historicalIndex + 1;
-            index < preview.pageIds.length;
-            index++
-          ) {
-            final anchor = pages.indexWhere(
-              (current) => current.id == preview.pageIds[index],
-            );
-            if (anchor >= 0 && anchor < contentEnd) {
-              insertion = anchor;
-              break;
-            }
-          }
-        }
-        pages.insert(insertion ?? historicalIndex.clamp(0, contentEnd), page);
-      }
-      final restored = current.copyWith(
-        pages: pages,
-        updatedAt: DateTime.now().toUtc(),
-      );
-      final protected = await _applySnapshot(
-        LibrarySnapshot(
-          notebooks: [restored],
-          folders: remapped.folders,
-          settings: remapped.settings,
-          assets: remapped.assets,
-          assetBytes: remapped.assetBytes,
-          recent: remapped.recent,
-        ),
-        protectNoteId: noteId,
-        invalidateEditors: true,
-      );
-      return NoteSnapshotRestoreResult(
-        noteId: noteId,
-        previousSnapshotId: protected!,
-        revision: _noteRevisions[noteId]!,
-        title: restored.title,
-      );
-    });
+    final selected = Set.of(pageIds);
+    return _enqueue(
+      () => _restoreNoteSnapshot(noteId, snapshotId, selected: selected),
+    );
   }
 
   Future<NoteSnapshotRestoreResult> restoreNoteSnapshot(
@@ -487,107 +274,73 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<NoteSnapshotRestoreResult> _restoreNoteSnapshot(
     String noteId,
-    String snapshotId,
-  ) async {
+    String snapshotId, {
+    Set<String>? selected,
+  }) async {
     markLibraryPhase('snapshot.restore.begin');
-    if (_unsavedNotebooks.isNotEmpty) {
-      throw StateError('请先保存或导出未保存的编辑，再恢复快照');
-    }
-    // Protection reads the committed roots inside the atomic restore. Only
-    // metadata is needed here; do not retain every superseded page while the
-    // selected historical notebook is decoded.
-    final current = _entries[noteId];
+    if (_unsavedNotebooks.isNotEmpty) throw StateError('请先保存或导出未保存的编辑，再恢复快照');
+    final current = catalogEntry(noteId);
     if (current == null || current.deletedAt != null) {
       throw StateError('请先打开或从回收站恢复此笔记');
     }
-    final target = store;
-    if (target is! NoteSnapshotStore) throw StateError('自动快照后端不可用');
     markLibraryPhase('snapshot.read.begin');
-    final snapshot = await (target as NoteSnapshotStore).readNoteSnapshot(
-      noteId,
-      snapshotId,
-    );
+    final reader = await _openSnapshot(noteId, snapshotId);
+    final media = _IncomingMedia(_assets);
+    final Notebook restored;
+    if (selected == null) {
+      // Protection reads committed roots. Do not load the superseded notebook.
+      final historical = await reader.readNotebook();
+      final assets = await media.fromSnapshot(reader, preserveIds: true);
+      final pages = assets.isEmpty
+          ? historical.pages
+          : await _restorePages(historical.pages, assets);
+      restored = historical.copyWith(
+        pages: pages,
+        kind: current.kind,
+        folderId: current.folderId,
+        createdAt: current.createdAt,
+        favorite: current.favorite,
+        pinned: current.pinned,
+        deletedAt: current.deletedAt,
+        updatedAt: DateTime.now().toUtc(),
+      );
+    } else {
+      final order = await reader.visiblePageIds();
+      if (selected.isEmpty || !order.toSet().containsAll(selected)) {
+        throw const FormatException('请选择快照中存在的页面');
+      }
+      final source = [
+        for (final id in order)
+          if (selected.contains(id)) await reader.readPage(id),
+      ];
+      final assets = await media.fromSnapshot(
+        reader,
+        only: {for (final page in source) ...page.assetIds},
+      );
+      final note = await _loadNotebook(noteId);
+      final pages = await _restorePages(
+        source,
+        assets,
+        kept: note.pages.where((page) => !selected.contains(page.id)),
+      );
+      restored = note.copyWith(
+        pages: _placeRecoveredPages(note.pages, order, pages),
+        updatedAt: DateTime.now().toUtc(),
+      );
+    }
     markLibraryPhase('snapshot.read.done');
-    final restoredAssets = <String, AssetRecord>{};
-    final restoredBytes = <String, Uint8List>{};
-    final remappedAssets = <String, String>{};
-    for (final asset in snapshot.assets.values) {
-      final bytes = await (target as NoteSnapshotStore).readNoteSnapshotAsset(
-        noteId,
-        snapshotId,
-        asset.id,
-      );
-      if (bytes.length != asset.size ||
-          await contentDigest(bytes) != asset.sha256) {
-        throw FormatException('自动快照原始资源缺失或损坏：${asset.filename}');
-      }
-      final existing = _assets[asset.id];
-      final id = existing != null && existing.sha256 != asset.sha256
-          ? newId('asset')
-          : asset.id;
-      if (id != asset.id) remappedAssets[asset.id] = id;
-      restoredAssets[id] = AssetRecord(
-        id: id,
-        filename: asset.filename,
-        mimeType: asset.mimeType,
-        size: asset.size,
-        sha256: asset.sha256,
-      );
-      restoredBytes[id] = bytes;
-    }
-
-    NotePage remapPage(NotePage page) {
-      final backgroundId = remappedAssets[page.background.assetId];
-      List<NoteObject>? objects;
-      for (final (i, object) in page.objects.indexed) {
-        final id = remappedAssets[object.assetId];
-        if (id != null) {
-          (objects ??= page.objects.toList())[i] = object.copyWith(assetId: id);
-        }
-      }
-      if (objects == null && backgroundId == null) return page;
-      return page.copyWith(
-        background: backgroundId == null
-            ? null
-            : page.background.copyWith(assetId: backgroundId),
-        objects: objects,
-      );
-    }
-
-    final restored =
-        Notebook.fromMetadata({
-          ...current.toMetadata(),
-          'chapters': snapshot.notebook.chapters
-              .map((c) => c.toJson())
-              .toList(),
-          'pageIds': snapshot.notebook.pages.map((p) => p.id).toList(),
-        }, snapshot.notebook.pages).copyWith(
-          title: snapshot.notebook.title,
-          scratchpadMode: snapshot.notebook.scratchpadMode,
-          newPageStyle: snapshot.notebook.newPageStyle,
-          pages: remappedAssets.isEmpty
-              ? snapshot.notebook.pages
-              : snapshot.notebook.pages.map(remapPage).toList(),
-          updatedAt: DateTime.now().toUtc(),
-        );
     markLibraryPhase('snapshot.commit.begin');
-    final protected = await _applySnapshot(
-      LibrarySnapshot(
-        notebooks: [restored],
-        folders: _folders.values.toList(),
-        settings: _settings,
-        assets: {..._assets, ...restoredAssets},
-        assetBytes: restoredBytes,
-        recent: _recent,
-      ),
-      invalidateEditors: true,
+    final protected = await _publishNotes(
+      {noteId: restored},
+      assets: media.assets,
+      records: media.records,
       protectNoteId: noteId,
     );
     markLibraryPhase('snapshot.commit.done');
     return NoteSnapshotRestoreResult(
       noteId: noteId,
       previousSnapshotId: protected!,
-      revision: _noteRevisions[noteId]!,
+      revision: _notes[noteId]!.revision,
       title: restored.title,
     );
   }
@@ -635,7 +388,7 @@ class LibraryRepository extends ChangeNotifier {
     if (revision is! int || revision < 0 || revision >= 9007199254740991) {
       throw const FormatException('本地库提交版本无效');
     }
-    _catalogRevision = revision;
+    _exchangeRevision = _catalogRevision = revision;
     final folders = (catalog['folders'] as List).map(
       (e) => NoteFolder.fromJson((e as Map).cast<String, dynamic>()),
     );
@@ -666,12 +419,11 @@ class LibraryRepository extends ChangeNotifier {
         var visible = scratchpadMode
             ? pageIds.length
             : note['visiblePageCount'] as int?;
+        final pages = <NotePage>[];
         if (!catalogOnly) {
-          final pages = <NotePage>[];
           for (final pageId in pageIds) {
             pages.add(await _readPage(id, pageId));
           }
-          _notebooks[id] = Notebook.fromMetadata(note, pages);
           visible = scratchpadMode
               ? pages.length
               : pages.where((p) => !p.automaticBlank).length;
@@ -698,7 +450,12 @@ class LibraryRepository extends ChangeNotifier {
             if (!blank) visible = visible! + 1;
           }
         }
-        _entries[id] = NotebookCatalogEntry(note, visible!);
+        final entry = NotebookCatalogEntry(note, visible!);
+        _notes[id] = _StoredNote(
+          entry,
+          revision,
+          loaded: catalogOnly ? null : entry.withLoadedPages(pages),
+        );
       }
     }
     for (final json in catalog['assets'] as List? ?? []) {
@@ -715,7 +472,7 @@ class LibraryRepository extends ChangeNotifier {
     if (recent is Map) {
       for (final entry in recent.entries) {
         final id = entry.key, value = entry.value;
-        if (id is! String || value is! String || !_entries.containsKey(id)) {
+        if (id is! String || value is! String || !_notes.containsKey(id)) {
           continue;
         }
         final time = DateTime.tryParse(value);
@@ -731,17 +488,24 @@ class LibraryRepository extends ChangeNotifier {
     }
   }
 
-  Future<NotePage> _readPage(String noteId, String pageId) async {
+  Future<NotePage> _readPage(
+    String noteId,
+    String pageId, {
+    bool verify = false,
+  }) async {
     final key = 'page/$noteId/$pageId';
     final target = store;
-    final page = target is PageModelReader
-        ? await (target as PageModelReader).readPage(key)
-        : await () async {
-            final bytes = await target.read(key);
-            return bytes == null
-                ? null
-                : NotePage.fromJson(await decodePageRecordAsync(bytes));
-          }();
+    final NotePage? page;
+    if (verify && target is PageBlockStore) {
+      page = await target.readDurablePage(key);
+    } else if (!verify && target is PageModelReader) {
+      page = await (target as PageModelReader).readPage(key);
+    } else {
+      final bytes = await target.read(key);
+      page = bytes == null
+          ? null
+          : NotePage.fromJson(await decodePageRecordAsync(bytes));
+    }
     if (page == null || page.id != pageId) {
       throw FormatException('已提交页面缺失或标识不匹配：$pageId');
     }
@@ -789,7 +553,7 @@ class LibraryRepository extends ChangeNotifier {
   /// Uncommitted text stays on this installation, outside note revisions.
   Future<Map<String, dynamic>?> readNotebookTextDrafts(String id) =>
       _ordered(() async {
-        if (!_entries.containsKey(id)) return null;
+        if (!_notes.containsKey(id)) return null;
         final bytes = await store.read(_textDraftKey(id));
         return bytes == null ? null : decodeJsonMap(bytes);
       });
@@ -802,7 +566,7 @@ class LibraryRepository extends ChangeNotifier {
     final epoch = expectedRestoreEpoch ?? _restoreEpoch;
     final bytes = drafts == null || drafts.isEmpty ? null : encodeJson(drafts);
     return _ordered(() async {
-      if (epoch != _restoreEpoch || !_entries.containsKey(id)) return;
+      if (epoch != _restoreEpoch || !_notes.containsKey(id)) return;
       final key = _textDraftKey(id);
       if (bytes == null) {
         await _commit({}, deletes: {key});
@@ -814,7 +578,7 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> rememberNotebookPage(String id, String pageId) =>
       _ordered(() async {
-        final entry = _entries[id];
+        final entry = catalogEntry(id);
         if (entry == null || !entry.pageIds.contains(pageId)) return;
         final key = _navigationKey(id);
         if (await _readRememberedNotebookPage(entry) == pageId) {
@@ -831,7 +595,7 @@ class LibraryRepository extends ChangeNotifier {
     String id, {
     String? initialPageId,
   }) => _ordered(() async {
-    final entry = _entries[id];
+    final entry = catalogEntry(id);
     if (entry == null) throw const FormatException('笔记不存在');
     if (initialPageId != null && !entry.pageIds.contains(initialPageId)) {
       throw ArgumentError('页面不存在');
@@ -841,9 +605,9 @@ class LibraryRepository extends ChangeNotifier {
         : initialPageId ??
               await _readRememberedNotebookPage(entry) ??
               entry.pageIds.first;
-    var note = _notebooks[id];
+    var note = notebook(id);
     if (note == null) {
-      final cover = _covers[id];
+      final cover = cachedNotebookCover(id);
       final page = cover?.id == pageId ? cover! : await _readPage(id, pageId);
       note = entry.withLoadedPages([page]);
       await _validateRead();
@@ -858,7 +622,7 @@ class LibraryRepository extends ChangeNotifier {
 
   void _checkOpening(NotebookOpening opening) {
     if (opening.restoreEpoch != _restoreEpoch ||
-        !identical(_entries[opening.entry.id], opening.entry)) {
+        !identical(catalogEntry(opening.entry.id), opening.entry)) {
       throw const StoreConflictException(message: '笔记已更改，请先导出当前编辑内容。');
     }
   }
@@ -870,7 +634,7 @@ class LibraryRepository extends ChangeNotifier {
     int index, {
     required bool Function() shouldContinue,
   }) => _ordered(() async {
-    if (!identical(_entries[entry.id], entry)) return null;
+    if (!identical(catalogEntry(entry.id), entry)) return null;
     final page = await _readCancellablePage(entry, index, shouldContinue);
     if (page == null) return null;
     await _validateRead();
@@ -884,7 +648,7 @@ class LibraryRepository extends ChangeNotifier {
     required bool Function() shouldContinue,
   }) => _ordered(() async {
     _checkOpening(opening);
-    final index = opening.entry.pageIds.indexOf(pageId);
+    final index = opening.indexOf(pageId);
     if (index < 0) throw ArgumentError('页面不存在');
     final page = await _readCancellablePage(
       opening.entry,
@@ -904,9 +668,7 @@ class LibraryRepository extends ChangeNotifier {
   ) async {
     if (!shouldContinue()) return null;
     final pageId = entry.pageIds[index];
-    final cached =
-        _notebooks[entry.id]?.pages[index] ??
-        (index == 0 ? _covers[entry.id] : null);
+    final cached = _notes[entry.id]?.page(index);
     final target = store;
     final page =
         cached ??
@@ -939,37 +701,49 @@ class LibraryRepository extends ChangeNotifier {
     }
     final note = opening.entry.withLoadedPages(ordered);
     await _validateRead();
-    _notebooks[note.id] = note;
+    _notes[note.id]!.loaded = note;
     return note;
   });
 
   Future<Notebook> _loadNotebook(String id) async {
-    final cached = _notebooks[id];
-    if (cached != null) return cached;
-    final entry = _entries[id];
-    if (entry == null) throw const FormatException('笔记不存在');
-    final pages = <NotePage>[];
-    final cover = _covers[id];
-    for (final pageId in entry.pageIds) {
-      pages.add(
-        cover != null && cover.id == pageId
-            ? cover
-            : await _readPage(id, pageId),
-      );
-    }
-    final note = entry.withLoadedPages(pages);
+    final record = _notes[id];
+    if (record == null) throw const FormatException('笔记不存在');
+    if (record.loaded case final note?) return note;
+    final note = await _readNotebook(record);
     await _validateRead();
-    _notebooks[id] = note;
-    return note;
+    return record.loaded = note;
   }
 
-  /// A previously loaded cover can be painted while the directory changes.
-  NotePage? cachedNotebookCover(String id) =>
-      _notebooks[id]?.pages.first ?? _covers[id];
+  Future<Notebook> _readNotebook(_StoredNote record) async {
+    final entry = record.entry;
+    final pages = <NotePage>[];
+    for (final (index, id) in entry.pageIds.indexed) {
+      pages.add(record.page(index) ?? await _readPage(entry.id, id));
+    }
+    return entry.withLoadedPages(pages);
+  }
+
+  // Searches, drag prefetch and idle exports borrow cold pages. They may be
+  // cancelled between reads and never populate the editor cache.
+  Future<Notebook?> _borrowNotebook(
+    NotebookCatalogEntry entry,
+    bool Function() active,
+  ) async {
+    if (notebook(entry.id) case final note?) return note;
+    final pages = <NotePage>[];
+    for (var index = 0; index < entry.pageIds.length; index++) {
+      final page = await _readCancellablePage(entry, index, active);
+      if (page == null) return null;
+      pages.add(page);
+    }
+    return entry.withLoadedPages(pages);
+  }
+
+  NotePage? cachedNotebookCover(String id) => _notes[id]?.page(0);
 
   /// Available from the cold catalog, without decoding even one page block.
   String? notebookCoverVersion(String id) {
-    final pageId = _entries[id]?.pageIds.first;
+    final pageId = catalogEntry(id)?.pageIds.first;
     if (pageId == null) return null;
     final root = _idle.blocks?.pageRootFor('page/$id/$pageId');
     return root == null ? null : 'cover-png-v1/$root';
@@ -1008,15 +782,11 @@ class LibraryRepository extends ChangeNotifier {
         _closed ||
         epoch != _restoreEpoch ||
         version != notebookCoverVersion(id) ||
-        page.id != _entries[id]?.pageIds.first) {
+        page.id != catalogEntry(id)?.pageIds.first) {
       return;
     }
-    final ids = <String>{
-      ?page.background.assetId,
-      for (final object in page.objects) ?object.assetId,
-    };
     final digests = <String, String>{};
-    for (final id in ids) {
+    for (final id in page.assetIds) {
       final digest = _assets[id]?.sha256;
       if (digest == null) return;
       digests[id] = digest;
@@ -1031,39 +801,13 @@ class LibraryRepository extends ChangeNotifier {
   Future<NotePage?> loadNotebookCover(String id) => _ordered(() async {
     final cover = cachedNotebookCover(id);
     if (cover != null) return cover;
-    final entry = _entries[id];
+    final entry = catalogEntry(id);
     if (entry == null) return null;
     final page = await _readPage(id, entry.pageIds.first);
     await _validateRead();
-    _covers[id] = page;
+    _notes[id]!.cover = page;
     return page;
   });
-
-  Future<void> hydrateAll() => _ordered(_hydrateAll);
-  Future<void> _hydrateAll() async {
-    for (final id in _entries.keys.toList()) {
-      await _loadNotebook(id);
-    }
-  }
-
-  void _publishEntries(Map<String, NotebookCatalogEntry> entries) {
-    final changed = entries.keys
-        .where((id) => !identical(entries[id], _entries[id]))
-        .toList();
-    _entries
-      ..clear()
-      ..addAll(entries);
-    _notebooks.removeWhere((id, _) => !entries.containsKey(id));
-    for (final id in changed) {
-      final loaded = _notebooks[id];
-      if (loaded != null) {
-        _notebooks[id] = Notebook.fromMetadata(
-          entries[id]!.toMetadata(),
-          loaded.pages,
-        );
-      }
-    }
-  }
 
   /// Keep reads and writes on the same generation without making a thumbnail
   /// read announce a save or clear a previous save error.
@@ -1073,39 +817,38 @@ class LibraryRepository extends ChangeNotifier {
     return _serialized(task).whenComplete(() => _foregroundWork--);
   }
 
-  Future<T> _serialized<T>(Future<T> Function() task) {
-    final next = _pending.then((_) {
-      if (_closed) throw StateError('Repository is closed');
-      return task();
-    });
-    _pending = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return next;
-  }
-
-  Future<T> _enqueue<T>(Future<T> Function() task) => _ordered(() async {
-    isSaving = true;
-    lastError = null;
-    notifyListeners();
-    try {
-      final result = await task();
-      lastSaved = DateTime.now().toUtc();
-      return result;
-    } on NotebookEditorBusyException {
-      rethrow;
-    } catch (error) {
-      lastError = error.toString();
-      rethrow;
-    } finally {
-      isSaving = false;
-      notifyListeners();
-    }
+  Future<T> _serialized<T>(Future<T> Function() task) => _operations.run(() {
+    if (_closed) throw StateError('Repository is closed');
+    return task();
   });
+
+  // Track queued writes for window close. The library and its observers
+  // only need a notification when a committed directory becomes visible.
+  Future<T> _enqueue<T>(Future<T> Function() task) {
+    _pendingWrites++;
+    return _ordered(() async {
+      final before = _catalogRevision;
+      try {
+        final result = await task();
+        lastError = null;
+        lastSaved = DateTime.now().toUtc();
+        return result;
+      } on NotebookEditorBusyException {
+        rethrow;
+      } catch (error) {
+        lastError = error.toString();
+        rethrow;
+      } finally {
+        if (before != _catalogRevision) notifyListeners();
+      }
+    }).whenComplete(() => _pendingWrites--);
+  }
 
   /// Separate local test data: excluded from notebook archives and retained
   /// through import, merge, replacement and recovery restores.
   static const eraseTestStoreKey = 'diagnostics/erase-table-v1';
   Future<Uint8List?> readEraseTestBook() =>
-      _enqueue(() => store.read(eraseTestStoreKey));
+      _ordered(() => store.read(eraseTestStoreKey));
 
   Future<void> saveEraseTestBook(Uint8List bytes) {
     // Snapshot before queueing so callers cannot mutate an in-flight save.
@@ -1113,7 +856,7 @@ class LibraryRepository extends ChangeNotifier {
     return _enqueue(() => _commit({eraseTestStoreKey: snapshot}));
   }
 
-  Future<void> flush() => _pending;
+  Future<void> flush() => _operations.settled;
 
   /// A failed editor save remains a close blocker until that same notebook is
   /// successfully saved again. Successful settings/export operations cannot
@@ -1121,7 +864,9 @@ class LibraryRepository extends ChangeNotifier {
   /// A window can wait for just its own notebook. App exit and library-wide
   /// operations still require every notebook to be durable.
   Future<void> flushOrThrow({String? notebookId}) async {
-    await flush();
+    // The editor has awaited its own autosave. With no queued writes a
+    // thumbnail or diagnostic read cannot affect the durability check.
+    if (notebookId == null || isSaving) await flush();
     final failure = notebookId == null
         ? _unsavedNotebooks.values.firstOrNull
         : _unsavedNotebooks[notebookId];
@@ -1130,42 +875,65 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<String?> _commit(
     Map<String, Uint8List> writes, {
+    Map<String, dynamic>? catalog,
     Set<String> deletes = const {},
     Map<String, NotePage> pages = const {},
     String? protectNoteId,
     bool scheduleTrashReclamation = false,
+    bool localOnly = false,
   }) async {
     final target = store;
     String? protected;
-    if (protectNoteId != null) {
-      if (target is! NoteSnapshotStore) throw StateError('自动快照后端不可用');
-      protected = await (target as NoteSnapshotStore).commitNoteRestore(
-        protectNoteId,
+    if (deletes.any((k) => k.startsWith('page/')) &&
+        !deletes.contains('exchange/v1/replica') &&
+        await store.read('exchange/v1/replica') != null) {
+      final removed = await _removedPages();
+      removed.addAll(deletes.where((k) => k.startsWith('page/')));
+      // Emptying the local trash must not send a page-only deletion for a
+      // notebook whose manifest no longer exists here.
+      if (deletes.any((key) => key.startsWith('notebook/'))) {
+        removed.removeWhere(
+          (key) => deletes.contains('notebook/${key.split('/')[1]}'),
+        );
+      }
+      writes = {
+        ...writes,
+        'exchange/v1/removed-pages': encodeJson(removed.toList()),
+      };
+    }
+    if (target is PageBlockStore) {
+      protected = await target.commitLibrary(
         pages,
-        records: writes,
-        deletes: deletes,
-      );
-    } else if (target is PageBlockStore) {
-      await target.commitPages(
-        pages,
-        records: writes,
-        deletes: deletes,
+        writes,
+        deletes,
+        catalog: catalog,
+        protectNoteId: protectNoteId,
         scheduleTrashReclamation: scheduleTrashReclamation,
       );
-    } else if (target is PageModelStore) {
-      await target.commitPages(pages, records: writes, deletes: deletes);
     } else {
-      if (pages.isNotEmpty) {
-        throw StateError('Typed page store capability missing');
+      if (catalog != null) writes = {...writes, 'catalog': encodeJson(catalog)};
+      if (protectNoteId != null) {
+        if (target is! NoteSnapshotStore) throw StateError('自动快照后端不可用');
+        protected = await (target as NoteSnapshotStore).commitNoteRestore(
+          protectNoteId,
+          pages,
+          records: writes,
+          deletes: deletes,
+        );
+      } else if (target is PageModelStore) {
+        await target.commitPages(pages, records: writes, deletes: deletes);
+      } else {
+        if (pages.isNotEmpty) {
+          throw StateError('Typed page store capability missing');
+        }
+        await target.commit(writes, deletes: deletes);
       }
-      await target.commit(writes, deletes: deletes);
     }
-    if (writes.containsKey('catalog')) {
+    if (catalog != null) {
       _catalogRevision++;
-    }
-    for (final key in {...writes.keys, ...deletes}) {
-      if (key.startsWith('notebook/')) {
-        _noteRevisions[key.substring(9)] = _catalogRevision;
+      if (!localOnly) {
+        _exchangeRevision = _catalogRevision;
+        _exchangeInventory = null;
       }
     }
     if (target is PageBlockStore) {
@@ -1175,7 +943,7 @@ class LibraryRepository extends ChangeNotifier {
   }
 
   Map<String, dynamic> _catalog({
-    Map<String, Object>? notes,
+    Iterable<String>? noteIds,
     Map<String, NoteFolder>? folders,
     Map<String, AssetRecord>? assets,
     Map<String, dynamic>? settings,
@@ -1185,51 +953,128 @@ class LibraryRepository extends ChangeNotifier {
     // Changes even when only an existing page changes. Browser instances can
     // therefore detect stale content edits, not merely directory additions.
     'revision': _catalogRevision + 1,
-    'notebooks': (notes ?? _entries).keys.toList(),
+    'notebooks': (noteIds ?? _notes.keys).toList(),
     'folders': (folders ?? _folders).values.map((e) => e.toJson()).toList(),
     'assets': (assets ?? _assets).values.map((e) => e.toJson()).toList(),
     'settings': settings ?? _settings,
     'recent': recent ?? _recent,
   };
 
-  Map<String, dynamic> _noteMetadata(Notebook note) => {
-    'schemaVersion': note.schemaVersion,
-    if (note.kind != NotebookKind.note) 'kind': note.kind.name,
-    if (note.scratchpadMode) 'scratchpadMode': true,
-    if (note.chapters.isNotEmpty || note.chaptersCleared)
-      'chapters': note.chapters.map((c) => c.toJson()).toList(),
-    if (note.newPageStyle != null) 'newPageStyle': note.newPageStyle!.toJson(),
-    'id': note.id,
-    'title': note.title,
-    'folderId': note.folderId,
-    'createdAt': note.createdAt.toIso8601String(),
-    'updatedAt': note.updatedAt.toIso8601String(),
-    'pinned': note.pinned,
-    'favorite': note.favorite,
-    'deletedAt': note.deletedAt?.toIso8601String(),
-    'pageIds': note.pages.map((e) => e.id).toList(),
-    'visiblePageCount': note.scratchpadMode
-        ? note.pages.length
-        : note.pages.where((p) => !p.automaticBlank).length,
-  };
-
-  Future<_NoteWritePlan> _noteWrites(
-    Notebook note, {
-    Notebook? previous,
+  // Validate the exact metadata to publish before the atomic write. The same
+  // directory entry is installed after a successful save, restore or exchange.
+  Future<String?> _publishNotes(
+    Map<String, Notebook> notes, {
+    Map<String, NoteFolder>? folders,
+    Map<String, AssetRecord>? assets,
+    Map<String, dynamic>? settings,
+    Map<String, String>? recent,
+    Map<String, Uint8List>? records,
+    Uint8List? recoveryBackup,
+    String? protectNoteId,
+    VoidCallback? beforeCommit,
   }) async {
-    final writes = <String, Uint8List>{
-      'notebook/${note.id}': encodeJson(_noteMetadata(note)),
+    // Only a protected whole-library replacement owns the entire key space.
+    final replace = recoveryBackup != null;
+    final writes = records ?? <String, Uint8List>{};
+    final pages = <String, NotePage>{};
+    final deletes = <String>{};
+    final entries = <String, _StoredNote>{};
+    for (final note in notes.values) {
+      entries[note.id] = await _stageNote(
+        note,
+        writes,
+        pages,
+        deletes,
+        replace: replace,
+      );
+    }
+    final catalog = _catalog(
+      noteIds: replace
+          ? entries.keys
+          : _notes.keys.followedBy(
+              entries.keys.where((id) => !_notes.containsKey(id)),
+            ),
+      folders: folders,
+      assets: assets,
+      settings: settings,
+      recent: recent,
+    );
+    if (replace) {
+      writes['recovery/backup'] = recoveryBackup;
+      for (final key in await store.keys()) {
+        if (key != 'catalog' &&
+            key != eraseTestStoreKey &&
+            !key.startsWith('sync/') &&
+            !writes.containsKey(key) &&
+            !pages.containsKey(key)) {
+          deletes.add(key);
+        }
+      }
+    }
+    beforeCommit?.call();
+    final protected = await _commit(
+      writes,
+      catalog: catalog,
+      pages: pages,
+      deletes: deletes,
+      protectNoteId: protectNoteId,
+    );
+    if (replace) {
+      _notes.clear();
+      hasRecoveryBackup = true;
+    }
+    _notes.addAll(entries);
+    if (folders != null) _folders = folders;
+    if (assets != null) _assets = assets;
+    if (recent != null) _recent = recent;
+    if (replace || protectNoteId != null) {
+      _restoreEpoch++;
+      _unsavedNotebooks.clear();
+    }
+    if (settings != null) _preferences.value = immutableSettings(settings);
+    if (replace || protectNoteId != null) await _idle.prune();
+    return protected;
+  }
+
+  Future<_StoredNote> _stageNote(
+    Notebook note,
+    Map<String, Uint8List> writes,
+    Map<String, NotePage> pages,
+    Set<String> deletes, {
+    required bool replace,
+  }) async {
+    final previous = replace ? null : _notes[note.id];
+    final old = <String, NotePage?>{
+      if (previous != null)
+        for (final (index, id) in previous.entry.pageIds.indexed)
+          id: previous.page(index),
     };
-    final oldPages = {
-      for (final page in previous?.pages ?? <NotePage>[]) page.id: page,
-    };
-    final changed = note.pages
-        .where((page) => !identical(oldPages[page.id], page))
-        .toList();
+    final retained = <String, _PageExchange>{};
+    final changed = <NotePage>[];
+    final ids = <String>[];
+    var visible = 0;
+    for (final page in note.pages) {
+      ids.add(page.id);
+      if (note.scratchpadMode || !page.automaticBlank) visible++;
+      if (!identical(old.remove(page.id), page)) {
+        changed.add(page);
+      } else if (previous?.pageVersions?[page.id] case final version?) {
+        retained[page.id] = version;
+      }
+    }
+    final metadata = NotebookCatalogEntry.saved(note, ids, visible);
+    final entry = _StoredNote(metadata, _catalogRevision + 1, loaded: note);
+    if (retained.isNotEmpty) entry.pageVersions = retained;
+    writes['notebook/${note.id}'] = encodeJson(metadata.toMetadata());
+    for (final id in old.keys) {
+      deletes.add('page/${note.id}/$id');
+    }
+    if (changed.isEmpty) return entry;
     if (store is PageModelStore) {
-      return _NoteWritePlan(writes, {
-        for (final page in changed) 'page/${note.id}/${page.id}': page,
-      });
+      for (final page in changed) {
+        pages['page/${note.id}/${page.id}'] = page;
+      }
+      return entry;
     }
     final pointCount = changed.fold<int>(
       0,
@@ -1246,10 +1091,10 @@ class LibraryRepository extends ChangeNotifier {
             debugLabel: 'notes.save.pages',
           )
         : _encodePagesWorker(changed);
-    for (final entry in encoded.entries) {
-      writes['page/${note.id}/${entry.key}'] = entry.value;
+    for (final page in encoded.entries) {
+      writes['page/${note.id}/${page.key}'] = page.value;
     }
-    return _NoteWritePlan(writes);
+    return entry;
   }
 
   void _validateDestination(String? id) {
@@ -1260,8 +1105,8 @@ class LibraryRepository extends ChangeNotifier {
   }
 
   String suggestNotebookTitle() => suggestNoteName(
-    _entries.values.map((note) => note.title),
-    start: _entries.length % noteNameIdeas.length,
+    _entries.map((note) => note.title),
+    start: _notes.length % noteNameIdeas.length,
   );
 
   Future<Notebook> createNotebook(
@@ -1306,7 +1151,7 @@ class LibraryRepository extends ChangeNotifier {
     final epoch = _restoreEpoch;
     return _enqueue(() async {
       if (epoch != _restoreEpoch) throw StateError('资料库已被恢复替换，请刷新后重试');
-      final current = _entries[noteId];
+      final current = catalogEntry(noteId);
       if (current == null || current.deletedAt != null) {
         throw StateError('笔记不存在或位于回收站');
       }
@@ -1315,46 +1160,11 @@ class LibraryRepository extends ChangeNotifier {
         throw StateError('请先保存或导出未保存的编辑，再复制笔记');
       }
       final source = await _loadNotebook(noteId);
-      final assets = <String, AssetRecord>{};
-      for (final id in notebookAssetIds(source)) {
-        final asset = _assets[id];
-        if (asset == null) throw FormatException('原始资源缺失，无法复制：$id');
-        assets[id] = asset;
-      }
-      // Assets are immutable and already owned by this library. Remap document
-      // identities without rereading or duplicating image/PDF payloads.
-      final incoming = LibrarySnapshot(
-        notebooks: [source],
-        folders: const [],
-        settings: const {},
-        assets: assets,
-        assetBytes: const {},
+      return _saveCopy(
+        source,
+        '${source.title}（副本）',
+        folderId: current.folderId,
       );
-      final remapped = await _mergeSnapshot(
-        incoming,
-        nativeFolderId: current.folderId,
-      );
-      final now = DateTime.now().toUtc();
-      final copy = remapped.notebooks.single.copyWith(
-        title: '${source.title}（副本）',
-        pinned: false,
-        favorite: false,
-        createdAt: now,
-        updatedAt: now,
-        deletedAt: null,
-      );
-      await _applySnapshot(
-        LibrarySnapshot(
-          notebooks: [copy],
-          folders: remapped.folders,
-          settings: remapped.settings,
-          assets: remapped.assets,
-          assetBytes: remapped.assetBytes,
-          recent: remapped.recent,
-        ),
-        additive: true,
-      );
-      return copy;
     });
   }
 
@@ -1379,46 +1189,46 @@ class LibraryRepository extends ChangeNotifier {
       pages: [page.copyWith(automaticBlank: false)],
       chapters: const [],
       kind: kind,
-      folderId: null,
-      pinned: false,
-      favorite: false,
-      deletedAt: null,
     );
-    final assets = <String, AssetRecord>{};
-    for (final id in notebookAssetIds(selected)) {
-      final asset = _assets[id];
-      if (asset == null) throw FormatException('原始资源缺失，无法保存：$id');
-      assets[id] = asset;
+    return _saveCopy(selected, name, remapLinks: kind == NotebookKind.template);
+  });
+
+  Future<Notebook> _saveCopy(
+    Notebook source,
+    String title, {
+    String? folderId,
+    bool remapLinks = true,
+    _IncomingMedia? media,
+    Map<String, String> assetIds = const {},
+  }) async {
+    for (final id in notebookAssetIds(source)) {
+      if (!(media?.assets ?? _assets).containsKey(assetIds[id] ?? id)) {
+        throw FormatException('原始资源缺失，无法保存：$id');
+      }
     }
-    final remapped = await _mergeSnapshot(
-      LibrarySnapshot(
-        notebooks: [selected],
-        folders: const [],
-        settings: const {},
-        assets: assets,
-        assetBytes: const {},
-      ),
-      remapLinks: kind == NotebookKind.template,
+    final target = _CopyTarget(source);
+    final cloned = await target.copy(
+      source,
+      folderId: folderId,
+      assetIds: assetIds,
+      local: remapLinks ? {source.id: target} : const {},
     );
     final now = DateTime.now().toUtc();
-    final result = remapped.notebooks.single.copyWith(
-      title: name,
+    final copy = cloned.copyWith(
+      title: title,
+      favorite: false,
+      pinned: false,
+      deletedAt: null,
       createdAt: now,
       updatedAt: now,
     );
-    await _applySnapshot(
-      LibrarySnapshot(
-        notebooks: [result],
-        folders: remapped.folders,
-        settings: remapped.settings,
-        assets: remapped.assets,
-        assetBytes: remapped.assetBytes,
-        recent: remapped.recent,
-      ),
-      additive: true,
+    await _publishNotes(
+      {copy.id: copy},
+      assets: media?.assets,
+      records: media?.records,
     );
-    return result;
-  });
+    return copy;
+  }
 
   Future<void> saveNotebook(
     Notebook note, {
@@ -1430,7 +1240,7 @@ class LibraryRepository extends ChangeNotifier {
       if (epoch != _restoreEpoch) throw StateError('资料库已被恢复替换，请重新打开笔记后编辑');
       try {
         if (expectedPrevious != null &&
-            !identical(_notebooks[note.id], expectedPrevious)) {
+            !identical(notebook(note.id), expectedPrevious)) {
           throw const StoreConflictException(
             message: '笔记已在保存队列中被修改，本次写入未保存。请先导出当前编辑内容。',
           );
@@ -1442,31 +1252,13 @@ class LibraryRepository extends ChangeNotifier {
         for (final id in notebookAssetIds(note)) {
           if (!_assets.containsKey(id)) throw FormatException('原始资源尚未保存：$id');
         }
-        final old = _entries.containsKey(note.id)
-            ? await _loadNotebook(note.id)
-            : null;
-        final next = <String, Object>{..._entries, note.id: note};
-        final writes = await _noteWrites(note, previous: old);
-        writes.records['catalog'] = encodeJson(_catalog(notes: next));
-        final currentIds = note.pages.map((e) => e.id).toSet();
-        final removed = {
-          for (final page in old?.pages ?? <NotePage>[])
-            if (!currentIds.contains(page.id)) 'page/${note.id}/${page.id}',
-        };
-        await _commit(writes.records, pages: writes.pages, deletes: removed);
-        _notebooks[note.id] = note;
-        _covers.remove(note.id);
-        _entries[note.id] = NotebookCatalogEntry(
-          _noteMetadata(note),
-          note.scratchpadMode
-              ? note.pages.length
-              : note.pages.where((p) => !p.automaticBlank).length,
-        );
+        if (_notes.containsKey(note.id)) await _loadNotebook(note.id);
+        await _publishNotes({note.id: note});
         _unsavedNotebooks.remove(note.id);
       } catch (error) {
         // A failed creation never opened an editor; only an existing editable
         // notebook can have unsaved changes that must block window closure.
-        if (_notebooks.containsKey(note.id)) {
+        if (notebook(note.id) != null) {
           _unsavedNotebooks[note.id] = error.toString();
         }
         rethrow;
@@ -1483,20 +1275,14 @@ class LibraryRepository extends ChangeNotifier {
     return _enqueue(() async {
       if (epoch != _restoreEpoch) throw StateError('资料库已被恢复替换，请刷新后重试');
       // Read inside the queue: pending edits must survive a batch metadata change.
-      final next = Map<String, NotebookCatalogEntry>.of(_entries);
-      final writes = <String, Uint8List>{};
+      final changes = <String, NotebookCatalogEntry>{};
       for (final id in targets) {
-        final current = next[id];
+        final current = catalogEntry(id);
         if (current == null) throw const FormatException('笔记不存在');
         final changed = change(current);
-        if (identical(current, changed)) continue;
-        next[id] = changed;
-        writes['notebook/$id'] = encodeJson(changed.toMetadata());
+        if (!identical(current, changed)) changes[id] = changed;
       }
-      if (writes.isEmpty) return;
-      writes['catalog'] = encodeJson(_catalog(notes: next));
-      await _commit(writes);
-      _publishEntries(next);
+      await _commitLibraryMetadata(notes: changes);
     });
   }
 
@@ -1511,29 +1297,22 @@ class LibraryRepository extends ChangeNotifier {
   Future<void> moveNotebooks(Iterable<String> ids, String? folderId) =>
       _enqueue(() async {
         _validateDestination(folderId);
-        final next = Map<String, NotebookCatalogEntry>.of(_entries);
-        final writes = <String, Uint8List>{};
-        for (final id in ids) {
-          final note = next[id];
-          if (note == null || note.folderId == folderId) continue;
-          final moved = note.copyWith(
-            folderId: folderId,
-            updatedAt: DateTime.now().toUtc(),
-          );
-          next[id] = moved;
-          writes['notebook/$id'] = encodeJson(moved.toMetadata());
-        }
-        if (writes.isEmpty) return;
-        writes['catalog'] = encodeJson(_catalog(notes: next));
-        await _commit(writes);
-        _publishEntries(next);
+        final now = DateTime.now().toUtc();
+        await _commitLibraryMetadata(
+          notes: {
+            for (final id in ids)
+              if (catalogEntry(id) case final note?
+                  when note.folderId != folderId)
+                id: note.copyWith(folderId: folderId, updatedAt: now),
+          },
+        );
       });
 
   Future<void> markOpened(String id) => _enqueue(() async {
-    if (!_entries.containsKey(id)) return;
+    if (!_notes.containsKey(id)) return;
     final next = Map<String, String>.of(_recent)
       ..[id] = DateTime.now().toUtc().toIso8601String();
-    await _commit({'catalog': encodeJson(_catalog(recent: next))});
+    await _commit(const {}, catalog: _catalog(recent: next), localOnly: true);
     _recent = next;
   });
 
@@ -1557,26 +1336,19 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> _changeTrash(Iterable<String> ids, {required bool trash}) =>
       _enqueue(() async {
-        final next = Map<String, NotebookCatalogEntry>.of(_entries);
-        final writes = <String, Uint8List>{};
         final deletedAt = trash ? _nextDeletionTimestamp() : null;
+        final changes = <String, NotebookCatalogEntry>{};
         for (final id in ids) {
-          final note = next[id];
+          final note = catalogEntry(id);
           if (note == null || (note.deletedAt != null) == trash) continue;
-          final parent = _folders[note.folderId];
-          final updated = note.copyWith(
+          changes[id] = note.copyWith(
             deletedAt: deletedAt,
-            folderId: !trash && parent?.deletedAt != null
+            folderId: !trash && _folders[note.folderId]?.deletedAt != null
                 ? null
                 : note.folderId,
           );
-          next[id] = updated;
-          writes['notebook/$id'] = encodeJson(updated.toMetadata());
         }
-        if (writes.isEmpty) return;
-        writes['catalog'] = encodeJson(_catalog(notes: next));
-        await _commit(writes);
-        _publishEntries(next);
+        await _commitLibraryMetadata(notes: changes);
       });
 
   Future<NoteFolder> createFolder(String name, {String? parentId}) =>
@@ -1589,9 +1361,7 @@ class LibraryRepository extends ChangeNotifier {
           parentId: parentId,
           createdAt: DateTime.now().toUtc(),
         );
-        final next = Map<String, NoteFolder>.of(_folders)..[folder.id] = folder;
-        await _commit({'catalog': encodeJson(_catalog(folders: next))});
-        _folders[folder.id] = folder;
+        await _commitLibraryMetadata(folders: {folder.id: folder});
         return folder;
       });
 
@@ -1602,12 +1372,7 @@ class LibraryRepository extends ChangeNotifier {
       throw const FormatException('文件夹或名称无效');
     }
     if (folder.name == title) return;
-    final next = Map<String, NoteFolder>.of(_folders)
-      ..[id] = folder.copyWith(name: title);
-    await _commit({'catalog': encodeJson(_catalog(folders: next))});
-    _folders
-      ..clear()
-      ..addAll(next);
+    await _commitLibraryMetadata(folders: {id: folder.copyWith(name: title)});
   });
 
   Set<String> descendantFolderIds(String id) => folderSubtreeIds([id]);
@@ -1639,12 +1404,9 @@ class LibraryRepository extends ChangeNotifier {
     if (descendantFolderIds(id).contains(parentId)) {
       throw const FormatException('不能将文件夹移入自身或子目录');
     }
-    final next = Map<String, NoteFolder>.of(_folders)
-      ..[id] = folder.copyWith(parentId: parentId);
-    await _commit({'catalog': encodeJson(_catalog(folders: next))});
-    _folders
-      ..clear()
-      ..addAll(next);
+    await _commitLibraryMetadata(
+      folders: {id: folder.copyWith(parentId: parentId)},
+    );
   });
 
   Future<void> trashFolder(String id) => trashLibraryItems(folderIds: [id]);
@@ -1673,21 +1435,19 @@ class LibraryRepository extends ChangeNotifier {
         }
         return true;
       });
-      final nextFolders = Map<String, NoteFolder>.of(_folders);
-      final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries);
-      var changed = false;
+      final nextFolders = <String, NoteFolder>{};
+      final nextNotes = <String, NotebookCatalogEntry>{};
       for (final id in roots) {
         if (_folders[id]!.deletedAt != null) {
           throw const FormatException('请先恢复回收站中的文件夹');
         }
         if (_folders[id]!.parentId != targetFolderId) {
           nextFolders[id] = _folders[id]!.copyWith(parentId: targetFolderId);
-          changed = true;
         }
       }
       final now = DateTime.now().toUtc();
       for (final id in selectedNotes) {
-        final note = _entries[id]!;
+        final note = catalogEntry(id)!;
         if (note.deletedAt != null) throw const FormatException('请先恢复回收站中的笔记');
         if (!covered.contains(note.folderId) &&
             note.folderId != targetFolderId) {
@@ -1695,10 +1455,9 @@ class LibraryRepository extends ChangeNotifier {
             folderId: targetFolderId,
             updatedAt: now,
           );
-          changed = true;
         }
       }
-      if (changed) await _commitLibraryMetadata(nextNotes, nextFolders);
+      await _commitLibraryMetadata(notes: nextNotes, folders: nextFolders);
     });
   }
 
@@ -1710,26 +1469,23 @@ class LibraryRepository extends ChangeNotifier {
     return _enqueue(() async {
       _validateLibrarySelection(selectedNotes, selectedFolders);
       final covered = folderSubtreeIds(selectedFolders);
-      final nextFolders = Map<String, NoteFolder>.of(_folders);
-      final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries);
+      final nextFolders = <String, NoteFolder>{};
+      final nextNotes = <String, NotebookCatalogEntry>{};
       final deletedAt = _nextDeletionTimestamp();
-      var changed = false;
       for (final id in covered) {
         final folder = _folders[id]!;
         if (folder.deletedAt == null) {
           nextFolders[id] = folder.copyWith(deletedAt: deletedAt);
-          changed = true;
         }
       }
-      for (final note in _entries.values) {
+      for (final note in _entries) {
         if ((selectedNotes.contains(note.id) ||
                 covered.contains(note.folderId)) &&
             note.deletedAt == null) {
           nextNotes[note.id] = note.copyWith(deletedAt: deletedAt);
-          changed = true;
         }
       }
-      if (changed) await _commitLibraryMetadata(nextNotes, nextFolders);
+      await _commitLibraryMetadata(notes: nextNotes, folders: nextFolders);
     });
   }
 
@@ -1744,7 +1500,7 @@ class LibraryRepository extends ChangeNotifier {
       _validateLibrarySelection(selectedNotes, selectedFolders);
       final restoringFolders = <String>{};
       final restoringNotes = selectedNotes
-          .where((id) => _entries[id]!.deletedAt != null)
+          .where((id) => catalogEntry(id)!.deletedAt != null)
           .toSet();
       final byDeletion = <DateTime, List<String>>{};
       for (final id in selectedFolders) {
@@ -1763,7 +1519,7 @@ class LibraryRepository extends ChangeNotifier {
               .map((folder) => folder.id),
         );
         restoringNotes.addAll(
-          _entries.values
+          _entries
               .where(
                 (note) =>
                     descendants.contains(note.folderId) &&
@@ -1773,8 +1529,8 @@ class LibraryRepository extends ChangeNotifier {
         );
       }
       if (restoringFolders.isEmpty && restoringNotes.isEmpty) return;
-      final nextFolders = Map<String, NoteFolder>.of(_folders);
-      final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries);
+      final nextFolders = <String, NoteFolder>{};
+      final nextNotes = <String, NotebookCatalogEntry>{};
       for (final id in restoringFolders) {
         final folder = _folders[id]!;
         final parentDeleted = _folders[folder.parentId]?.deletedAt != null;
@@ -1786,20 +1542,22 @@ class LibraryRepository extends ChangeNotifier {
         );
       }
       for (final id in restoringNotes) {
-        final note = _entries[id]!;
+        final note = catalogEntry(id)!;
         nextNotes[id] = note.copyWith(
           deletedAt: null,
-          folderId: nextFolders[note.folderId]?.deletedAt != null
+          folderId:
+              _folders[note.folderId]?.deletedAt != null &&
+                  !restoringFolders.contains(note.folderId)
               ? null
               : note.folderId,
         );
       }
-      await _commitLibraryMetadata(nextNotes, nextFolders);
+      await _commitLibraryMetadata(notes: nextNotes, folders: nextFolders);
     });
   }
 
   void _validateLibrarySelection(Set<String> notes, Set<String> folders) {
-    if (notes.any((id) => !_entries.containsKey(id)) ||
+    if (notes.any((id) => !_notes.containsKey(id)) ||
         folders.any((id) => !_folders.containsKey(id))) {
       throw const FormatException('选中的笔记或文件夹不存在，请刷新列表');
     }
@@ -1811,7 +1569,7 @@ class LibraryRepository extends ChangeNotifier {
     // deletion operations the same restoration group.
     for (final value in [
       ..._folders.values.map((f) => f.deletedAt),
-      ..._entries.values.map((n) => n.deletedAt),
+      ..._entries.map((n) => n.deletedAt),
     ]) {
       if (value != null && !result.isAfter(value)) {
         result = value.add(const Duration(microseconds: 1));
@@ -1820,31 +1578,36 @@ class LibraryRepository extends ChangeNotifier {
     return result;
   }
 
-  Future<void> _commitLibraryMetadata(
-    Map<String, NotebookCatalogEntry> notes,
-    Map<String, NoteFolder> folders,
-  ) async {
-    final writes = <String, Uint8List>{
-      'catalog': encodeJson(_catalog(notes: notes, folders: folders)),
-      for (final note in notes.values)
-        if (!identical(note, _entries[note.id]))
+  /// Directory edits never change the notebook inventory or page contents.
+  /// Keep the delta private until the catalog and affected records commit.
+  Future<void> _commitLibraryMetadata({
+    Map<String, NotebookCatalogEntry> notes = const {},
+    Map<String, NoteFolder> folders = const {},
+  }) async {
+    if (notes.isEmpty && folders.isEmpty) return;
+    await _commit(
+      {
+        for (final note in notes.values)
           'notebook/${note.id}': encodeJson(note.toMetadata()),
-    };
-    await _commit(writes);
-    _publishEntries(notes);
-    _folders
-      ..clear()
-      ..addAll(folders);
+      },
+      catalog: _catalog(
+        folders: folders.isEmpty ? null : {..._folders, ...folders},
+      ),
+    );
+    _folders.addAll(folders);
+    for (final note in notes.values) {
+      _notes[note.id] = _notes[note.id]!.withMetadata(note, _catalogRevision);
+    }
   }
 
   bool get hasTrash =>
-      _entries.values.any((note) => note.deletedAt != null) ||
+      _entries.any((note) => note.deletedAt != null) ||
       _folders.values.any((folder) => folder.deletedAt != null);
 
   /// The UI must confirm this explicitly; normal delete calls only enter trash.
   Future<void> emptyTrash() => _enqueue(
     () => _purgeTrash(
-      _entries.values
+      _entries
           .where((note) => note.deletedAt != null)
           .map((note) => note.id)
           .toSet(),
@@ -1864,7 +1627,7 @@ class LibraryRepository extends ChangeNotifier {
     final notes = noteIds.toSet();
     final folders = folderIds.toSet();
     return _enqueue(() async {
-      if (notes.any((id) => _entries[id]?.deletedAt == null) ||
+      if (notes.any((id) => catalogEntry(id)?.deletedAt == null) ||
           folders.any((id) => _folders[id]?.deletedAt == null)) {
         throw const FormatException('选中的项目已不在回收站，请重新选择');
       }
@@ -1873,7 +1636,7 @@ class LibraryRepository extends ChangeNotifier {
         descendants.where((id) => _folders[id]?.deletedAt != null),
       );
       notes.addAll(
-        _entries.values
+        _entries
             .where(
               (note) =>
                   note.deletedAt != null && folders.contains(note.folderId),
@@ -1886,7 +1649,7 @@ class LibraryRepository extends ChangeNotifier {
 
   Future<void> _purgeTrash(Set<String> noteIds, Set<String> folderIds) async {
     if (noteIds.isEmpty && folderIds.isEmpty) return;
-    if (_entries.values.any(
+    if (_entries.any(
           (note) =>
               folderIds.contains(note.folderId) && !noteIds.contains(note.id),
         ) ||
@@ -1897,48 +1660,41 @@ class LibraryRepository extends ChangeNotifier {
         )) {
       throw const FormatException('文件夹仍有未移入回收站的内容，无法永久删除');
     }
-    final nextNotes = Map<String, NotebookCatalogEntry>.of(_entries)
-      ..removeWhere((id, _) => noteIds.contains(id));
+    final retained = _notes.keys.where((id) => !noteIds.contains(id));
     final nextFolders = Map<String, NoteFolder>.of(_folders)
       ..removeWhere((id, _) => folderIds.contains(id));
-    final unusedAssets = await _unsharedTrashAssets(noteIds, nextNotes.keys);
+    final unusedAssets = await _unsharedTrashAssets(noteIds, retained);
     final deletes = <String>{
       for (final id in noteIds) ...[
         'notebook/$id',
         _navigationKey(id),
         _textDraftKey(id),
-        for (final page in _entries[id]!.pageIds) 'page/$id/$page',
+        for (final page in catalogEntry(id)!.pageIds) 'page/$id/$page',
       ],
       for (final id in unusedAssets) 'asset/$id',
     };
     final nextAssets = Map<String, AssetRecord>.of(_assets)
       ..removeWhere((id, _) => unusedAssets.contains(id));
     final nextRecent = Map<String, String>.of(_recent)
-      ..removeWhere((id, _) => !nextNotes.containsKey(id));
+      ..removeWhere((id, _) => noteIds.contains(id));
     final defer = _idle.blocks?.supportsIdleTrashReclamation ?? false;
     await _commit(
-      {
-        'catalog': encodeJson(
-          _catalog(
-            notes: nextNotes,
-            folders: nextFolders,
-            assets: nextAssets,
-            recent: nextRecent,
-          ),
-        ),
-      },
+      const {},
+      catalog: _catalog(
+        noteIds: retained,
+        folders: nextFolders,
+        assets: nextAssets,
+        recent: nextRecent,
+      ),
       deletes: deletes,
       scheduleTrashReclamation: defer,
     );
-    _publishEntries(nextNotes);
-    _covers.removeWhere((id, _) => !nextNotes.containsKey(id));
-    _unsavedNotebooks.removeWhere((id, _) => !nextNotes.containsKey(id));
-    _folders
-      ..clear()
-      ..addAll(nextFolders);
-    _assets
-      ..clear()
-      ..addAll(nextAssets);
+    for (final id in noteIds) {
+      _notes.remove(id);
+      _unsavedNotebooks.remove(id);
+    }
+    _folders = nextFolders;
+    _assets = nextAssets;
     _recent = nextRecent;
     if (!defer) {
       await _idle.prune();
@@ -1946,25 +1702,41 @@ class LibraryRepository extends ChangeNotifier {
     }
   }
 
+  // Reclamation only needs asset references. Never open a whole notebook or
+  // pin its decoded ink in either the repository or the page store.
+  Future<void> _visitAssets(
+    Iterable<String> notes,
+    void Function(Iterable<String>) visit, {
+    bool Function()? done,
+  }) async {
+    for (final id in notes) {
+      final entry = catalogEntry(id)!;
+      for (var index = 0; index < entry.pageIds.length; index++) {
+        if (done?.call() == true) return;
+        final page = await _readCancellablePage(entry, index, () => true);
+        if (page == null) throw const StoreConflictException();
+        visit(page.assetIds);
+      }
+    }
+  }
+
   Future<Set<String>> _unsharedTrashAssets(
     Set<String> discarded,
     Iterable<String> retained,
   ) async {
-    final protected = settingsAssetIds(_settings).toSet();
+    final protected = settingsAssetIds(_settings);
     final candidates = <String>{};
-    if (!_assets.keys.any((id) => !protected.contains(id))) return candidates;
-    for (final id in discarded) {
-      candidates.addAll(notebookAssetIds(await _loadNotebook(id)));
-    }
+    if (_assets.keys.every(protected.contains)) return candidates;
+    await _visitAssets(discarded, candidates.addAll);
     candidates
       ..removeAll(protected)
       ..retainAll(_assets.keys);
-    // Ink-only deletions do not need to hydrate the surviving library.
-    // Snapshot media reachability is still checked by store compaction.
-    for (final id in retained) {
-      if (candidates.isEmpty) break;
-      candidates.removeAll(notebookAssetIds(await _loadNotebook(id)));
-    }
+    await _visitAssets(
+      retained,
+      candidates.removeAll,
+      done: () => candidates.isEmpty,
+    );
+    await _validateRead();
     return candidates;
   }
 
@@ -1976,22 +1748,24 @@ class LibraryRepository extends ChangeNotifier {
   }) {
     final protected = retainedAssetIds.toSet();
     return _enqueue(() async {
-      await _hydrateAll();
-      final referenced = _notebooks.values.expand(notebookAssetIds).toSet()
-        ..addAll(settingsAssetIds(_settings))
-        ..addAll(protected);
-      final next = Map<String, AssetRecord>.of(_assets)
-        ..removeWhere((id, _) => !referenced.contains(id));
-      final removed = _assets.keys
-          .where((id) => !next.containsKey(id))
-          .toList();
+      final removed = _assets.keys.toSet()
+        ..removeAll(settingsAssetIds(_settings))
+        ..removeAll(protected);
+      await _visitAssets(
+        _notes.keys,
+        removed.removeAll,
+        done: () => removed.isEmpty,
+      );
+      await _validateRead();
       if (removed.isNotEmpty) {
-        await _commit({
-          'catalog': encodeJson(_catalog(assets: next)),
-        }, deletes: removed.map((id) => 'asset/$id').toSet());
-        _assets
-          ..clear()
-          ..addAll(next);
+        final next = Map<String, AssetRecord>.of(_assets)
+          ..removeWhere((id, _) => removed.contains(id));
+        await _commit(
+          const {},
+          catalog: _catalog(assets: next),
+          deletes: removed.map((id) => 'asset/$id').toSet(),
+        );
+        _assets = next;
       }
       await _compactStore();
       return removed.length;
@@ -2009,17 +1783,29 @@ class LibraryRepository extends ChangeNotifier {
   }
 
   Future<void> saveSettings(Map<String, dynamic> settings) async {
-    // Snapshot at invocation, before a busy queue can yield to caller mutation.
     final updates = immutableSettings(settings);
-    await _enqueue(() async {
-      final next = immutableSettings({..._settings, ...updates});
-      if (settingsAssetIds(next).any((id) => !_assets.containsKey(id))) {
-        throw const FormatException('笔记库背景资源不存在');
-      }
-      if (_samePreferenceValue(_settings, next)) return;
-      await _commit({'catalog': encodeJson(_catalog(settings: next))});
-      _preferences.value = next;
-    });
+    await _enqueue(() => _writeSettings(updates));
+  }
+
+  // Merge inside the repository queue. A pen panel write ahead of this one
+  // may have changed the width or colour since the toggle was pressed.
+  Future<void> saveBrushResponse(Map<String, dynamic> patch) async {
+    final updates = immutableSettings(patch);
+    await _enqueue(
+      () => _writeSettings({
+        'currentBrush': {...?_settings['currentBrush'] as Map?, ...updates},
+      }),
+    );
+  }
+
+  Future<void> _writeSettings(Map<String, dynamic> updates) async {
+    final next = immutableSettings({..._settings, ...updates});
+    if (settingsAssetIds(next).any((id) => !_assets.containsKey(id))) {
+      throw const FormatException('笔记库背景资源不存在');
+    }
+    if (_samePreferenceValue(_settings, next)) return;
+    await _commit(const {}, catalog: _catalog(settings: next), localOnly: true);
+    _preferences.value = next;
   }
 
   static bool _samePreferenceValue(Object? current, Object? next) {
@@ -2118,13 +1904,12 @@ class LibraryRepository extends ChangeNotifier {
         updated[settingKey] = id;
       }
       final settings = immutableSettings(updated);
-      writes['catalog'] = encodeJson(
-        _catalog(assets: assets, settings: settings),
+      await _commit(
+        writes,
+        catalog: _catalog(assets: assets, settings: settings),
+        localOnly: true,
       );
-      await _commit(writes);
-      _assets
-        ..clear()
-        ..addAll(assets);
+      _assets = assets;
       _preferences.value = settings;
     });
   }
@@ -2151,9 +1936,8 @@ class LibraryRepository extends ChangeNotifier {
     final next = Map<String, AssetRecord>.of(_assets)..[asset.id] = asset;
     await _commit({
       'asset/${asset.id}': bytes,
-      'catalog': encodeJson(_catalog(assets: next)),
-    });
-    _assets[asset.id] = asset;
+    }, catalog: _catalog(assets: next));
+    _assets = next;
     return asset;
   });
 
@@ -2191,7 +1975,7 @@ class LibraryRepository extends ChangeNotifier {
       allFolders: allFolders,
       sort: sort,
     ))
-      ?_notebooks[entry.id],
+      ?notebook(entry.id),
   ];
 
   List<NotebookCatalogEntry> queryCatalog({
@@ -2213,7 +1997,7 @@ class LibraryRepository extends ChangeNotifier {
     final titles = sort == LibrarySort.title
         ? Map<NotebookCatalogEntry, String>.identity()
         : null;
-    final result = _entries.values.where((n) {
+    final result = _entries.where((n) {
       if ((n.deletedAt != null) != trash ||
           (!trash && kind != null && n.kind != kind) ||
           (!allFolders && !permitted.contains(n.folderId)) ||
@@ -2281,59 +2065,50 @@ class LibraryRepository extends ChangeNotifier {
     return [for (final match in matches) match.folder];
   }
 
-  Future<LibrarySnapshot> _snapshot({
-    String? noteId,
-    Notebook? editedNotebook,
-  }) async {
-    if (editedNotebook == null) {
-      if (noteId == null) {
-        await _hydrateAll();
-      } else {
-        await _loadNotebook(noteId);
-      }
-    }
-    final singleNotebook = noteId != null || editedNotebook != null;
-    final notes = editedNotebook != null
-        ? [editedNotebook]
-        : noteId == null
-        ? notebooks
-        : [_notebooks[noteId] ?? (throw const FormatException('笔记不存在'))];
-    return (await _snapshotFromNotes(notes, singleNotebook: singleNotebook))!;
-  }
-
-  Future<LibrarySnapshot?> _snapshotFromNotes(
-    List<Notebook> notes, {
-    required bool singleNotebook,
+  Future<LibrarySnapshot?> _documentSnapshot(
+    Notebook note, {
     bool Function()? stillCurrent,
   }) async {
-    final ids = notes.expand(notebookAssetIds).toSet()
-      ..addAll(singleNotebook ? const <String>{} : settingsAssetIds(_settings));
+    final originals = await _archiveAssets(
+      notebookAssetIds(note),
+      stillCurrent: stillCurrent,
+    );
+    if (originals == null) return null;
+    return LibrarySnapshot(
+      notebooks: [note.copyWith(folderId: null)],
+      folders: const [],
+      settings: const {},
+      assets: originals.assets,
+      assetBytes: originals.bytes,
+    );
+  }
+
+  Future<({Map<String, AssetRecord> assets, Map<String, Uint8List> bytes})?>
+  _archiveAssets(
+    Iterable<String> ids, {
+    bool Function()? stillCurrent,
+    Future<Uint8List?> Function(String id)? readOriginal,
+  }) async {
     final bytes = <String, Uint8List>{};
     final assets = <String, AssetRecord>{};
     for (final id in ids) {
       if (stillCurrent?.call() == false) return null;
-      final data = await readAsset(id);
+      final metadata = _assets[id];
+      final data = await (readOriginal ?? readAsset)(id);
       if (stillCurrent?.call() == false) return null;
-      if (data == null) throw const FormatException('资源缺失');
+      if (metadata == null || data == null) throw const FormatException('资源缺失');
       bytes[id] = data;
-      assets[id] = _assets[id]!;
+      assets[id] = metadata;
     }
-    return LibrarySnapshot(
-      notebooks: singleNotebook
-          ? notes.map((n) => n.copyWith(folderId: null)).toList()
-          : notes,
-      folders: singleNotebook ? [] : folders,
-      settings: singleNotebook ? {} : _settings,
-      assets: assets,
-      assetBytes: bytes,
-      recent: singleNotebook ? {} : _recent,
-    );
+    return (assets: assets, bytes: bytes);
   }
 
   Future<Uint8List> exportNative(String id) async {
     // Explicit menu export captures an immutable snapshot before compression.
-    final snapshot = await _ordered(() => _snapshot(noteId: id));
-    return encodeArchiveAsync(snapshot, backup: false);
+    final snapshot = await _ordered(
+      () async => _documentSnapshot(await _loadNotebook(id)),
+    );
+    return encodeArchiveAsync(snapshot!, backup: false);
   }
 
   /// Bind the drag offer before the OS can delay its first file request.
@@ -2352,7 +2127,7 @@ class LibraryRepository extends ChangeNotifier {
       attempt < 2 && !_closed && generation == _restoreEpoch;
       attempt++
     ) {
-      final entry = _entries[id];
+      final entry = catalogEntry(id);
       if (entry == null || entry.deletedAt != null) {
         throw const FormatException('拖动的笔记已不可用');
       }
@@ -2386,25 +2161,13 @@ class LibraryRepository extends ChangeNotifier {
     bool current() =>
         !_closed &&
         !_idle.stopping &&
-        identical(_entries[entry.id], entry) &&
+        identical(catalogEntry(entry.id), entry) &&
         _catalogRevision == revision &&
         shouldContinue();
     if (!current()) return null;
-    var note = _notebooks[entry.id];
-    if (note == null) {
-      final pages = <NotePage>[];
-      for (var i = 0; i < entry.pageIds.length; i++) {
-        final page = await _readCancellablePage(entry, i, current);
-        if (page == null) return null;
-        pages.add(page);
-      }
-      note = Notebook.fromMetadata(entry.toMetadata(), pages);
-    }
-    final snapshot = await _snapshotFromNotes(
-      [note],
-      singleNotebook: true,
-      stillCurrent: current,
-    );
+    final note = await _borrowNotebook(entry, current);
+    if (note == null || !current()) return null;
+    final snapshot = await _documentSnapshot(note, stillCurrent: current);
     if (snapshot == null || !current()) return null;
     final Uint8List bytes;
     try {
@@ -2426,16 +2189,14 @@ class LibraryRepository extends ChangeNotifier {
     });
   }
 
-  /// Rescue the immutable editor snapshot after a failed save or a browser
-  /// conflict. This reads verified originals and never writes catalog/pages or
-  /// clears the unsaved marker. It therefore also works when storage is full.
-  Future<Uint8List> exportNotebookSnapshot(Notebook snapshot) => _enqueue(
-    () async => encodeArchiveAsync(
-      await _snapshot(editedNotebook: snapshot),
-      backup: false,
-    ),
-  );
-  Future<Uint8List> exportBackup() => _enqueue(_idle.exportBackup);
+  /// Capture editor content and verified originals even after a failed save.
+  /// Compression needs neither the writer queue nor another catalog commit.
+  Future<Uint8List> exportNotebookSnapshot(Notebook snapshot) async {
+    final document = await _ordered(() => _documentSnapshot(snapshot));
+    return encodeArchiveAsync(document!, backup: false);
+  }
+
+  Future<Uint8List> exportBackup() => _ordered(_idle.exportBackup);
 
   BackupSummary inspectArchive(Uint8List bytes, {bool? expectBackup}) =>
       archiveCodec.decode(bytes, expectBackup: expectBackup).summary;
@@ -2461,27 +2222,13 @@ class LibraryRepository extends ChangeNotifier {
       decoded.add(await decodeNoteImportArchiveAsync(bytes));
     }
     markImportPhase('decoded');
-    final identities = [
-      for (final archive in decoded)
-        _LinkImportIdentity(archive.snapshot.notebooks),
-    ];
-    LibrarySnapshot? next;
-    for (var index = 0; index < decoded.length; index++) {
-      final archive = decoded[index];
-      next = await _mergeSnapshot(
-        archive.snapshot,
-        nativeFolderId: folderId,
-        base: next,
-        identity: identities[index],
-        batchIdentities: identities,
-      );
-    }
-    markImportPhase('remapped');
-    final imported = kIsWeb ? await compactImportedNotes(next!) : next!;
-    if (kIsWeb) markImportPhase('compacted');
-    await _applySnapshot(imported, additive: true);
+    final imported = await _importArchives(
+      [for (final archive in decoded) archive.snapshot],
+      native: true,
+      folderId: folderId,
+    );
     markImportPhase('committed');
-    return imported.notebooks;
+    return imported;
   });
 
   /// Replacing keeps a complete pre-restore archive in the same atomic commit.
@@ -2536,27 +2283,9 @@ class LibraryRepository extends ChangeNotifier {
           )
         : null;
     if (replace) markLibraryPhase('backup.previous_archive.ready');
-    LibrarySnapshot? next = replace ? decoded.first.snapshot : null;
-    final merging = decoded.skip(replace ? 1 : 0).toList();
-    final identities = [
-      for (final archive in merging)
-        _LinkImportIdentity(archive.snapshot.notebooks),
-    ];
-    for (var index = 0; index < merging.length; index++) {
-      next = await _mergeSnapshot(
-        merging[index].snapshot,
-        base: next,
-        identity: identities[index],
-        batchIdentities: identities,
-      );
-    }
-    markLibraryPhase('backup.commit.begin');
-    await _applySnapshot(
-      next!,
-      recoveryBackup: previous,
-      invalidateEditors: replace,
-      additive: !replace,
-    );
+    await _importArchives([
+      for (final archive in decoded) archive.snapshot,
+    ], recoveryBackup: previous);
     markLibraryPhase('backup.commit.done');
     if (decoded.length == 1) return decoded.single.summary;
     final summaries = decoded.map((archive) => archive.summary);
@@ -2578,11 +2307,7 @@ class LibraryRepository extends ChangeNotifier {
     if (bytes == null) throw const FormatException('没有替换恢复前的副本');
     final next = (await decodeArchiveAsync(bytes, expectBackup: true)).snapshot;
     final current = await _exportRecoveryBackup([next]);
-    await _applySnapshot(
-      next,
-      recoveryBackup: current,
-      invalidateEditors: true,
-    );
+    await _importArchives([next], recoveryBackup: current);
   });
 
   /// A verified backup can supply an exact missing original while protecting
@@ -2591,13 +2316,9 @@ class LibraryRepository extends ChangeNotifier {
   Future<Uint8List> _exportRecoveryBackup(
     Iterable<LibrarySnapshot> verified,
   ) async {
-    try {
-      return await _idle.exportBackup();
-    } on FormatException {
-      // Keep the ordinary cached export path for readable libraries. Only
-      // damaged content needs the verified originals supplied below.
-    }
-    final originals = <(String, int), Uint8List>{
+    // Resolve just the damaged original. An unrelated format error must not
+    // restart export or re-read every healthy notebook and attachment.
+    late final originals = <(String, int), Uint8List>{
       for (final snapshot in verified)
         for (final asset in snapshot.assets.values)
           (asset.sha256, asset.size): snapshot.assetBytes[asset.id]!,
@@ -2618,276 +2339,22 @@ class LibraryRepository extends ChangeNotifier {
     );
   }
 
-  Future<LibrarySnapshot> _mergeSnapshot(
-    LibrarySnapshot incoming, {
-    String? nativeFolderId,
-    LibrarySnapshot? base,
-    _LinkImportIdentity? identity,
-    List<_LinkImportIdentity> batchIdentities = const [],
-    bool remapLinks = true,
-  }) async {
-    // This work is still inside the same serialized operation; yielding does
-    // not publish a partial catalog or admit a second write.
-    final slice = Stopwatch()..start();
-    Future<void> yieldAndReset() async {
-      await yieldPageWork();
-      slice.reset();
-    }
-
-    final folderIds = {
-      for (final folder in incoming.folders) folder.id: newId('folder'),
-    };
-    final assetIds = <String, String>{};
-    final mergedAssets = Map<String, AssetRecord>.of(base?.assets ?? _assets);
-    final newBytes = <String, Uint8List>{...?base?.assetBytes};
-    final assetsByDigest = <String, String>{};
-    if (incoming.assets.isNotEmpty) {
-      for (final asset in mergedAssets.values) {
-        assetsByDigest.putIfAbsent(asset.sha256, () => asset.id);
-        if (slice.elapsedMicroseconds >= _archiveRemapSliceMicroseconds) {
-          await yieldAndReset();
-        }
-      }
-    }
-    for (final entry in incoming.assets.entries) {
-      final equivalent = assetsByDigest[entry.value.sha256];
-      if (equivalent != null) {
-        assetIds[entry.key] = equivalent;
-      } else {
-        final id = mergedAssets.containsKey(entry.key)
-            ? newId('asset')
-            : entry.key;
-        assetIds[entry.key] = id;
-        mergedAssets[id] = AssetRecord(
-          id: id,
-          filename: entry.value.filename,
-          mimeType: entry.value.mimeType,
-          size: entry.value.size,
-          sha256: entry.value.sha256,
-        );
-        assetsByDigest[entry.value.sha256] = id;
-        newBytes[id] = incoming.assetBytes[entry.key]!;
-      }
-      if (slice.elapsedMicroseconds >= _archiveRemapSliceMicroseconds) {
-        await yieldAndReset();
-      }
-    }
-    final linkIdentity = identity ?? _LinkImportIdentity(incoming.notebooks);
-    final noteIds = linkIdentity.noteIds;
-    final notes = <Notebook>[];
-    for (final note in incoming.notebooks) {
-      final id = noteIds[note.id]!;
-      final groups = <String, String>{};
-      final crossPageIds = <String, String>{};
-      final pages = <NotePage>[];
-      final pageIds = {
-        for (final page in note.pages)
-          page.id: linkIdentity.pageIds[(note.id, page.id)]!,
-      };
-      for (final page in note.pages) {
-        final pageId = pageIds[page.id]!;
-        final objects = <NoteObject>[];
-        for (final object in page.objects) {
-          objects.add(
-            object.copyWith(
-              id: newId('object'),
-              groupId: object.groupId == null
-                  ? null
-                  : groups.putIfAbsent(object.groupId!, () => newId('group')),
-              crossPageId: object.crossPageId == null
-                  ? null
-                  : crossPageIds.putIfAbsent(
-                      object.crossPageId!,
-                      () => newId('stroke'),
-                    ),
-              assetId: assetIds[object.assetId],
-              link: remapLinks
-                  ? linkIdentity.remap(object.link, batchIdentities)
-                  : object.link,
-            ),
-          );
-          if (slice.elapsedMicroseconds >= _archiveRemapSliceMicroseconds) {
-            await yieldAndReset();
-          }
-        }
-        pages.add(
-          page.copyWith(
-            id: pageId,
-            background: page.background.copyWith(
-              assetId: assetIds[page.background.assetId],
-            ),
-            objects: objects,
-          ),
-        );
-        if (slice.elapsedMicroseconds >= _archiveRemapSliceMicroseconds) {
-          await yieldAndReset();
-        }
-      }
-      NoteChapter remapChapter(NoteChapter chapter) => chapter.copyWith(
-        id: newId('chapter'),
-        pageId: pageIds[chapter.pageId]!,
-        children: chapter.children.map(remapChapter).toList(),
-      );
-      notes.add(
-        note.copyWith(
-          chapters: note.chapters.map(remapChapter).toList(),
-          id: id,
-          pages: pages,
-          folderId: folderIds[note.folderId] ?? nativeFolderId,
-        ),
-      );
-    }
-    return LibrarySnapshot(
-      notebooks: [...?base?.notebooks, ...notes],
-      folders: [
-        ...?base?.folders,
-        if (base == null) ..._folders.values,
-        ...incoming.folders.map(
-          (f) =>
-              f.copyWith(id: folderIds[f.id], parentId: folderIds[f.parentId]),
-        ),
-      ],
-      settings: {
-        ...incoming.settings,
-        for (final key in backgroundSettingKeys)
-          if (incoming.settings[key] case final String id) key: assetIds[id],
-        ...base?.settings ?? _settings,
-      },
-      assets: mergedAssets,
-      assetBytes: newBytes,
-      recent: {
-        ...base?.recent ?? _recent,
-        for (final e in incoming.recent.entries)
-          if (noteIds.containsKey(e.key)) noteIds[e.key]!: e.value,
-      },
-    );
-  }
-
-  Future<String?> _applySnapshot(
-    LibrarySnapshot next, {
-    Uint8List? recoveryBackup,
-    bool invalidateEditors = false,
-    bool additive = false,
-    String? protectNoteId,
-  }) async {
-    final notes = {for (final note in next.notebooks) note.id: note};
-    final partial = additive || protectNoteId != null;
-    final folders = {for (final folder in next.folders) folder.id: folder};
-    final writes = <String, Uint8List>{
-      'catalog': encodeJson(
-        _catalog(
-          notes: partial ? {..._entries, ...notes} : notes,
-          folders: folders,
-          assets: next.assets,
-          settings: next.settings,
-          recent: next.recent,
-        ),
-      ),
-    };
-    final typedPages = <String, NotePage>{};
-    for (final note in next.notebooks) {
-      if (identical(note, _notebooks[note.id])) continue;
-      final plan = await _noteWrites(note, previous: _notebooks[note.id]);
-      writes.addAll(plan.records);
-      typedPages.addAll(plan.pages);
-    }
-    for (final entry in next.assetBytes.entries) {
-      writes['asset/${entry.key}'] = entry.value;
-    }
-    if (recoveryBackup != null) writes['recovery/backup'] = recoveryBackup;
-    // A merge only appends freshly remapped notebooks/assets. Replacements
-    // must still reconcile every logical record with the incoming archive.
-    final deletes = <String>{};
-    if (protectNoteId != null) {
-      final retained = notes[protectNoteId]!.pages.map((p) => p.id).toSet();
-      for (final pageId in _entries[protectNoteId]!.pageIds) {
-        if (!retained.contains(pageId)) {
-          deletes.add('page/$protectNoteId/$pageId');
-        }
-      }
-    } else if (!partial) {
-      final expected = <String>{
-        'catalog',
-        'recovery/backup',
-        eraseTestStoreKey,
-        for (final key in await store.keys())
-          if (key.startsWith('sync/')) key,
-        for (final note in next.notebooks) ...{
-          'notebook/${note.id}',
-          for (final page in note.pages) 'page/${note.id}/${page.id}',
-        },
-        for (final id in next.assets.keys) 'asset/$id',
-      };
-      deletes.addAll(
-        (await store.keys()).where((key) => !expected.contains(key)),
-      );
-    }
-    final protected = await _commit(
-      writes,
-      pages: typedPages,
-      deletes: deletes,
-      protectNoteId: protectNoteId,
-    );
-    if (partial) {
-      for (final id in notes.keys) {
-        _covers.remove(id);
-      }
-    } else {
-      _covers.clear();
-      _notebooks.clear();
-      _entries.clear();
-    }
-    _notebooks.addAll(notes);
-    _entries.addEntries(
-      notes.values.map(
-        (n) => MapEntry(
-          n.id,
-          NotebookCatalogEntry(
-            _noteMetadata(n),
-            n.scratchpadMode
-                ? n.pages.length
-                : n.pages.where((p) => !p.automaticBlank).length,
-          ),
-        ),
-      ),
-    );
-    _folders
-      ..clear()
-      ..addAll(folders);
-    _assets
-      ..clear()
-      ..addAll(next.assets);
-    _recent = Map.of(next.recent);
-    if (invalidateEditors) {
-      _restoreEpoch++;
-      _unsavedNotebooks.clear();
-    }
-    if (recoveryBackup != null) hasRecoveryBackup = true;
-    _preferences.value = immutableSettings(next.settings);
-    if (!additive) await _idle.prune();
-    return protected;
-  }
-
   /// Reads durable records rather than trusting the in-memory editor state.
-  Future<IntegrityReport> checkIntegrity() => _enqueue(() async {
+  Future<IntegrityReport> checkIntegrity() => _ordered(() async {
     final errors = <String>[];
-    for (final entry in _entries.values) {
+    for (final entry in _entries) {
       try {
-        final note = await _loadNotebook(entry.id);
-        if (await store.read('notebook/${note.id}') == null) {
-          errors.add('笔记元数据缺失：${note.title}');
+        if (await store.read('notebook/${entry.id}') == null) {
+          errors.add('笔记元数据缺失：${entry.title}');
         }
-        for (final page in note.pages) {
-          final data = await store.read('page/${note.id}/${page.id}');
-          if (data == null) {
-            errors.add('页面缺失：${note.title} / ${page.id}');
-          } else {
-            NotePage.fromJson(await decodePageRecordAsync(data));
-          }
+        final used = <String>{};
+        for (final id in entry.pageIds) {
+          final page = await _readPage(entry.id, id, verify: true);
+          used.addAll(page.assetIds);
         }
-        for (final id in notebookAssetIds(note)) {
+        for (final id in used) {
           if (!_assets.containsKey(id)) {
-            errors.add('笔记引用缺失资源：${note.title} / $id');
+            errors.add('笔记引用缺失资源：${entry.title} / $id');
           }
         }
       } catch (error) {
@@ -2902,7 +2369,7 @@ class LibraryRepository extends ChangeNotifier {
       }
     }
     return IntegrityReport(
-      checkedNotes: _entries.length,
+      checkedNotes: _notes.length,
       checkedAssets: _assets.length,
       errors: List.unmodifiable(errors),
     );

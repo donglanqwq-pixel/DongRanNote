@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import '../core/serial_queue.dart';
 import '../core/models.dart';
 import 'library_models.dart';
 import 'derived_cache.dart';
@@ -93,10 +94,6 @@ class PageBlockStore
     this._trashReclamationPending,
   );
 
-  /// The backing pins every key to one immutable generation until this
-  /// instance commits. Single-key reads need no separate catalog comparison.
-  bool get hasPinnedGeneration => _backing is SnapshotKeyValueStore;
-
   static const physicalVersion = 3001;
   static const format = 'dongran-page-blocks-v1';
   static const _existingPageReadBatchSize = 128;
@@ -104,7 +101,8 @@ class PageBlockStore
   static const _trashReclamationKey = 'maintenance/trash-reclamation';
   final KeyValueStore _backing;
   final _codec = const PageBlockCodec();
-  Uint8List? _physicalCatalog, _catalog;
+  Uint8List? _physicalCatalog;
+  Map<String, dynamic>? _catalog;
   Map<String, String> _roots;
   Set<String> _changedPageKeys = const {};
 
@@ -124,7 +122,7 @@ class PageBlockStore
   Expando<PageBlockPointSource> _snapshotPointReads = Expando();
   Set<String>? _recordKeys;
   final Map<String, String> _oversizedPackRoots = {};
-  Future<void> _pending = Future.value();
+  final _writes = SerialQueue();
   bool _closed = false, _conflicted = false;
   final bool _idleTrashReclamation;
   bool _trashReclamationPending;
@@ -143,18 +141,19 @@ class PageBlockStore
   }) async {
     try {
       final physical = await backing.read('catalog');
-      Uint8List? logical = physical;
+      Map<String, dynamic>? logical;
       var roots = <String, String>{};
       var history = <String, List<_SnapshotRef>>{};
       var media = <String, String>{};
       if (physical != null) {
         final json = decodeJsonMap(physical);
+        logical = json;
         if (json['version'] == physicalVersion && json['format'] == format) {
           final catalog = (json['catalog'] as Map).cast<String, dynamic>();
           if (catalog['version'] != 1) {
             throw const FormatException('笔记目录版本不受支持');
           }
-          logical = encodeJson(catalog);
+          logical = catalog;
           roots = (json['pages'] as Map).cast<String, String>();
           media = (json['media'] as Map? ?? {}).cast<String, String>();
           for (final entry in media.entries) {
@@ -405,7 +404,9 @@ class PageBlockStore
     final backend = _backing;
     final verified = backend is DigestVerifiedKeyValueReader;
     final bytes = verified
-        ? await (backend as DigestVerifiedKeyValueReader).readVerifiedDigest(ref)
+        ? await (backend as DigestVerifiedKeyValueReader).readVerifiedDigest(
+            ref,
+          )
         : await backend.read(ref);
     if (bytes == null ||
         (!verified && await contentDigest(bytes) != ref.split('/').last)) {
@@ -434,23 +435,39 @@ class PageBlockStore
   }
 
   @override
-  Future<Uint8List> readNoteSnapshotAsset(
+  Future<NoteSnapshotReader> openNoteSnapshot(
     String noteId,
     String snapshotId,
-    String assetId,
+  ) => _openSnapshot(noteId, snapshotId);
+
+  Future<_SnapshotReader> _openSnapshot(
+    String noteId,
+    String snapshotId,
   ) async {
     _ensureOpen();
     final refs = (_history[noteId] ?? []).where((r) => r.info.id == snapshotId);
     if (refs.isEmpty) throw StateError('自动快照已清理或不存在');
-    final json = await _snapshotRecord(refs.first);
-    final metadata = (json['assets'] as List).cast<Map>().where(
-      (a) => a['id'] == assetId,
-    );
-    if (metadata.isEmpty) throw const FormatException('自动快照资源索引缺失');
-    final asset = AssetRecord.fromJson(metadata.first.cast<String, dynamic>());
-    final bytes = await _assetBlock(_assetRef(asset.sha256));
-    if (bytes.length != asset.size) throw const FormatException('自动快照资源长度不匹配');
-    return bytes;
+    final ref = refs.first;
+    final proofs = _snapshotPageReads;
+    final points = _snapshotPointReads;
+    final json = await _snapshotRecord(ref);
+    return _SnapshotReader(this, ref, json, proofs, points);
+  }
+
+  @override
+  Future<Uint8List> readNoteSnapshotAsset(
+    String noteId,
+    String snapshotId,
+    String assetId,
+  ) async => (await openNoteSnapshot(noteId, snapshotId)).readAsset(assetId);
+
+  @override
+  Future<NoteSnapshotContent> readNoteSnapshot(
+    String noteId,
+    String snapshotId,
+  ) async {
+    final reader = await openNoteSnapshot(noteId, snapshotId);
+    return NoteSnapshotContent(await reader.readNotebook(), reader.assets);
   }
 
   Future<Map<String, dynamic>> _snapshotRecord(_SnapshotRef ref) async {
@@ -530,24 +547,10 @@ class PageBlockStore
     String noteId,
     String snapshotId,
   ) async {
-    _ensureOpen();
-    final refs = (_history[noteId] ?? []).where((r) => r.info.id == snapshotId);
-    if (refs.isEmpty) throw StateError('自动快照已清理或不存在');
-    final ref = refs.first;
-    final json = await _snapshotRecord(ref);
-    final pageRoots = await _visibleSnapshotRoots(ref, json);
+    final reader = await _openSnapshot(noteId, snapshotId);
+    final ref = reader.ref;
+    final pageRoots = await _visibleSnapshotRoots(ref, reader.json);
     final ids = pageRoots.keys.toList();
-    final assets = <String, AssetRecord>{};
-    for (final value in json['assets'] as List) {
-      final asset = AssetRecord.fromJson(
-        (value as Map).cast<String, dynamic>(),
-      );
-      _assetKey(_assetRef(asset.sha256));
-      if (assets.containsKey(asset.id)) {
-        throw const FormatException('自动快照资源索引重复');
-      }
-      assets[asset.id] = asset;
-    }
     final currentBytes = await _backing.read('notebook/$noteId');
     final currentIds = <String>{};
     if (currentBytes != null) {
@@ -569,7 +572,7 @@ class PageBlockStore
       info: _visibleSnapshotInfo(ref.info, ids.length),
       pageIds: ids,
       pageRoots: pageRoots,
-      assets: assets,
+      assets: reader.assets,
       addedPageIds: ids.toSet().difference(currentIds),
       changedPageIds: {
         for (final id in ids)
@@ -579,102 +582,6 @@ class PageBlockStore
       },
       removedPageIds: currentIds.difference(ids.toSet()),
     );
-  }
-
-  @override
-  Future<NotePage> readNoteSnapshotPage(
-    String noteId,
-    String snapshotId,
-    String pageId, {
-    bool Function()? shouldContinue,
-  }) async {
-    if (shouldContinue != null && !shouldContinue()) {
-      throw const PageBlockReadCancelled();
-    }
-    final proofs = _snapshotPageReads;
-    final pointProofs = _snapshotPointReads;
-    _ensureOpen();
-    final refs = (_history[noteId] ?? []).where((r) => r.info.id == snapshotId);
-    if (refs.isEmpty) throw StateError('自动快照已清理或不存在');
-    final json = await _snapshotRecord(refs.first);
-    final ids = ((json['note'] as Map)['pageIds'] as List).cast<String>();
-    _pageKey('page/$noteId/$pageId');
-    final root = (json['pages'] as Map)['page/$noteId/$pageId'] as String?;
-    if (!ids.contains(pageId)) throw const FormatException('自动快照页面不存在');
-    if (root == null) throw const FormatException('自动快照页面不存在');
-    _manifestKey(root);
-    final decoded = await _decodeRoot(
-      root,
-      shouldContinue: shouldContinue,
-      foregroundRead: true,
-    );
-    if (decoded.page.id != pageId) throw const FormatException('自动快照页面标识不匹配');
-    if (decoded.page.automaticBlank) {
-      throw const FormatException('自动补页不属于可取回页面');
-    }
-    final needed = {
-      ?decoded.page.background.assetId,
-      for (final o in decoded.page.objects) ?o.assetId,
-    };
-    final assets = {
-      for (final value in json['assets'] as List)
-        AssetRecord.fromJson((value as Map).cast<String, dynamic>()).id,
-    };
-    if (!assets.containsAll(needed)) {
-      throw const FormatException('自动快照资源索引缺失');
-    }
-    _ensureOpen();
-    if (shouldContinue != null && !shouldContinue()) {
-      throw const PageBlockReadCancelled();
-    }
-    proofs[decoded.page] = (
-      key: 'page/$noteId/$pageId',
-      root: root,
-      state: decoded.state,
-    );
-    for (final source in decoded.state.pointSources) {
-      pointProofs[source.points] = source;
-    }
-    return decoded.page;
-  }
-
-  @override
-  Future<NoteSnapshotContent> readNoteSnapshot(
-    String noteId,
-    String snapshotId,
-  ) async {
-    _ensureOpen();
-    final verifiedPages = _snapshotPageReads;
-    final verifiedPoints = _snapshotPointReads;
-    final refs = (_history[noteId] ?? []).where((r) => r.info.id == snapshotId);
-    if (refs.isEmpty) throw StateError('自动快照已清理或不存在');
-    final json = await _snapshotRecord(refs.first);
-    final metadata = (json['note'] as Map).cast<String, dynamic>();
-    final roots = (json['pages'] as Map).cast<String, String>();
-    final pages = <NotePage>[];
-    for (final id in (metadata['pageIds'] as List).cast<String>()) {
-      final key = 'page/$noteId/$id';
-      final ref = roots[key];
-      if (ref == null) throw const FormatException('自动快照页面索引缺失');
-      final decoded = await _decodeRoot(ref);
-      if (decoded.page.id != id) throw const FormatException('自动快照页面标识不匹配');
-      pages.add(decoded.page);
-      verifiedPages[decoded.page] = (key: key, root: ref, state: decoded.state);
-      for (final source in decoded.state.pointSources) {
-        verifiedPoints[source.points] = source;
-      }
-    }
-    final note = Notebook.fromMetadata(metadata, pages);
-    final assets = <String, AssetRecord>{
-      for (final a in json['assets'] as List)
-        (a as Map)['id'] as String: AssetRecord.fromJson(
-          a.cast<String, dynamic>(),
-        ),
-    };
-    if (!assets.keys.toSet().containsAll(notebookAssetIds(note))) {
-      throw const FormatException('自动快照资源索引缺失');
-    }
-    return NoteSnapshotContent(note, assets);
   }
 
   Future<PageBlockDecoding> _decodeRoot(
@@ -698,9 +605,20 @@ class PageBlockStore
     );
   }
 
-  Future<PageBlockDecoding?> _decode(String key) async {
-    final ref = _roots[key];
-    return ref == null ? null : _decodeRoot(ref);
+  /// Integrity inspection bypasses both editor identities and derived packs.
+  Future<NotePage?> readDurablePage(String key) async {
+    _ensureOpen();
+    _pageKey(key);
+    final root = _roots[key];
+    if (root != null) return (await _decodeRoot(root)).page;
+    return _legacyPage(key);
+  }
+
+  Future<NotePage?> _legacyPage(String key) async {
+    final bytes = await _backing.read(key);
+    return bytes == null
+        ? null
+        : NotePage.fromJson(await decodePageRecordAsync(bytes));
   }
 
   @override
@@ -717,74 +635,60 @@ class PageBlockStore
 
   /// A bounded caller-owned read; does not populate the editor identity cache.
   Future<NotePage?> readPageForMaintenance(
-    String logicalPageKey, {
+    String key, {
     required bool Function() shouldContinue,
-  }) async {
-    _ensureOpen();
-    _pageKey(logicalPageKey);
-    if (!shouldContinue()) return null;
-    final cached = _pages[logicalPageKey];
-    if (cached != null) return cached.page;
-    final root = _roots[logicalPageKey];
-    bool active() =>
-        !_closed &&
-        !_conflicted &&
-        _roots[logicalPageKey] == root &&
-        shouldContinue();
-    try {
-      if (root != null) {
-        final decoded = await _decodeForeground(
-          logicalPageKey,
-          root,
-          shouldContinue: active,
-        );
-        return active() ? decoded.page : null;
-      }
-      final bytes = await _backing.read(logicalPageKey);
-      if (bytes == null || !active()) return null;
-      final page = NotePage.fromJson(await decodePageRecordAsync(bytes));
-      return active() ? page : null;
-    } on PageBlockReadCancelled {
-      return null;
-    }
-  }
+  }) => _readPage(key, shouldContinue: shouldContinue);
 
   @override
-  Future<NotePage?> readPage(String key) async {
+  Future<NotePage?> readPage(String key) => _readPage(key);
+
+  Future<NotePage?> _readPage(
+    String key, {
+    bool Function()? shouldContinue,
+  }) async {
     _ensureOpen();
     _pageKey(key);
+    if (shouldContinue != null && !shouldContinue()) return null;
     final cached = _pages[key];
     if (cached != null) return cached.page;
     final root = _roots[key];
-    final decoded = root == null ? null : await _decodeForeground(key, root);
-    _ensureOpen();
-    // A slower read may finish after a newer commit or page removal. It must
-    // not publish the former generation into the current identity cache.
-    if (_roots[key] != root) return readPage(key);
-    if (decoded != null) {
-      _pages[key] = _CachedPage(decoded.page, decoded.state);
-      return decoded.page;
+    bool active() =>
+        !_closed && !_conflicted && _roots[key] == root && shouldContinue!();
+    try {
+      final decoded = root == null
+          ? null
+          : await _decodeForeground(
+              key,
+              root,
+              shouldContinue: shouldContinue == null ? null : active,
+            );
+      final page = decoded?.page ?? await _legacyPage(key);
+      if (shouldContinue != null) return active() ? page : null;
+      _ensureOpen();
+      // Foreground reads retry a superseded generation; borrowed reads cancel.
+      if (_roots[key] != root) return await readPage(key);
+      if (decoded != null) {
+        _pages[key] = _CachedPage(decoded.page, decoded.state);
+      }
+      return page;
+    } on PageBlockReadCancelled {
+      if (shouldContinue == null) rethrow;
+      return null;
     }
-    final bytes = await _backing.read(key);
-    _ensureOpen();
-    if (_roots[key] != root) return readPage(key);
-    return bytes == null
-        ? null
-        : NotePage.fromJson(await decodePageRecordAsync(bytes));
   }
 
   @override
   Future<Uint8List?> read(String key) async {
     _ensureOpen();
     if (key == 'catalog') {
-      return _catalog == null ? null : Uint8List.fromList(_catalog!);
+      return _catalog == null ? null : encodeJson(_catalog!);
     }
     if (key.startsWith(PageBlockCodec.prefix)) {
       throw ArgumentError('Internal storage key');
     }
     if (_roots.containsKey(key)) {
       // Integrity checks deliberately verify durable records instead of cache.
-      return encodeJson((await _decode(key))!.page.toJson());
+      return encodeJson((await readDurablePage(key))!.toJson());
     }
     final media = _media[key];
     if (media != null) return _assetBlock(media);
@@ -863,7 +767,7 @@ class PageBlockStore
     if (!_equal(actual, expected)) {
       // A backing commit can finish before its local publication continuation.
       // Let the serialized writer publish before classifying the mismatch.
-      await _pending;
+      await _writes.settled;
       _ensureOpen();
       if (!identical(expected, _physicalCatalog)) {
         throw const PageBlockReadCancelled();
@@ -873,18 +777,10 @@ class PageBlockStore
     }
   }
 
-  Future<T> _serialize<T>(Future<T> Function() action) {
-    final completer = Completer<T>();
-    _pending = _pending.then((_) async {
-      try {
-        _ensureOpen();
-        completer.complete(await action());
-      } catch (error, stack) {
-        completer.completeError(error, stack);
-      }
-    });
-    return completer.future;
-  }
+  Future<T> _serialize<T>(Future<T> Function() action) => _writes.run(() {
+    _ensureOpen();
+    return action();
+  });
 
   @override
   Future<void> commit(
@@ -898,21 +794,12 @@ class PageBlockStore
     Map<String, Uint8List> records = const {},
     Set<String> deletes = const {},
     bool scheduleTrashReclamation = false,
-  }) {
-    final typed = Map<String, NotePage>.of(pages);
-    final copied = {
-      for (final e in records.entries) e.key: Uint8List.fromList(e.value),
-    };
-    final removed = Set<String>.of(deletes);
-    return _serialize(
-      () => _commitPages(
-        typed,
-        copied,
-        removed,
-        scheduleTrashReclamation: scheduleTrashReclamation,
-      ),
-    );
-  }
+  }) => commitLibrary(
+    pages,
+    records,
+    deletes,
+    scheduleTrashReclamation: scheduleTrashReclamation,
+  );
 
   @override
   Future<String> commitNoteRestore(
@@ -920,15 +807,35 @@ class PageBlockStore
     Map<String, NotePage> pages, {
     required Map<String, Uint8List> records,
     Set<String> deletes = const {},
+  }) async =>
+      (await commitLibrary(pages, records, deletes, protectNoteId: noteId))!;
+
+  /// The repository transfers its fresh catalog projection to this transaction.
+  /// It must not retain mutable references. Ordinary byte-store callers still
+  /// use [commitPages], which detaches their bytes before entering the queue.
+  Future<String?> commitLibrary(
+    Map<String, NotePage> pages,
+    Map<String, Uint8List> records,
+    Set<String> deletes, {
+    Map<String, dynamic>? catalog,
+    String? protectNoteId,
+    bool scheduleTrashReclamation = false,
   }) {
-    final typed = Map<String, NotePage>.of(pages);
+    // Detach mutable caller data once, before waiting for the previous writer.
+    final typed = Map.of(pages);
     final copied = {
       for (final e in records.entries) e.key: Uint8List.fromList(e.value),
     };
-    final removed = Set<String>.of(deletes);
+    final removed = Set.of(deletes);
     return _serialize(
-      () async =>
-          (await _commitPages(typed, copied, removed, protectNoteId: noteId))!,
+      () => _commitPages(
+        typed,
+        copied,
+        removed,
+        catalog: catalog,
+        protectNoteId: protectNoteId,
+        scheduleTrashReclamation: scheduleTrashReclamation,
+      ),
     );
   }
 
@@ -936,10 +843,21 @@ class PageBlockStore
     Map<String, NotePage> pages,
     Map<String, Uint8List> records,
     Set<String> deletes, {
+    Map<String, dynamic>? catalog,
     String? protectNoteId,
     bool scheduleTrashReclamation = false,
   }) async {
-    for (final key in {...pages.keys, ...records.keys, ...deletes}) {
+    var changesGraph =
+        catalog != null ||
+        pages.isNotEmpty ||
+        protectNoteId != null ||
+        scheduleTrashReclamation;
+    for (final key in pages.keys.followedBy(records.keys).followedBy(deletes)) {
+      changesGraph |=
+          key == 'catalog' ||
+          key.startsWith('page/') ||
+          key.startsWith('asset/') ||
+          key.startsWith('notebook/');
       if (key.startsWith(PageBlockCodec.prefix) ||
           key == _trashReclamationKey) {
         throw ArgumentError('Internal storage key');
@@ -951,36 +869,49 @@ class PageBlockStore
     if (pages.keys.any(records.containsKey)) {
       throw ArgumentError('Duplicate page write');
     }
+    if (!changesGraph) {
+      // Drafts, reading position and receipts do not change the page graph.
+      // Keep the exact catalog in the transaction for IndexedDB's stale-tab CAS.
+      if (_physicalCatalog case final physical?) records['catalog'] = physical;
+      await _commitRecords(records, deletes);
+      _changedPageKeys = const {};
+      return null;
+    }
     for (final key
         in records.keys.where((k) => k.startsWith('page/')).toList()) {
       pages[key] = NotePage.fromJson(
         await decodePageRecordAsync(records.remove(key)!),
       );
     }
-    final catalog = records.remove('catalog') ?? _catalog;
-    if (catalog == null) {
+    final encoded = records.remove('catalog');
+    final logical =
+        catalog ?? (encoded == null ? _catalog : decodeJsonMap(encoded));
+    if (logical == null) {
       if (pages.isNotEmpty) {
         throw StateError('A catalog is required for a page commit');
       }
-      await _backing.commit(records, deletes: deletes);
+      await _commitRecords(records, deletes);
       return null;
     }
-    final logical = decodeJsonMap(catalog);
     if (logical['version'] != 1) throw const FormatException('笔记目录版本不受支持');
-    final roots = Map<String, String>.of(_roots);
+    // Keep the published indexes intact until the backing transaction succeeds.
+    Map<String, String>? editedRoots, editedMedia;
+    String? pageRoot(String key) => (editedRoots ?? _roots)[key];
     final touchedPages = <String>{
       ...pages.keys,
       ...deletes.where((key) => key.startsWith('page/')),
     };
-    final media = Map<String, String>.of(_media);
-    final history = {
-      for (final e in _history.entries) e.key: List<_SnapshotRef>.of(e.value),
-    };
     final liveNotes = (logical['notebooks'] as List).cast<String>().toSet();
-    history.removeWhere((id, _) => !liveNotes.contains(id));
+    final history = {
+      for (final e in _history.entries)
+        if (liveNotes.contains(e.key)) e.key: e.value,
+    };
     final replacingFromBackup = records.containsKey('recovery/backup');
     final adopted = <String, _CachedPage>{};
-    final staged = <String, Uint8List>{...records};
+    final notebookKeys = records.keys
+        .where((k) => k.startsWith('notebook/'))
+        .toList();
+    final staged = records;
     final removed = Set<String>.of(deletes);
     final checked = <String>{};
 
@@ -1000,14 +931,7 @@ class PageBlockStore
       // the inventory; failed commits never publish their staged keys.
       final known = _recordKeys ??= (await _backing.keys()).toSet();
       final old = known.contains(key) ? await _backing.read(key) : null;
-      if (old == null) {
-        staged[key] = bytes;
-      } else if (!_equal(old, bytes)) {
-        // The new bytes have just been validated/encoded from a complete model
-        // and their key is their digest. Explicit writes can repair a damaged
-        // same-address record (notably a verified backup replacement).
-        staged[key] = bytes;
-      }
+      if (!_equal(old, bytes)) staged[key] = bytes;
       checked.add(key);
     }
 
@@ -1053,6 +977,24 @@ class PageBlockStore
       }
     }
 
+    // Keep catalog order in snapshot signatures. Build the lookup only when
+    // a bulk commit actually captures media, never for ordinary ink saves.
+    late final originals = (logical['assets'] as List).cast<Map>();
+    late final positions = {
+      for (final (i, asset) in originals.indexed) asset['id']: i,
+    };
+    List<Map> selectAssets(Map<String, dynamic> source, Set<String> ids) {
+      if (ids.isEmpty) return const [];
+      if (!identical(source, logical) || notebookKeys.length < 2) {
+        return (source['assets'] as List)
+            .cast<Map>()
+            .where((a) => ids.contains(a['id']))
+            .toList();
+      }
+      final indices = ids.map((id) => positions[id]).nonNulls.toList()..sort();
+      return [for (final i in indices) originals[i]];
+    }
+
     Future<String?> capture(
       String noteId,
       Map<String, dynamic> metadata,
@@ -1061,7 +1003,7 @@ class PageBlockStore
     }) async {
       final policy = _snapshotPolicy;
       if (!force && policy == null) return null;
-      final list = history.putIfAbsent(noteId, () => []);
+      final list = history[noteId] ?? const <_SnapshotRef>[];
       final now = _now().toUtc();
       if (!force &&
           list.isNotEmpty &&
@@ -1087,17 +1029,16 @@ class PageBlockStore
         final priorPages = previous['pages'] as Map;
         final ids = (metadata['pageIds'] as List).cast<String>();
         final current = <String, String>{
-          for (final id in ids) 'page/$noteId/$id': ?roots['page/$noteId/$id'],
+          for (final id in ids)
+            'page/$noteId/$id': ?pageRoot('page/$noteId/$id'),
         };
         if (current.length == ids.length &&
             current.length == priorPages.length &&
             current.entries.every((e) => e.value == priorPages[e.key])) {
           final needed = (previous['assets'] as List)
-              .map((a) => (a as Map)['id'])
+              .map((a) => (a as Map)['id'] as String)
               .toSet();
-          final assets = (catalog['assets'] as List)
-              .where((a) => needed.contains((a as Map)['id']))
-              .toList();
+          final assets = selectAssets(catalog, needed);
           if (signatureFor(current, assets) == list.last.signature) return null;
         }
       }
@@ -1105,7 +1046,7 @@ class PageBlockStore
       final assetsNeeded = <String>{};
       for (final id in (metadata['pageIds'] as List).cast<String>()) {
         final key = 'page/$noteId/$id';
-        var ref = roots[key];
+        var ref = pageRoot(key);
         NotePage? page;
         if (ref == null) {
           final bytes = await _backing.read(key);
@@ -1115,7 +1056,7 @@ class PageBlockStore
           ref =
               '${PageBlockCodec.prefix}page/${await contentDigest(encoded.manifest)}';
           await stagePage(encoded, ref);
-          roots[key] = ref;
+          (editedRoots ??= Map.of(_roots))[key] = ref;
           touchedPages.add(key);
           removed.add(key);
           adopted[key] = _CachedPage(page, encoded.state);
@@ -1126,16 +1067,9 @@ class PageBlockStore
           page ??= (await _decodeRoot(ref)).page;
         }
         pageRoots[key] = ref;
-        if (page.background.assetId != null) {
-          assetsNeeded.add(page.background.assetId!);
-        }
-        assetsNeeded.addAll(
-          page.objects.map((o) => o.assetId).whereType<String>(),
-        );
+        assetsNeeded.addAll(page.assetIds);
       }
-      final assets = (catalog['assets'] as List)
-          .where((a) => assetsNeeded.contains((a as Map)['id']))
-          .toList();
+      final assets = selectAssets(catalog, assetsNeeded);
       if (assets.length != assetsNeeded.length) {
         throw const FormatException('自动快照资源元数据缺失');
       }
@@ -1148,9 +1082,7 @@ class PageBlockStore
         }
       }
       for (final value in assets) {
-        final asset = AssetRecord.fromJson(
-          (value as Map).cast<String, dynamic>(),
-        );
+        final asset = AssetRecord.fromJson(value.cast<String, dynamic>());
         final ref = _assetRef(asset.sha256);
         _assetKey(ref);
         final bytes =
@@ -1167,7 +1099,7 @@ class PageBlockStore
         await stage(ref, bytes);
         // Lazily convert legacy originals without retaining a second ID-keyed
         // copy in IndexedDB. Snapshots refer to the immutable content address.
-        media['asset/${asset.id}'] = ref;
+        (editedMedia ??= Map.of(_media))['asset/${asset.id}'] = ref;
         removed.add('asset/${asset.id}');
       }
       final bytes = encodeJson({
@@ -1179,7 +1111,8 @@ class PageBlockStore
       });
       final id = sha256.convert(bytes).toString();
       await stage(_snapshotKey(id), bytes);
-      list.add(
+      final updated = [
+        ...list,
         _SnapshotRef(
           NoteSnapshotInfo(
             id: id,
@@ -1190,19 +1123,16 @@ class PageBlockStore
           ),
           signature,
         ),
-      );
+      ];
       final max = policy?.maxPerNotebook;
-      if (max != null && list.length > max) {
-        final retained = [
-          for (final index in policy!.retainedIndices([
-            for (final ref in list) ref.info.createdAt,
-          ]))
-            list[index],
-        ];
-        list
-          ..clear()
-          ..addAll(retained);
-      }
+      history[noteId] = max != null && updated.length > max
+          ? [
+              for (final index in policy!.retainedIndices([
+                for (final ref in updated) ref.info.createdAt,
+              ]))
+                updated[index],
+            ]
+          : updated;
       return id;
     }
 
@@ -1214,14 +1144,14 @@ class PageBlockStore
       protectedSnapshotId = await capture(
         protectNoteId,
         decodeJsonMap(before),
-        decodeJsonMap(_catalog!),
+        _catalog!,
         force: true,
       );
     }
 
     for (final key in deletes) {
-      roots.remove(key);
-      media.remove(key);
+      if (_roots.containsKey(key)) (editedRoots ??= Map.of(_roots)).remove(key);
+      if (_media.containsKey(key)) (editedMedia ??= Map.of(_media)).remove(key);
     }
     for (final key
         in records.keys.where((k) => k.startsWith('asset/')).toList()) {
@@ -1231,8 +1161,7 @@ class PageBlockStore
       final bytes = records.remove(key)!;
       final ref = _assetRef(await contentDigest(bytes));
       await stage(ref, bytes);
-      staged.remove(key);
-      media[key] = ref;
+      (editedMedia ??= Map.of(_media))[key] = ref;
       removed.add(key);
     }
     for (final e in pages.entries) {
@@ -1246,7 +1175,7 @@ class PageBlockStore
       if (verified != null && verified.key == e.key) {
         // Bytes were already validated from the backing store under this
         // catalog. Its snapshot pins the root and the normal CAS still applies.
-        roots[e.key] = verified.root;
+        (editedRoots ??= Map.of(_roots))[e.key] = verified.root;
         adopted[e.key] = _CachedPage(e.value, verified.state);
       } else {
         markImportPhase('page.encode');
@@ -1269,19 +1198,21 @@ class PageBlockStore
             '${PageBlockCodec.prefix}page/${await contentDigest(encoded.manifest)}';
         markImportPhase('page.stage');
         await stagePage(encoded, ref);
-        roots[e.key] = ref;
+        (editedRoots ??= Map.of(_roots))[e.key] = ref;
         // Decode only on reopen; retain the exact immutable objects passed in.
         adopted[e.key] = _CachedPage(e.value, encoded.state);
       }
       // Remove an old whole-page record atomically with publishing its blocks.
       removed.add(e.key);
     }
-    for (final key in records.keys.where((k) => k.startsWith('notebook/'))) {
+    for (final key in notebookKeys) {
       final id = key.substring('notebook/'.length);
       if (liveNotes.contains(id) && id != protectNoteId) {
         await capture(id, decodeJsonMap(records[key]!), logical);
       }
     }
+    final roots = editedRoots ?? _roots;
+    final media = editedMedia ?? _media;
     final reclamationPending =
         _trashReclamationPending || scheduleTrashReclamation;
     final physical = encodeJson({
@@ -1290,22 +1221,14 @@ class PageBlockStore
       'catalog': logical,
       'pages': roots,
       'media': media,
-      'history': {
-        for (final e in history.entries)
-          e.key: e.value.map((r) => r.toJson()).toList(),
-      },
+      'history': history,
     });
     staged['catalog'] = physical;
     if (scheduleTrashReclamation) {
       staged[_trashReclamationKey] = Uint8List.fromList(const [1]);
     }
-    markImportPhase('storage.commit');
-    await _backing.commit(staged, deletes: removed);
-    markImportPhase('storage.done');
-    _recordKeys
-      ?..removeAll(removed)
-      ..addAll(staged.keys);
-    _catalog = Uint8List.fromList(catalog);
+    await _commitRecords(staged, removed);
+    _catalog = logical;
     _physicalCatalog = physical;
     _trashReclamationPending = reclamationPending;
     _trashPlan = null;
@@ -1324,6 +1247,18 @@ class PageBlockStore
     return protectedSnapshotId;
   }
 
+  Future<void> _commitRecords(
+    Map<String, Uint8List> writes,
+    Set<String> deletes,
+  ) async {
+    markImportPhase('storage.commit');
+    await _backing.commit(writes, deletes: deletes);
+    markImportPhase('storage.done');
+    _recordKeys
+      ?..removeAll(deletes)
+      ..addAll(writes.keys);
+  }
+
   Future<Set<String>> _unreachableRecords({
     bool Function()? shouldContinue,
   }) async {
@@ -1337,7 +1272,7 @@ class PageBlockStore
     final reachable = <String>{};
     final retainedAssets = <String>{
       if (_catalog != null)
-        for (final asset in decodeJsonMap(_catalog!)['assets'] as List)
+        for (final asset in _catalog!['assets'] as List)
           'asset/${(asset as Map)['id']}',
     };
     Future<Uint8List?> retain(String key) async {
@@ -1469,6 +1404,14 @@ class PageBlockStore
     }
   }
 
+  // Retired transport records are physical keys. No need to expand the
+  // logical directory of every page and original for this one-time cleanup.
+  Future<List<String>> legacySyncKeys() async {
+    _ensureOpen();
+    final keys = _recordKeys ??= (await _backing.keys()).toSet();
+    return keys.where((key) => key.startsWith('sync/')).toList();
+  }
+
   /// Drop only old transport entries. Do not re-encode the catalog or create
   /// new notebook revisions in order to remove unrelated auxiliary records.
   Future<void> removeLegacySyncBatch(Set<String> keys, {required bool last}) =>
@@ -1504,12 +1447,110 @@ class PageBlockStore
 
   @override
   Future<void> close() async {
-    await _pending;
+    await _writes.settled;
     if (_closed) return;
     await _backing.close();
     _closed = true;
     _pages.clear();
     _recordKeys = null;
     _oversizedPackRoots.clear();
+  }
+}
+
+class _SnapshotReader implements NoteSnapshotReader {
+  _SnapshotReader(this.store, this.ref, this.json, this.proofs, this.points) {
+    final indexed = <String, AssetRecord>{};
+    for (final value in json['assets'] as List) {
+      final asset = AssetRecord.fromJson(
+        (value as Map).cast<String, dynamic>(),
+      );
+      PageBlockStore._assetKey(PageBlockStore._assetRef(asset.sha256));
+      if (indexed.containsKey(asset.id)) {
+        throw const FormatException('自动快照资源索引重复');
+      }
+      indexed[asset.id] = asset;
+    }
+    assets = Map.unmodifiable(indexed);
+  }
+
+  final PageBlockStore store;
+  final _SnapshotRef ref;
+  final Map<String, dynamic> json;
+  // A commit retires these proof tables. A read spanning the commit must not
+  // populate the new generation with proofs from a previous catalog.
+  final Expando<_SnapshotPageRead> proofs;
+  final Expando<PageBlockPointSource> points;
+  @override
+  late final Map<String, AssetRecord> assets;
+  late final _metadata = (json['note'] as Map).cast<String, dynamic>();
+  late final _ids = (_metadata['pageIds'] as List).cast<String>();
+
+  @override
+  Future<Uint8List> readAsset(String id) async {
+    store._ensureOpen();
+    final asset = assets[id];
+    if (asset == null) throw const FormatException('自动快照资源索引缺失');
+    final bytes = await store._assetBlock(
+      PageBlockStore._assetRef(asset.sha256),
+    );
+    if (bytes.length != asset.size) throw const FormatException('自动快照资源长度不匹配');
+    return bytes;
+  }
+
+  @override
+  Future<List<String>> visiblePageIds() async =>
+      (await store._visibleSnapshotRoots(ref, json)).keys.toList();
+
+  @override
+  Future<Notebook> readNotebook() async => Notebook.fromMetadata(_metadata, [
+    for (final id in _ids) await _read(id, whole: true),
+  ]);
+
+  late final _knownIds = _ids.toSet();
+
+  @override
+  Future<NotePage> readPage(
+    String id, {
+    bool Function()? shouldContinue,
+  }) async {
+    if (!_knownIds.contains(id)) throw const FormatException('自动快照页面不存在');
+    return _read(id, whole: false, shouldContinue: shouldContinue);
+  }
+
+  Future<NotePage> _read(
+    String id, {
+    required bool whole,
+    bool Function()? shouldContinue,
+  }) async {
+    if (shouldContinue != null && !shouldContinue()) {
+      throw const PageBlockReadCancelled();
+    }
+    final key = 'page/${ref.info.noteId}/$id';
+    PageBlockStore._pageKey(key);
+    final root = (json['pages'] as Map)[key] as String?;
+    if (root == null) throw const FormatException('自动快照页面索引缺失');
+    PageBlockStore._manifestKey(root);
+    final decoded = await store._decodeRoot(
+      root,
+      shouldContinue: shouldContinue,
+      foregroundRead: !whole,
+    );
+    final page = decoded.page;
+    if (page.id != id) throw const FormatException('自动快照页面标识不匹配');
+    if (!whole && page.automaticBlank) {
+      throw const FormatException('自动补页不属于可取回页面');
+    }
+    if (!page.assetIds.every(assets.containsKey)) {
+      throw const FormatException('自动快照资源索引缺失');
+    }
+    store._ensureOpen();
+    if (shouldContinue != null && !shouldContinue()) {
+      throw const PageBlockReadCancelled();
+    }
+    proofs[page] = (key: key, root: root, state: decoded.state);
+    for (final source in decoded.state.pointSources) {
+      points[source.points] = source;
+    }
+    return page;
   }
 }

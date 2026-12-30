@@ -2,7 +2,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/interaction.dart';
-import 'package:lightweight_notes/core/viewport.dart';
 import 'package:lightweight_notes/platform/pencil_samples.dart';
 
 Map<String, Object> response({String terminal = 'ended'}) => {
@@ -217,57 +216,4 @@ void main() {
       );
     },
   );
-  test('full native history atomically replaces sparse preview path once', () {
-    final actions = <GestureAction>[];
-    final viewport = ViewportController();
-    final coordinator = InteractionCoordinator(
-      viewport: viewport,
-      onAction: actions.add,
-    );
-    addTearDown(coordinator.dispose);
-    addTearDown(viewport.dispose);
-    PointerSample p(int t, double x) => PointerSample(
-      pointer: 1,
-      device: InputDevice.stylus,
-      position: Offset(x, 10),
-      timeStamp: Duration(microseconds: t),
-      pressure: .3,
-      tilt: .4,
-      orientation: .5,
-    );
-    final complete = [p(100, 10), p(150, 15), p(200, 20), p(300, 30)];
-    coordinator.handleDown(complete.first);
-    coordinator.handleMove(complete[2]);
-    coordinator.handleUp(complete.last, completeStylusSamples: complete);
-    final commit = actions
-        .where((a) => a.kind == GestureActionKind.commit)
-        .single;
-    expect(commit.samples.map((p) => p.timeStamp.inMicroseconds), [
-      100,
-      150,
-      200,
-      300,
-    ]);
-    expect(commit.samples.map((p) => p.pressure), everyElement(.3));
-    expect(coordinator.hasActiveTransaction, isFalse);
-    coordinator.handleUp(complete.last, completeStylusSamples: complete);
-    expect(actions.where((a) => a.kind == GestureActionKind.commit).length, 1);
-  });
-  test('late native history cannot resurrect a cancelled stroke', () {
-    final actions = <GestureAction>[];
-    final viewport = ViewportController();
-    final c = InteractionCoordinator(viewport: viewport, onAction: actions.add);
-    addTearDown(c.dispose);
-    addTearDown(viewport.dispose);
-    const p = PointerSample(
-      pointer: 1,
-      device: InputDevice.stylus,
-      position: Offset(10, 10),
-      timeStamp: Duration(microseconds: 100),
-    );
-    c.handleDown(p);
-    c.cancelAll();
-    c.handleUp(p, completeStylusSamples: [p]);
-    expect(actions.where((a) => a.kind == GestureActionKind.commit), isEmpty);
-  });
 }

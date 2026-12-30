@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -290,9 +289,7 @@ void main() {
   test(
     'ASCII stays vector; custom Chinese keeps local raster and warning',
     () async {
-      await (FontLoader('sans-serif')
-            ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-          .load();
+      await loadTestFonts([FixtureFont.genericSans]);
       for (final text in ['Custom ASCII', '自定义中文']) {
         final result = await service.export(
           note,

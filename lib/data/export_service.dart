@@ -34,6 +34,7 @@ class ExportOptions {
     this.scale = 2,
     this.quality = 90,
     this.includeBackground = true,
+    this.includeInk = true,
     this.watermark = false,
     this.watermarkText = '冬冉Note',
     this.watermarkSize = 12,
@@ -49,11 +50,31 @@ class ExportOptions {
   final List<int> pageIndices;
   final double scale;
   final int quality;
-  final bool includeBackground, watermark;
+  final bool includeBackground, includeInk, watermark;
   final String watermarkText;
   final double watermarkSize, watermarkMargin, watermarkOpacity;
   final PaperTheme paperTheme;
   final bool adaptInkLightness, adjustPdfBackground;
+  List<NoteObject> objectsOn(NotePage page) => includeInk
+      ? page.objects
+      : page.objects.where((object) => object.type != ObjectType.ink).toList();
+
+  List<({int number, NotePage page})> pagesOf(Notebook notebook) {
+    final pages = notebook.pages;
+    final indices = pageIndices.isEmpty
+        ? Iterable<int>.generate(pages.length)
+        : pageIndices;
+    if (pageIndices.isNotEmpty &&
+        (indices.any((i) => i < 0 || i >= pages.length) ||
+            indices.toSet().length != indices.length)) {
+      throw const FormatException('导出页码不存在或有重复');
+    }
+    return [
+      for (final index in indices)
+        if (!pages[index].isBlank) (number: index + 1, page: pages[index]),
+    ];
+  }
+
   PaperRenderOptions get appearance => PaperRenderOptions(
     theme: paperTheme,
     adaptInkLightness: adaptInkLightness,
@@ -144,78 +165,59 @@ class ExportService {
         options.watermarkOpacity > 1) {
       throw const FormatException('导出分辨率、质量或水印参数无效');
     }
-    final indices = options.pageIndices.isEmpty
-        ? List.generate(notebook.pages.length, (i) => i)
-        : options.pageIndices;
-    if (indices.isEmpty ||
-        indices.any((i) => i < 0 || i >= notebook.pages.length) ||
-        indices.toSet().length != indices.length) {
-      throw const FormatException('导出页码不存在或有重复');
-    }
-    final includedIndices = indices
-        .where((i) => !notebook.pages[i].isBlank)
-        .toList();
-    if (includedIndices.isEmpty) {
+    final pages = options.pagesOf(notebook);
+    if (pages.isEmpty) {
       throw const FormatException('所选页面均为空白，请先添加内容再导出');
     }
-    final pages = includedIndices.map((i) => notebook.pages[i]).toList();
     if (kIsWeb &&
         (options.watermark ||
             pages.any(
-              (p) => p.objects.any((o) => o.type == ObjectType.text),
+              (p) => p.page.objects.any((o) => o.type == ObjectType.text),
             ))) {
       await loadWebNoteFonts();
     }
     if (options.format == ExportFormat.pdf) {
-      return _exportPdf(pages, options, onProgress);
+      return _exportPdf(pages.map((p) => p.page).toList(), options, onProgress);
     }
-    final outputs = <Uint8List>[];
+    final archive = Archive();
+    final extension = options.format.name;
     var encodedTotal = 0;
-    for (var i = 0; i < pages.length; i++) {
-      final bytes = await renderImage(pages[i], options);
+    for (final (index, entry) in pages.indexed) {
+      final bytes = await renderImage(entry.page, options);
       encodedTotal += bytes.length;
       if (encodedTotal > 128 * 1024 * 1024) {
         throw const FormatException('图像序列超过 128 MiB 限制，请按页码分批导出');
       }
-      outputs.add(bytes);
-      onProgress?.call((i + 1) / pages.length);
-      await Future<void>.delayed(Duration.zero);
-    }
-    final extension = options.format == ExportFormat.png ? 'png' : 'jpg';
-    if (outputs.length == 1) {
-      return ExportResult(
-        bytes: outputs.single,
-        extension: extension,
-        mimeType: extension == 'png' ? 'image/png' : 'image/jpeg',
-        pageCount: 1,
-      );
-    }
-    final archive = Archive();
-    for (var i = 0; i < outputs.length; i++) {
+      onProgress?.call((index + 1) / pages.length);
+      if (pages.length == 1) {
+        return ExportResult(
+          bytes: bytes,
+          extension: extension,
+          mimeType: extension == 'png' ? 'image/png' : 'image/jpeg',
+          pageCount: 1,
+        );
+      }
       final filename =
-          'page_${(includedIndices[i] + 1).toString().padLeft(4, '0')}.$extension';
-      archive.addFile(
-        ArchiveFile.noCompress(filename, outputs[i].length, outputs[i]),
-      );
+          'page_${entry.number.toString().padLeft(4, '0')}.$extension';
+      archive.addFile(ArchiveFile.noCompress(filename, bytes.length, bytes));
+      await Future<void>.delayed(Duration.zero);
     }
     return ExportResult(
       bytes: Uint8List.fromList(ZipEncoder().encode(archive)),
       extension: 'zip',
       mimeType: 'application/zip',
-      pageCount: outputs.length,
+      pageCount: pages.length,
     );
   }
 
-  int _pdfPixels(NotePage page, ExportOptions options) =>
-      (math.max(page.width, page.height) * options.scale).ceil().clamp(
-        320,
-        4096,
-      );
+  int _pdfPixels(NotePage page, double scale) =>
+      (page.size.longestSide * scale).ceil().clamp(320, 4096);
 
   Future<Uint8List> renderImage(
     NotePage page,
     ExportOptions options, {
     bool Function()? shouldContinue,
+    int? maxEdge,
   }) async {
     void checkShouldContinue() {
       if (shouldContinue != null && !shouldContinue()) {
@@ -234,8 +236,11 @@ class ExportService {
       }
     }
 
-    final width = (page.width * options.scale).ceil();
-    final height = (page.height * options.scale).ceil();
+    final scale = maxEdge == null
+        ? options.scale
+        : math.min(options.scale, maxEdge / page.size.longestSide);
+    final width = (page.width * scale).ceil();
+    final height = (page.height * scale).ceil();
     if (width < 1 ||
         height < 1 ||
         width > 8192 ||
@@ -243,7 +248,8 @@ class ExportService {
         width * height > 24000000) {
       throw const FormatException('导出图像超过 8192 像素边长或 2400 万像素限制，请降低倍率');
     }
-    final pixels = _pdfPixels(page, options);
+    final pixels = _pdfPixels(page, scale);
+    if (maxEdge != null) media.pinPage(page, pixels: pixels);
     var recorder = ui.PictureRecorder();
     var canvas = Canvas(recorder);
     ui.Image? flattened;
@@ -307,9 +313,10 @@ class ExportService {
         }
         painter.paintBackground(canvas);
       }
-      for (var index = 0; index < page.objects.length; index++) {
+      final objects = options.objectsOn(page);
+      for (var index = 0; index < objects.length; index++) {
         if (shouldContinue != null) await checkpoint();
-        final object = page.objects[index];
+        final object = objects[index];
         if (object.type == ObjectType.image) {
           if (object.assetId == null) throw const FormatException('图片缺少原始资源');
           final image = await media.loadImage(object.assetId!);
@@ -328,7 +335,7 @@ class ExportService {
         }
         // A recorded picture retains every source image, independently of the
         // LRU. Flatten batches so a long page does not retain all decoded originals.
-        if (index < page.objects.length - 1 &&
+        if (index < objects.length - 1 &&
             (recordedImages >= 4 || recordedImageBytes >= 24 * 1024 * 1024)) {
           await flattenBatch();
         }
@@ -410,11 +417,12 @@ class ExportService {
         final definitions = <Map<String, Object?>>[];
         final sources = <String, Uint8List>{};
         for (final page in pages) {
-          final id = page.background.kind == BackgroundKind.pdf
-              ? page.background.assetId
+          final bg = page.background;
+          final id = bg.kind == BackgroundKind.pdf && bg.assetId != null
+              ? '${bg.assetId}:${bg.pdfNotesHidden}'
               : null;
           if (id != null && !sources.containsKey(id)) {
-            sources[id] = await media.bytes(id);
+            sources[id] = await media.pdfBytes(bg);
           }
           definitions.add({
             'width': page.width,
@@ -483,7 +491,7 @@ class ExportService {
         : pdf.PdfFont.helvetica(document);
     for (var index = 0; index < pages.length; index++) {
       final page = pages[index];
-      final pixels = _pdfPixels(page, options);
+      final pixels = _pdfPixels(page, options.scale);
       final outputPage = pdf.PdfPage(
         document,
         pageFormat: pdf.PdfPageFormat(page.width, page.height, marginAll: 0),
@@ -507,7 +515,7 @@ class ExportService {
           options.appearance,
         );
       }
-      for (final sourceObject in page.objects) {
+      for (final sourceObject in options.objectsOn(page)) {
         final object = paperAppearanceObject(
           sourceObject,
           page.background,

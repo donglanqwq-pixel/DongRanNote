@@ -31,12 +31,10 @@ class _AccountSection extends StatefulWidget {
     super.key,
     required this.controller,
     required this.refresh,
-    required this.onLoaded,
   });
 
   final NoteSyncController controller;
   final int refresh;
-  final ValueChanged<NoteSyncAccount> onLoaded;
 
   @override
   State<_AccountSection> createState() => _AccountSectionState();
@@ -69,10 +67,7 @@ class _AccountSectionState extends State<_AccountSection> {
     });
     try {
       final account = await widget.controller.accountAuthorizations();
-      if (mounted) {
-        _account = account;
-        widget.onLoaded(account);
-      }
+      if (mounted) _account = account;
     } catch (error) {
       _error = error is StateError ? error.message : '无法获取账号';
     } finally {
@@ -125,7 +120,7 @@ class _AccountSectionState extends State<_AccountSection> {
         context: context,
         builder: (dialogContext) => NoteDialog(
           title: '这些授权暂时无法区分',
-          content: const Text('在要保留的设备上打开“发送到设备”页，再回来刷新。'),
+          content: const Text('在要保留的设备上打开“同步与发送”页，再回来刷新。'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext),
@@ -183,7 +178,6 @@ class _AccountSectionState extends State<_AccountSection> {
         session: account.session,
         installations: account.installations.where((e) => e != entry).toList(),
       );
-      widget.onLoaded(_account!);
       showNotice(context, '已撤销授权');
       await _load();
     } catch (error) {
@@ -208,7 +202,7 @@ class _AccountSectionState extends State<_AccountSection> {
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
-          Icon(_platformIcon(device.platform), size: 18),
+          Icon(noteDeviceIcon(device.platform), size: 18),
           const SizedBox(width: 10),
           Expanded(
             child: Column(

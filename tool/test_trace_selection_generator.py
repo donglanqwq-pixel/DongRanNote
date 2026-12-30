@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from ml_workspace.research.trace_selection_generator import generate, wrap_proposals
+from ml_workspace.research.range_call_gate_probe import stage
 
 
 class SelectionTraceTests(unittest.TestCase):
@@ -13,6 +14,23 @@ class SelectionTraceTests(unittest.TestCase):
         self.assertEqual(hooks, ['learnedWholeProposals'])
         self.assertIn("destination: 'pendingClippedCompletion'", actual)
         self.assertIn('clippedNonVerticalOnly: true)', actual)
+
+    def test_diagnostics_are_only_captured_during_offline_replay(self):
+        root = Path(__file__).resolve().parents[1]
+        core = root / 'lib/core'
+        scratch = root / 'build/tool-temp/selection-trace-generator'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temporary:
+            output = Path(temporary) / 'probe'
+            stage(core, output)
+            runtime = (core / 'scribble_eraser.dart').read_text(encoding='utf-8')
+            probe = (output / 'traced_eraser.dart').read_text(encoding='utf-8')
+            for marker in ('diagnosticRows', 'body_ownership_rejection',
+                           'initial_feature_gate', 'member_budget', 'learned_budget'):
+                self.assertNotIn(marker, runtime)
+                self.assertIn(marker, probe)
+            self.assertEqual(probe.count("researchProposal('learnedWholeProposals'"), 2)
+            self.assertEqual(probe.count("researchProposal('_completeRowBoundaryStrokes'"), 1)
 
     def test_final_selection_is_recorded_after_pending_commit(self):
         root = Path(__file__).resolve().parents[1]

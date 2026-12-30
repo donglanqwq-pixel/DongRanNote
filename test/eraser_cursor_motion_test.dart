@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:convert';
@@ -6,7 +7,6 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -450,16 +450,8 @@ void main() {
       for (final scale in [.6, 2.0]) {
         final name = '${size.width.toInt()}-${dark ? 'dark' : 'light'}-$scale';
         testWidgets('actual canvas motion frames $name', (tester) async {
-          tester.view.physicalSize = size;
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.resetPhysicalSize);
-          addTearDown(tester.view.resetDevicePixelRatio);
-          await tester.runAsync(() async {
-            await (FontLoader('NotoSansSC')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-          });
+          tester.useView(size);
+          await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
           final h = _Harness();
           await h.open(tester, size: size, dark: dark, scale: scale);
           final input = await h.down(tester);

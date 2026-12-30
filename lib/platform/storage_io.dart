@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show compute, debugPrint;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/serial_queue.dart';
 import '../data/key_value_store.dart';
 import '../data/derived_cache.dart';
 import '../data/library_timeline.dart';
@@ -19,13 +20,17 @@ import 'legacy_sync_cleanup.dart';
 
 Future<KeyValueStore> openPlatformStore() async {
   markLibraryPhase('native.support_directory.begin');
-  final isolated = Platform.isWindows ? Platform.environment['DONRANNOTE_DATA_DIR'] : null;
+  final isolated = Platform.isWindows
+      ? Platform.environment['DONRANNOTE_DATA_DIR']
+      : null;
   if (isolated != null && isolated.isNotEmpty) {
     return openNativeLibraryStore(Directory(isolated));
   }
   final support = await getApplicationSupportDirectory();
   markLibraryPhase('native.support_directory.done');
-  return openNativeLibraryStore(Directory('${support.path}/lightweight_notes_v1'));
+  return openNativeLibraryStore(
+    Directory('${support.path}/lightweight_notes_v1'),
+  );
 }
 
 /// On a nearly full device even the snapshot pin can fail to fit. Reclaim the
@@ -55,7 +60,7 @@ class FileStoreBusyException implements Exception {
 /// Temporary files and unreferenced blobs can never become live records.
 class FileKeyValueStore
     implements
-        SnapshotKeyValueStore,
+        KeyValueStore,
         StoreRecoveryInfo,
         StorePrivateDirectory,
         StoreMaintenance,
@@ -140,7 +145,7 @@ class FileKeyValueStore
   static const _maintenanceConflict = StoreConflictException(
     message: '笔记库已被其他窗口或进程更新，本次清理未执行。请先导出未保存的编辑内容，再重新打开笔记库后重试。',
   );
-  static final Map<String, Future<void>> _queues = {};
+  static final _writes = DirectoryQueue();
   static const _openLockBudget = Duration(seconds: 5);
   static const _openLockRetry = Duration(milliseconds: 80);
 
@@ -149,7 +154,10 @@ class FileKeyValueStore
     throw const FileStoreBusyException();
   }
 
-  static Future<void> _lockForOpen(RandomAccessFile lock, Stopwatch wait) async {
+  static Future<void> _lockForOpen(
+    RandomAccessFile lock,
+    Stopwatch wait,
+  ) async {
     while (true) {
       if (wait.elapsed >= _openLockBudget) {
         _openBusy('native.writer_lock.timeout');
@@ -183,43 +191,38 @@ class FileKeyValueStore
   }) async {
     final key = directory.path;
     final wait = opening ? (Stopwatch()..start()) : null;
-    if (wait != null && _queues.containsKey(key)) {
+    if (wait != null && _writes.pending(key) != null) {
       markLibraryPhase('native.writer_queue.wait');
       // Wait before reserving a slot. A timed-out open must not publish a
       // store, and it must not release the previous writer's place in line.
       while (true) {
-        final pending = _queues[key];
+        final pending = _writes.pending(key);
         if (pending == null) break;
         final remaining = _openLockBudget - wait.elapsed;
-        if (remaining <= Duration.zero) _openBusy('native.writer_queue.timeout');
+        if (remaining <= Duration.zero) {
+          _openBusy('native.writer_queue.timeout');
+        }
         await pending.timeout(
           remaining,
           onTimeout: () => _openBusy('native.writer_queue.timeout'),
         );
       }
     }
-    final previous = _queues[key] ?? Future<void>.value();
-    final done = Completer<void>();
-    _queues[key] = done.future;
-    RandomAccessFile? lock;
-    try {
-      await previous;
-      lock = await File('${directory.path}/writer.lock')
-          .open(mode: FileMode.append);
-      if (wait != null) {
-        await _lockForOpen(lock, wait);
-      } else {
-        await lock.lock(FileLock.blockingExclusive);
-      }
-      return await body();
-    } finally {
+    return _writes.run(key, () async {
+      RandomAccessFile? lock;
       try {
-        await lock?.close();
+        lock = await File('${directory.path}/writer.lock')
+            .open(mode: FileMode.append);
+        if (wait != null) {
+          await _lockForOpen(lock, wait);
+        } else {
+          await lock.lock(FileLock.blockingExclusive);
+        }
+        return await body();
       } finally {
-        done.complete();
-        if (identical(_queues[key], done.future)) _queues.remove(key);
+        await lock?.close();
       }
-    }
+    });
   }
 
   final Directory directory;

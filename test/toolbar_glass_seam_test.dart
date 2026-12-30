@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -13,9 +14,7 @@ void main() {
       testWidgets('connected glass has no fractional seam $dock DPR=$dpr', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(900 * dpr, 700 * dpr);
-        tester.view.devicePixelRatio = dpr;
-        addTearDown(tester.view.reset);
+        tester.useView(Size(900 * dpr, 700 * dpr), pixelRatio: dpr);
         final boundary = GlobalKey(), anchor = GlobalKey();
         late StateSetter update;
         var visible = true;

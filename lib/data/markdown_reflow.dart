@@ -15,6 +15,7 @@ typedef _LayoutResult = ({
 bool _continues(NotePage previous, NotePage next) {
   final a = previous.background, b = next.background;
   if (b.kind != BackgroundKind.markdown ||
+      b.markdownContinuous != a.markdownContinuous ||
       b.assetId != a.assetId ||
       b.sourcePage != a.sourcePage + 1) {
     return false;
@@ -46,13 +47,15 @@ Future<_LayoutResult> _layoutDocument(
   })
   request,
 ) async {
-  final doc = _parseDocument(request.bytes);
+  final sizes = request.original;
+  final continuous = sizes.isEmpty || sizes.first.bg.markdownContinuous;
+  final doc = _parseDocument((request.bytes, continuous));
   final formulas = FormulaCache()..adopt(request.cached);
   final pages = <_FlowPage>[];
   final headings = <_FlowHeading>[];
-  final sizes = request.original;
   _Sheet paper() => _Sheet(
     pages.length < sizes.length ? sizes[pages.length].target : request.size,
+    continuous,
   );
 
   var firstBlock = 0;
@@ -63,12 +66,7 @@ Future<_LayoutResult> _layoutDocument(
       (s) => s.bg.markdownRange != emptyMarkdownRange,
     );
     if (last < 0) {
-      return (
-        doc: doc,
-        pages: pages,
-        headings: headings,
-        packed: const <FormulaKey, List<Object?>>{},
-      );
+      return (doc: doc, pages: pages, headings: headings, packed: _noFormulas);
     }
     final head = sizes.first, tail = sizes[last];
     final a = head.bg.markdownRange!, b = tail.bg.markdownRange!;
@@ -81,7 +79,7 @@ Future<_LayoutResult> _layoutDocument(
       final range = source.bg.markdownRange!;
       return doc.rows[block].layout(
         formulas,
-        _Sheet(source.paper),
+        _Sheet(source.paper, continuous),
         start: block == range.firstBlock ? source.bg.markdownStart : null,
         end: block == range.lastBlock ? source.bg.markdownEnd : null,
       );
@@ -120,13 +118,24 @@ Future<_LayoutResult> _layoutDocument(
         row.layout(formulas, sheet, start: offset, end: limit);
     var lines = layout();
     final total = lines.fold<double>(
-      row.padding(sheet) * 2,
+      row.inset(sheet, continuation: offset != null) +
+          row.inset(sheet, continuation: false),
       (v, l) => v + l.height,
     );
-    final withNext = row.level > 0 || row.header;
+    final withNext =
+        row.level > 0 ||
+        row.header ||
+        (row.calloutTitle && i < lastBlock && doc.rows[i + 1].band == row.band);
+    // Flow text a line at a time, but keep a short heading with its content.
+    final keepTogether = !continuous || withNext || row.table || row.property;
     if (active != null &&
-        ((total <= sheet.height && total + (withNext ? 36 : 0) > remaining) ||
-            lines.first.height + 2 * row.padding(sheet) > remaining)) {
+        ((keepTogether &&
+                total <= sheet.height &&
+                total + (withNext ? 36 : 0) > remaining) ||
+            lines.first.height +
+                    row.inset(sheet, continuation: offset != null) +
+                    row.inset(sheet, continuation: lines.length > 1) >
+                remaining)) {
       finish();
       lines = layout();
     }
@@ -143,11 +152,15 @@ Future<_LayoutResult> _layoutDocument(
     }
     var start = 0;
     while (start < lines.length) {
-      remaining -= 2 * row.padding(sheet);
+      remaining -= row.inset(sheet, continuation: start > 0 || offset != null);
       var end = start;
-      while (end < lines.length && lines[end].height <= remaining + .001) {
+      while (end < lines.length &&
+          lines[end].height +
+                  row.inset(sheet, continuation: end + 1 < lines.length) <=
+              remaining + .001) {
         remaining -= lines[end++].height;
       }
+      remaining -= row.inset(sheet, continuation: end < lines.length);
       if (end == start) throw const FormatException('Markdown 行高超过纸张范围');
       final previousPage = active;
       active = (
@@ -203,12 +216,10 @@ class _ReflowedBook {
     _LayoutResult layout,
     List<_SheetSource> sizes,
     Size extraSize,
-    String? pageId,
   ) {
     final start = pages.length;
     final source = old.first.background;
-    final continuation =
-        old.where((p) => p.id == pageId).firstOrNull ?? old.last;
+    final continuation = old.last;
     for (var i = 0; i < math.max(layout.pages.length, old.length); i++) {
       final existing = i < old.length;
       final base = existing
@@ -227,6 +238,7 @@ class _ReflowedBook {
             assetId: source.assetId,
             sourcePage: source.sourcePage + i,
             markdownRange: slice?.range ?? emptyMarkdownRange,
+            markdownContinuous: source.markdownContinuous,
             markdownStart: slice?.start,
             markdownEnd: slice?.end,
           ),

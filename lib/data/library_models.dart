@@ -7,7 +7,7 @@ import '../core/adaptive_eraser.dart';
 const Object _unset = Object();
 
 /// Directory metadata, deliberately distinct from a saveable notebook.
-class NotebookCatalogEntry {
+class NotebookCatalogEntry extends NotebookHeader {
   factory NotebookCatalogEntry(
     Map<String, dynamic> metadata,
     int visiblePageCount,
@@ -28,52 +28,42 @@ class NotebookCatalogEntry {
     this.visiblePageCount,
     this.pageIds,
     Set<String> uniquePageIds,
-  ) : id = metadata['id'] as String,
-      title = metadata['title'] as String,
-      kind = metadata.containsKey('kind')
-          ? NotebookKind.parse(metadata['kind'])
-          : NotebookKind.note,
-      scratchpadMode = metadata['scratchpadMode'] as bool? ?? false,
-      folderId = metadata['folderId'] as String?,
-      createdAt = DateTime.parse(metadata['createdAt'] as String).toUtc(),
-      updatedAt = DateTime.parse(metadata['updatedAt'] as String).toUtc(),
-      deletedAt = metadata['deletedAt'] == null
-          ? null
-          : DateTime.parse(metadata['deletedAt'] as String).toUtc(),
-      pinned = metadata['pinned'] as bool? ?? false,
-      favorite = metadata['favorite'] as bool? ?? false,
-      newPageStyle = metadata['newPageStyle'] == null
-          ? null
-          : PaperStyle.fromJson(
-              Map<String, dynamic>.from(metadata['newPageStyle'] as Map),
-            ),
-      chaptersCleared = (metadata['chapters'] as List?)?.isEmpty == true,
-      chapters = NoteChapter.parseList(metadata['chapters'], uniquePageIds) {
+  ) : super.fromMetadata(metadata, uniquePageIds) {
+    _checkPages(uniquePageIds);
+  }
+
+  NotebookCatalogEntry.saved(
+    Notebook super.note,
+    List<String> ids,
+    this.visiblePageCount,
+  ) : pageIds = List.unmodifiable(ids),
+      super.copy() {
+    final unique = ids.toSet();
+    _checkPages(unique);
+    if (chapters.isNotEmpty) NoteChapter.parseList(chapters, unique);
+  }
+
+  void _checkPages(Set<String> unique) {
     if (pageIds.isEmpty ||
-        uniquePageIds.length != pageIds.length ||
+        unique.length != pageIds.length ||
         visiblePageCount < 0 ||
         visiblePageCount > pageIds.length ||
-        (metadata['schemaVersion'] ?? 1) != documentSchemaVersion) {
+        schemaVersion != documentSchemaVersion) {
       throw const FormatException('笔记目录元数据无效');
     }
   }
-  final String id, title;
-  final NotebookKind kind;
-  final bool scratchpadMode;
-  final String? folderId;
-  final DateTime createdAt, updatedAt;
-  final DateTime? deletedAt;
-  final bool pinned, favorite;
-  final PaperStyle? newPageStyle;
+
+  Notebook withLoadedPages(List<NotePage> pages) =>
+      Notebook.withPages(this, pages);
+
   final List<String> pageIds;
-  final List<NoteChapter> chapters;
-  final bool chaptersCleared;
   final int visiblePageCount;
 
   Map<String, dynamic> toMetadata() => {
     'schemaVersion': documentSchemaVersion,
     if (kind != NotebookKind.note) 'kind': kind.name,
     if (scratchpadMode) 'scratchpadMode': true,
+    if (pageGap != null) 'pageGap': pageGap,
     'id': id,
     'title': title,
     'folderId': folderId,
@@ -112,34 +102,21 @@ class NotebookCatalogEntry {
   // Metadata edits can share the already validated immutable page and chapter
   // lists instead of serializing and reparsing the entire outline.
   NotebookCatalogEntry._copy(
-    NotebookCatalogEntry source, {
-    String? title,
-    NotebookKind? kind,
-    bool? scratchpadMode,
+    NotebookCatalogEntry super.source, {
+    super.title,
+    super.kind,
+    super.scratchpadMode,
     Object? folderId = _unset,
-    DateTime? updatedAt,
-    bool? pinned,
-    bool? favorite,
+    super.updatedAt,
+    super.pinned,
+    super.favorite,
     Object? deletedAt = _unset,
-  }) : id = source.id,
-       title = title ?? source.title,
-       kind = kind ?? source.kind,
-       scratchpadMode = scratchpadMode ?? source.scratchpadMode,
-       folderId = identical(folderId, _unset)
-           ? source.folderId
-           : folderId as String?,
-       createdAt = source.createdAt,
-       updatedAt = updatedAt?.toUtc() ?? source.updatedAt,
-       deletedAt = identical(deletedAt, _unset)
-           ? source.deletedAt
-           : (deletedAt as DateTime?)?.toUtc(),
-       pinned = pinned ?? source.pinned,
-       favorite = favorite ?? source.favorite,
-       newPageStyle = source.newPageStyle,
-       pageIds = source.pageIds,
-       chapters = source.chapters,
-       chaptersCleared = source.chaptersCleared,
-       visiblePageCount = source.visiblePageCount;
+  }) : pageIds = source.pageIds,
+       visiblePageCount = source.visiblePageCount,
+       super.copy(
+         folderId: identical(folderId, _unset) ? source.folderId : folderId,
+         deletedAt: identical(deletedAt, _unset) ? source.deletedAt : deletedAt,
+       );
 }
 
 class NoteFolder {
@@ -252,8 +229,7 @@ class BackupSummary {
   final String kind;
 }
 
-Uint8List encodeJson(Object value) =>
-    Uint8List.fromList(utf8.encode(jsonEncode(value)));
+Uint8List encodeJson(Object value) => utf8.encode(jsonEncode(value));
 Map<String, dynamic> decodeJsonMap(List<int> bytes) =>
     (jsonDecode(utf8.decode(bytes)) as Map).cast<String, dynamic>();
 
@@ -276,11 +252,7 @@ Map<String, dynamic> immutableSettings(Map<String, dynamic> settings) {
 }
 
 Set<String> notebookAssetIds(Notebook notebook) => {
-  for (final page in notebook.pages) ...{
-    if (page.background.assetId != null) page.background.assetId!,
-    for (final object in page.objects)
-      if (object.assetId != null) object.assetId!,
-  },
+  for (final page in notebook.pages) ...page.assetIds,
 };
 
 const libraryBackgroundSettingKey = 'libraryBackgroundAssetId';

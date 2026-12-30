@@ -1,13 +1,13 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/platform/native_dialogs.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
@@ -29,47 +29,26 @@ dynamic menuGeometry(WidgetTester tester) =>
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts();
   });
   Future<void> jpeg(
     WidgetTester tester,
     GlobalKey key,
     String name,
   ) => tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject() as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-      final raster = img.Image.fromBytes(
-        width: image.width,
-        height: image.height,
-        bytes: data!.buffer,
-        numChannels: 4,
-      );
-      final file = File(
-        'artifacts/reports/verification/library-connector-20261125/$name.jpg',
-      );
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(img.encodeJpg(raster, quality: 88));
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/library-connector-20261125/$name.jpg',
+      jpegQuality: 88,
+      rawRgba: true,
+    );
   });
 
   for (final dark in [false, true]) {
     testWidgets(
       'choice labels are centered, including wrapped large text $dark',
       (tester) async {
-        tester.view.physicalSize = const Size(240, 700);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(240, 700));
         final capture = GlobalKey();
         await tester.pumpWidget(
           RepaintBoundary(
@@ -131,9 +110,7 @@ void main() {
     testWidgets('page region connects at edge with no cap over paper $dark', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 780);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(390, 780));
       final capture = GlobalKey();
       const source = Rect.fromLTWH(105, 90, 170, 240);
       await tester.pumpWidget(
@@ -274,12 +251,7 @@ void main() {
     GlobalKey? boundary,
     int count = 3,
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    tester.platformDispatcher.textScaleFactorTestValue = scale;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.useView(size, textScale: scale);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     await tester.pumpWidget(
       RepaintBoundary(
@@ -552,18 +524,7 @@ void main() {
       testWidgets('anchored menu $brightness $size large text fits and scrolls', (
         tester,
       ) async {
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final selected = <String>[];
         final boundary = GlobalKey();
         await host(
@@ -589,17 +550,10 @@ void main() {
         expect(rect.left, greaterThanOrEqualTo(8));
         expect(rect.right, lessThanOrEqualTo(size.width - 8));
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/donglan/command-menu-${brightness.name}-${size.width.toInt()}.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(data!.buffer.asUint8List());
-          image.dispose();
         });
         await tester.ensureVisible(find.text('菜单项目 15'));
         await tester.pumpAndSettle();

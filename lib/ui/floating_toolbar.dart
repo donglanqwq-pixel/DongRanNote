@@ -1931,7 +1931,6 @@ class _FloatingToolbarState extends State<FloatingToolbar>
                     !secondaryRow &&
                     LibraryControls.phone(context) &&
                     !_axisMorph &&
-                    !_primaryLayoutAnimation.isAnimating &&
                     items.length > 1 &&
                     items[pinnedIndex].key == const ValueKey('toolbar-more') &&
                     contentExtent > viewportExtent + .01 &&

@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -52,10 +53,7 @@ Future<void> _open(
   ExportPreferences preferences = const ExportPreferences(),
   required Future<PreparedNoteFile?> Function(ExportRequest) prepare,
 }) async {
-  tester.view.physicalSize = const Size(1000, 1100);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  tester.useView(const Size(1000, 1100));
   await tester.pumpWidget(
     MaterialApp(
       home: Builder(

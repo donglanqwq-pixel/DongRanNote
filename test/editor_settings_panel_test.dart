@@ -1,19 +1,20 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
-import 'package:lightweight_notes/ui/settings_base.dart' as base;
+import 'package:lightweight_notes/ui/settings_screen.dart' as base;
 
 import 'dart:io';
 import 'dart:convert';
-import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
+import 'package:lightweight_notes/ui/library_background.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 
 void main() {
@@ -24,12 +25,7 @@ void main() {
     double scale = 1,
     GlobalKey? boundary,
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    tester.platformDispatcher.textScaleFactorTestValue = scale;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.useView(size, textScale: scale);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.saveSettings({...repo.settings, 'theme': theme});
@@ -44,6 +40,23 @@ void main() {
     await tester.tap(find.text('菜单测试'));
     await tester.pumpAndSettle();
     return repo;
+  }
+
+  Future<ValueChanged<bool>> backgroundBusy(WidgetTester tester) async {
+    final setting = find.byWidgetPredicate(
+      (widget) => widget is LibraryBackgroundSetting && !widget.editorWindow,
+    );
+    await tester.scrollUntilVisible(
+      setting,
+      220,
+      scrollable: find
+          .descendant(
+            of: find.byType(base.SettingsScreen),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    return tester.widget<LibraryBackgroundSetting>(setting).onBusyChanged!;
   }
 
   Future<void> close(WidgetTester tester, LibraryRepository repo) async {
@@ -94,7 +107,7 @@ void main() {
     final settings = tester.widget<base.SettingsScreen>(
       find.byType(base.SettingsScreen),
     );
-    settings.onBusyChanged!(true);
+    (await backgroundBusy(tester))(true);
     final bytes = const SafeArchiveCodec().encode(
       LibrarySnapshot(
         notebooks: [],
@@ -126,18 +139,9 @@ void main() {
       testWidgets('editor settings stays beside canvas at $width $theme', (
         tester,
       ) async {
-        await tester.runAsync(() async {
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-        });
+        await tester.runAsync(
+          () => loadTestFonts([FixtureFont.lucide, FixtureFont.sans]),
+        );
         final boundary = GlobalKey();
         tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
         tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
@@ -198,25 +202,16 @@ void main() {
         );
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/ui-current-revision/settings-edge/$theme-${width.toInt()}.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes!.buffer.asUint8List());
-          image.dispose();
         });
         await tester.tap(find.text('双指轻点撤销'));
         await tester.pumpAndSettle();
         expect(repo.settings['twoFingerUndo'], false);
-        final baseSettings = tester.widget<base.SettingsScreen>(
-          find.byType(base.SettingsScreen),
-        );
-        baseSettings.onBusyChanged!(true);
+        final setBusy = await backgroundBusy(tester);
+        setBusy(true);
         await tester.pump();
         final appearance = tester.widget<IconButton>(
           find.descendant(
@@ -228,9 +223,11 @@ void main() {
         );
         expect(appearance.onPressed, isNull);
         await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
+        // The real busy overlay has an intentionally repeating spinner.
+        await tester.pump(const Duration(milliseconds: 500));
         expect(panel, findsOneWidget);
-        baseSettings.onBusyChanged!(false);
+        expect(find.byType(CircularProgressIndicator), findsWidgets);
+        setBusy(false);
         await tester.pump();
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();

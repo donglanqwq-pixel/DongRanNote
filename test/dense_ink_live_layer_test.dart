@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -19,9 +20,7 @@ void main() {
     ) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(1600, 1600);
-      tester.view.devicePixelRatio = 2;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1600, 1600), pixelRatio: 2);
       final pending = Completer<Map<String, Object>>();
       final precise = Float64List.fromList([
         200,

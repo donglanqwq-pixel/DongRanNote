@@ -1,10 +1,11 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -222,21 +223,8 @@ void main() {
       testWidgets(
         'properties glass wraps content, edits border and dismisses $theme $width',
         (tester) async {
-          tester.view.physicalSize = Size(width, 844);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
-          await tester.runAsync(() async {
-            await (FontLoader('NotoSansSC')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-            await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                  rootBundle.load(
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-                  ),
-                ))
-                .load();
-          });
+          tester.useView(Size(width, 844));
+          await tester.runAsync(loadTestFonts);
           late BuildContext context;
           final boundary = GlobalKey();
           await tester.pumpWidget(
@@ -320,38 +308,22 @@ void main() {
           scroll.position.jumpTo(0);
           await tester.pumpAndSettle();
           await tester.runAsync(() async {
-            final image =
-                await (boundary.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = (await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            ))!.buffer.asUint8List();
-            final decoded = img.decodePng(bytes)!;
-            await File('${output.path}/properties-${theme.name}-$width.jpg')
-                .writeAsBytes(img.encodeJpg(decoded, quality: 82));
-            image.dispose();
+            await saveTestFrame(
+              boundary,
+              '${output.path}/properties-${theme.name}-$width.jpg',
+              jpegQuality: 82,
+            );
           });
           await tester.ensureVisible(
             find.byKey(const ValueKey('object-rotation')),
           );
           await tester.pumpAndSettle();
           await tester.runAsync(() async {
-            final capture =
-                await (boundary.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final data = await capture.toByteData(
-              format: ui.ImageByteFormat.png,
+            await saveTestFrame(
+              boundary,
+              '${output.path}/rotation-${theme.name}-$width.jpg',
+              jpegQuality: 82,
             );
-            await File('${output.path}/rotation-${theme.name}-$width.jpg')
-                .writeAsBytes(
-                  img.encodeJpg(
-                    img.decodePng(data!.buffer.asUint8List())!,
-                    quality: 82,
-                  ),
-                );
-            capture.dispose();
           });
           // Outside only closes. Both canvas values and undo remain available.
           await tester.tapAt(const Offset(4, 400));

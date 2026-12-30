@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -10,18 +9,13 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts();
   });
   for (final (name, size, brightness, scale) in [
     ('desktop-light', const Size(1180, 850), Brightness.light, 1.0),
@@ -32,9 +26,7 @@ void main() {
     testWidgets('restore destination and deleted location $name', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(size);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final parent = await repo.createFolder('课程');
       final deleted = await repo.createFolder('180', parentId: parent.id);

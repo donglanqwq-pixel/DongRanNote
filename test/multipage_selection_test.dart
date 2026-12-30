@@ -109,7 +109,7 @@ void main() {
   }
 
   for (final update in [false, true]) {
-    test('projection IDs reserve later source carriers '
+    test('projection reserves original IDs without ghost objects '
         '(updateObjects: $update) through commit and history', () {
       final base = fixture().notebook;
       final first = base.pages[0].objects.first.copyWith(
@@ -149,10 +149,11 @@ void main() {
           e.notebook.pages[1].objects.map((o) => o.id).toSet(),
           hasLength(e.notebook.pages[1].objects.length),
         );
-        expect(
-          e.notebook.pages[1].objects.any((o) => o.id == second.id),
-          isTrue,
-        );
+        expect(e.notebook.pages[0].objects, isEmpty);
+        expect(e.notebook.pages[1].objects.single.id, isNot(second.id));
+        expect(e.notebook.pages[1].objects.single.points, same(first.points));
+        expect(e.notebook.pages[2].objects.single.points, same(second.points));
+        expect(e.selectedObjects, hasLength(2));
       }
       e.commitTransaction();
       void checkMoved() {

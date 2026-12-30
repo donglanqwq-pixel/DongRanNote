@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -12,19 +11,12 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   setUpAll(() async {
-    for (final entry in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(loadFontFixture(entry.value))).load();
-    }
+    await loadTestFonts();
   });
   for (final (width, brightness, scale) in [
     (1180.0, Brightness.light, 1.0),
@@ -34,9 +26,7 @@ void main() {
     testWidgets(
       'selection label clears end cap and hidden actions collapse $width',
       (tester) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(Size(width, 844));
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final note = Notebook(
           id: 'selection',

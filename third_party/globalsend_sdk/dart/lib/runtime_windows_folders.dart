@@ -210,6 +210,18 @@ base class RuntimeWindowsFolderSender {
     if (_loop.waitingForNetworkRetry) _request();
   }
 
+  /// The host refreshed the directory on the same network. Request a turn
+  /// even during a pump: its result may already be on the way from the worker.
+  void signalDirectoryRefreshed() {
+    if (_stopping || !canSend) return;
+    if (store.signalDirectoryRefreshed(
+      instanceId: _work.scope.instanceId,
+      groupId: _work.scope.groupId,
+    )) {
+      _request();
+    }
+  }
+
   /// An announcement received during a pump is applied before the next one.
   /// No extra scan and no changes to folder permissions or the network policy.
   void signalNearby(NativeDiscoveryTarget hint) {

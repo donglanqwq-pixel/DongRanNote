@@ -54,7 +54,6 @@ Path shapePath(NoteObject object) {
   return path;
 }
 
-final _batchPaperAppearance = Expando<Map<String, Object>>();
 final _inkPaintBounds = Expando<Rect>();
 final _inkLocalPaintBounds = Expando<({NoteObject object, Rect bounds})>();
 final _repeatedInkSamples = Expando<Set<List<InkPoint>>>();
@@ -111,6 +110,7 @@ class NotePainter extends CustomPainter {
     this.inkViewport,
     this.appearance = const PaperRenderOptions(),
     this.backgroundEnabled = true,
+    this.joinedPaper = false,
     this.pdfPixels = 1600,
     this.allowBackgroundPreview = false,
     this.watermark,
@@ -128,6 +128,9 @@ class NotePainter extends CustomPainter {
   final Rect? inkViewport;
   final PaperRenderOptions appearance;
   final bool backgroundEnabled, showMissing;
+
+  /// Shared continuous edges are ownership boundaries, not paper silhouettes.
+  final bool joinedPaper;
   final int pdfPixels;
   final bool allowBackgroundPreview;
   final String? watermark;
@@ -137,7 +140,7 @@ class NotePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.save();
     canvas.scale(size.width / page.width, size.height / page.height);
-    canvas.clipRect(Offset.zero & page.size);
+    canvas.clipRect(Offset.zero & page.size, doAntiAlias: !joinedPaper);
     if (backgroundEnabled) paintBackground(canvas);
     if (inkCache != null) {
       _paintCachedObjects(canvas);
@@ -203,22 +206,20 @@ class NotePainter extends CustomPainter {
     if (inkCache != null) _paintCachedObjects(null);
   }
 
+  NoteObject _appearanceObject(NoteObject object) =>
+      paperAppearanceObject(object, page.background, appearance);
+
   void _paintCachedObjects(Canvas? canvas) {
     final cache = inkCache!;
-    bool mayPaintObject(NoteObject object) =>
-        object.type != ObjectType.ink ||
-        inkViewport == null ||
-        _inkMayIntersect(object, inkViewport!);
-    cache.retainPage(
-      page.id,
-      page.objects
-          .where(mayPaintObject)
-          .map(
-            (object) =>
-                paperAppearanceObject(object, page.background, appearance),
-          ),
-    );
-    final appearances = _batchPaperAppearance[cache] ??= {};
+    final view = inkViewport;
+    final visible = view == null
+        ? null
+        : {
+            for (final object in page.objects)
+              if (object.type != ObjectType.ink ||
+                  _inkMayIntersect(object, view))
+                object,
+          };
     final signature = (
       page.background.kind,
       appearance.paperColor(page.background),
@@ -226,14 +227,10 @@ class NotePainter extends CustomPainter {
       appearance.pdfLightness(page.background),
       appearance.adaptInkLightness,
     );
-    final old = appearances[page.id];
-    if (old != null && old != signature) cache.batches.clear();
-    appearances[page.id] = signature;
+    cache.retainPage(page.id, (visible ?? page.objects).map(_appearanceObject));
     var preparedOverflow = false;
-    void draw(Canvas target, NoteObject object) =>
-        paintObject(target, object, useInkCache: false);
     void drawUncached(Canvas target, NoteObject object) {
-      if (!mayPaintObject(object)) return;
+      if (visible != null && !visible.contains(object)) return;
       if (!preparedOverflow) {
         cache.releaseBatchedInk(page.id);
         preparedOverflow = true;
@@ -241,35 +238,44 @@ class NotePainter extends CustomPainter {
       paintObject(target, object);
     }
 
-    if (canvas == null) {
-      cache.batches.prepare(
-        page.id,
-        page.objects,
-        draw,
-        drawUncached: drawUncached,
-        mayPaintInk: inkViewport == null ? null : mayPaintObject,
-      );
-    } else {
+    try {
       cache.batches.paint(
         canvas,
         page.id,
         page.objects,
-        draw,
+        (target, object) => paintObject(target, object, useInkCache: false),
         drawUncached: drawUncached,
-        mayPaintInk: inkViewport == null ? null : mayPaintObject,
+        mayPaintInk: visible?.contains,
+        appearance: signature,
       );
+    } finally {
+      cache.releaseBatchedInk(page.id);
     }
-    cache.releaseBatchedInk(page.id);
   }
 
   void paintBackground(Canvas canvas) {
     final bg = page.background;
     final paper = appearance.paperColor(bg);
-    canvas.drawRect(Offset.zero & page.size, Paint()..color = Color(paper));
+    final bounds = Offset.zero & page.size;
+    if (joinedPaper) {
+      // Only the clip owns the fractional edge. A second transformed quad
+      // ending on that edge can leave a partially covered row on Android.
+      canvas.save();
+      canvas.clipRect(bounds, doAntiAlias: false);
+      canvas.drawColor(Color(paper), BlendMode.srcOver);
+      canvas.restore();
+    } else {
+      canvas.drawRect(bounds, Paint()..color = Color(paper));
+    }
     if (bg.kind == BackgroundKind.markdown) {
       final frame = media.markdown.cached(page);
       if (frame != null) {
-        frame.paint(canvas, page.size, dark: paperLightness(paper) < .5);
+        frame.paint(
+          canvas,
+          page.size,
+          dark: paperLightness(paper) < .5,
+          antialiasPageEdges: !joinedPaper,
+        );
       } else if (showMissing) {
         _placeholder(
           canvas,
@@ -290,6 +296,9 @@ class NotePainter extends CustomPainter {
       );
       if (image != null) {
         drawCropped(canvas, image, bg.crop, Offset.zero & page.size, 1);
+        if (allowBackgroundPreview && bg.kind == BackgroundKind.pdf) {
+          media.paintPdfViewport(canvas, page, appearance.pdfLightness(bg));
+        }
       } else if (showMissing) {
         _placeholder(
           canvas,
@@ -346,7 +355,7 @@ class NotePainter extends CustomPainter {
         object.type == ObjectType.ink &&
         inkCache != null &&
         _containsRect(canvas.getLocalClipBounds(), inkSelectionBounds(object));
-    object = paperAppearanceObject(object, page.background, appearance);
+    object = _appearanceObject(object);
     canvas.save();
     applyObjectTransform(canvas, object);
     final rect = Offset.zero & object.size;
@@ -467,7 +476,7 @@ class NotePainter extends CustomPainter {
       paintObject(canvas, object);
       return;
     }
-    object = paperAppearanceObject(object, page.background, appearance);
+    object = _appearanceObject(object);
     canvas.save();
     try {
       applyObjectTransform(canvas, object);
@@ -492,7 +501,7 @@ class NotePainter extends CustomPainter {
     final completeInk =
         inkCache != null &&
         _containsRect(canvas.getLocalClipBounds(), inkSelectionBounds(object));
-    object = paperAppearanceObject(object, page.background, appearance);
+    object = _appearanceObject(object);
     canvas.save();
     try {
       applyObjectTransform(canvas, object);
@@ -574,6 +583,7 @@ class NotePainter extends CustomPainter {
       oldDelegate.page != page ||
       oldDelegate.inkViewport != inkViewport ||
       oldDelegate.backgroundEnabled != backgroundEnabled ||
+      oldDelegate.joinedPaper != joinedPaper ||
       oldDelegate.watermark != watermark ||
       oldDelegate.pdfPixels != pdfPixels ||
       oldDelegate.allowBackgroundPreview != allowBackgroundPreview ||

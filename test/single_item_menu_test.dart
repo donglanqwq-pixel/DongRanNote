@@ -1,10 +1,5 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
@@ -14,45 +9,23 @@ import 'package:lightweight_notes/ui/toolbar_popover.dart';
 import 'package:lightweight_notes/ui/settings_screen.dart';
 
 import 'card_menu_test.dart' show geometry;
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Future<void> _fonts(WidgetTester tester) async {
-  await tester.runAsync(() async {
-    for (final entry in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(loadFontFixture(entry.value))).load();
-    }
-  });
+  await tester.runAsync(loadTestFonts);
 }
 
 Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
   expect(tester.takeException(), isNull);
   await tester.runAsync(() async {
-    final rendered =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final rgba = await rendered.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      );
-      final bitmap = image.Image.fromBytes(
-        width: rendered.width,
-        height: rendered.height,
-        bytes: rgba!.buffer,
-        numChannels: 4,
-        order: image.ChannelOrder.rgba,
-      );
-      final file = File('artifacts/reports/verification/single-menu/$name.jpg');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(image.encodeJpg(bitmap, quality: 86));
-    } finally {
-      rendered.dispose();
-    }
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/single-menu/$name.jpg',
+      jpegQuality: 86,
+      rawRgba: true,
+    );
   });
 }
 
@@ -66,17 +39,16 @@ void main() {
     for (final brightness in Brightness.values) {
       final name = '${width.toInt()}-$scale-${brightness.name}';
       testWidgets('actual single background menu $name', (tester) async {
-        tester.view.physicalSize = Size(width, 900);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(
-          top: 28,
-          bottom: 24,
-          left: 8,
-          right: 8,
+        tester.useView(
+          Size(width, 900),
+          padding: const FakeViewPadding(
+            top: 28,
+            bottom: 24,
+            left: 8,
+            right: 8,
+          ),
+          textScale: scale,
         );
-        tester.platformDispatcher.textScaleFactorTestValue = scale;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         await _fonts(tester);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final boundary = GlobalKey();
@@ -169,17 +141,16 @@ void main() {
   testWidgets('single value menu uses equal full edges when sides cannot fit', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(200, 700);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(
-      top: 28,
-      bottom: 24,
-      left: 8,
-      right: 8,
+    tester.useView(
+      const Size(200, 700),
+      padding: const FakeViewPadding(
+        top: 28,
+        bottom: 24,
+        left: 8,
+        right: 8,
+      ),
+      textScale: 1.6,
     );
-    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-    addTearDown(tester.view.reset);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await _fonts(tester);
     final boundary = GlobalKey();
     await tester.pumpWidget(

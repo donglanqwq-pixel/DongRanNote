@@ -1,20 +1,26 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter/services.dart';
 
+import '../core/serial_queue.dart';
 import '../data/library_repository.dart';
+import '../data/note_sync_profile.dart';
+import 'native_sync_sdk.dart' show loadNoteSyncSdk;
+import 'note_object_session.dart';
 
 import 'note_sync_controller.dart';
 import 'note_sync_controller_stub.dart' show UnavailableNoteSyncController;
 import 'note_sync_keystore_identity.dart' show NoteSyncIdentityError;
 import 'note_sync_profile_store.dart';
 import 'note_sync_runtime_windows.dart';
-import 'note_sync_android_local_relay.dart';
 import 'note_sync_apple_engine_bridge.dart';
 import 'note_sync_apple_transfer_bridge.dart';
+
+part 'note_object_controller.dart';
 
 NoteSyncController createPlatformNoteSyncController(
   LibraryRepository repository,
@@ -37,7 +43,7 @@ class _CenterUnavailable extends StateError {
 }
 
 class _RuntimeClient {
-  _RuntimeClient(this.onStatus, this.onExited, this.onExecutionPaused) {
+  _RuntimeClient(this.onStatus, this.onExited) {
     _subscription = _responses.listen(_receive);
     _exitSubscription = _exit.listen((_) {
       if (_exited.isCompleted) return;
@@ -53,7 +59,6 @@ class _RuntimeClient {
   }
   final void Function(Map<String, dynamic>) onStatus;
   final void Function() onExited;
-  final void Function(bool) onExecutionPaused;
   final _responses = ReceivePort(), _exit = ReceivePort();
   final _ready = Completer<Map<String, dynamic>>(), _exited = Completer<void>();
   final _nativeDrained = Completer<void>();
@@ -179,7 +184,6 @@ class _RuntimeClient {
 
   Future<void> _checkpointExecution() async {
     _executionCheckpointed = true;
-    onExecutionPaused(true);
     if (!hasExited) await call('execution-checkpoint');
   }
 
@@ -190,7 +194,6 @@ class _RuntimeClient {
     if (!_executionCheckpointed || _drainRequested || hasExited) return;
     await call('execution-resume');
     _executionCheckpointed = false;
-    onExecutionPaused(false);
   }
 
   Future<void> close({bool exitSync = false}) async {
@@ -247,37 +250,50 @@ class WindowsNoteSyncController extends NoteSyncController {
          'testAttachmentPort': attachmentPort,
        };
   final LibraryRepository repository;
+  _LibraryExchange? _exchange;
+  @override
+  bool get supportsLibraryExchange => _exchange != null;
+  @override
+  NoteExchangeState exchangeState(NoteSyncDevice device) =>
+      _exchange?.state(device) ?? NoteExchangeState.off;
+  @override
+  Future<void> setLibraryExchange(NoteSyncDevice device, bool enabled) async {
+    final exchange = _exchange;
+    if (exchange == null ||
+        !registered ||
+        _exiting ||
+        _closing != null ||
+        device.applicationId != NoteSyncProfile.applicationId ||
+        enabled && !devices.any((d) => d.route == device.route)) {
+      throw StateError('请刷新同步设备');
+    }
+    await exchange.select(device, enabled);
+  }
+
   final Map<String, Object?> _runtimeConfig;
   final void Function(Map<String, dynamic>)? onRuntimeStatus;
   final void Function(Future<void> Function())? _onCheckpointReady;
   _RuntimeClient? _client;
-  NoteSyncAndroidLocalRelay? _localRelay;
-
-  @override
-  bool get supportsLocalEnrollment =>
-      noteSyncLocalEnrollmentEnabled && Platform.isAndroid;
   @override
   bool get supportsFileDelivery => _status['supportsFileTransfer'] == true;
   Future<void>? _initializing, _closing;
-  Future<void> _operations = Future<void>.value();
+  final _operations = SerialQueue();
   bool _ownerBusy = false, _exiting = false;
   NoteSyncProfileStore? _profiles;
-  Object _storeSession = Object();
-  final Map<String, dynamic> _status = {};
-  List<NoteSyncDevice> _devices = [];
-  List<NoteFileRecipient> _fileRecipients = const [];
+  Map<String, dynamic> _status = const {};
+  NoteDeviceCatalog? _catalog;
+  Future<void>? _readingCatalog;
   @override
   List<NoteFileRecipient> get cachedFileRecipients =>
-      registered && !_exiting ? _fileRecipients : const [];
+      registered && !_exiting ? _catalog?.files ?? const [] : const [];
   String? _failure;
   bool _loading = true, _closed = false, _disposed = false, _attached = false;
-  int _busy = 0;
   @override
   bool get supported => true;
   @override
   bool get loading => _loading;
   @override
-  bool get busy => _busy != 0 || _loading || _closing != null;
+  bool get busy => _operations.busy || _loading || _closing != null;
   @override
   bool get registered => _status['registered'] == true;
   @override
@@ -289,14 +305,18 @@ class WindowsNoteSyncController extends NoteSyncController {
   @override
   String? get failure => _failure;
   @override
-  List<NoteSyncDevice> get devices => List.unmodifiable(_devices);
+  List<NoteSyncDevice> get devices => _catalog?.notes ?? const [];
   void _emit() {
     if (!_disposed) notifyListeners();
   }
 
   void _receiveStatus(Map<String, dynamic> value) {
-    _status.addAll(value);
-    onRuntimeStatus?.call(Map.unmodifiable(_status));
+    if (!value.containsKey('registered')) {
+      onRuntimeStatus?.call({..._status, ...value});
+      return;
+    }
+    _status = value;
+    onRuntimeStatus?.call(Map.unmodifiable(value));
     _emit();
   }
 
@@ -305,15 +325,11 @@ class WindowsNoteSyncController extends NoteSyncController {
     bool reportSyncFailure = true,
   }) async {
     if (_closed || _closing != null || _exiting) throw StateError('文件发送服务正在关闭');
-    final previous = _operations;
-    final done = Completer<void>();
-    _operations = done.future;
-    _busy++;
+    final pending = _operations.run(action);
     _emit();
     try {
-      await previous;
-      final result = await action();
-      _failure = _status['lastError'] as String?;
+      final result = await pending;
+      _failure = null;
       return result;
     } catch (error) {
       // A user-initiated directory refresh reports its error in the calling
@@ -334,8 +350,6 @@ class WindowsNoteSyncController extends NoteSyncController {
           : '$error';
       rethrow;
     } finally {
-      _busy--;
-      done.complete();
       _emit();
     }
   }
@@ -368,26 +382,15 @@ class WindowsNoteSyncController extends NoteSyncController {
       _profiles = profiles;
       final root = profiles.directory.path;
       final client = _RuntimeClient(_receiveStatus, () {
-        final relay = _localRelay;
-        _localRelay = null;
-        if (relay != null) unawaited(relay.close());
         if (!_loading && !_closed && !_exiting && _closing == null) {
           _failure = '文件发送服务已退出，请重新打开应用后重试';
           _emit();
         }
-      }, (_) {});
-      _storeSession = Object();
-      _fileRecipients = const [];
+      });
       _client = client;
       _receiveStatus(await client.start(root, _runtimeConfig));
       if (_closing != null) return;
       _onCheckpointReady?.call(client.checkpointExecution);
-      if (supportsLocalEnrollment) {
-        _localRelay = NoteSyncAndroidLocalRelay((requestId) async {
-          if (_closing != null || _closed) throw StateError('文件发送服务正在关闭');
-          await client.call('localWitness', requestId);
-        });
-      }
       if (registered) await _attachFiles();
       if (_closing != null) return;
       _startupFailed = false;
@@ -419,6 +422,10 @@ class WindowsNoteSyncController extends NoteSyncController {
     try {
       await _client!.call('attach');
       _attached = true;
+      if (_status['supportsObjects'] == true) {
+        final exchange = _exchange = _LibraryExchange(this, _client!);
+        exchange.start();
+      }
     } catch (e) {
       _startupFailed = true;
       if (!_loading) _initializing = null;
@@ -434,8 +441,7 @@ class WindowsNoteSyncController extends NoteSyncController {
   @override
   bool get supportsLocalAssociation => Platform.isWindows || Platform.isAndroid;
 
-  Future<void> _finishLogin(Map result) async {
-    _receiveStatus(Map<String, dynamic>.from(result));
+  Future<void> _finishLogin() async {
     if (!registered) return;
     await _attachFiles();
     await _refreshView();
@@ -444,12 +450,9 @@ class WindowsNoteSyncController extends NoteSyncController {
   @override
   Future<NoteLoginRequest?> beginLogin() => _operation(() async {
     await initialize();
-    final result = await _client!.call('login-begin') as Map;
-    if (result['registered'] == true) {
-      await _finishLogin(result);
-      return null;
-    }
-    return NoteLoginRequest(result['id'] as String, result['center'] as String);
+    final request = await _client!.call('login-begin') as NoteLoginRequest?;
+    if (request == null) await _finishLogin();
+    return request;
   });
 
   String? _cancelledLogin;
@@ -465,7 +468,8 @@ class WindowsNoteSyncController extends NoteSyncController {
     }
     return _operation(() async {
       if (_cancelledLogin == id) return false;
-      await _finishLogin(await _client!.call('login-complete', id) as Map);
+      await _client!.call('login-complete', id);
+      await _finishLogin();
       return registered;
     });
   }
@@ -483,7 +487,6 @@ class WindowsNoteSyncController extends NoteSyncController {
   Future<bool> associateWithLocalGlobalSend() => _operation(() async {
     await initialize();
     if (registered) return true;
-    final Map result;
     if (Platform.isAndroid) {
       const channel = MethodChannel('com.donglan.dongrannote/gsJoin');
       try {
@@ -492,7 +495,7 @@ class WindowsNoteSyncController extends NoteSyncController {
           const String.fromEnvironment('NOTE_GS_ANDROID_SIGNER'),
         );
         if (approval == null) return false;
-        result = await _client!.call('associate-android', approval) as Map;
+        await _client!.call('associate-android', approval);
       } on PlatformException catch (error) {
         throw StateError(switch (error.code) {
           'installation_exists' => '此设备已有冬冉Note 安装',
@@ -502,91 +505,55 @@ class WindowsNoteSyncController extends NoteSyncController {
         });
       }
     } else {
-      result = await _client!.call('associate-local') as Map;
+      await _client!.call('associate-local');
     }
-    await _finishLogin(result);
+    await _finishLogin();
     return registered;
   });
 
-  @override
-  Future<void> configure({
-    required String origin,
-    required String prefix,
-    required NoteSyncEnrollment mode,
-    required String name,
-    required String secret,
-  }) => _operation(() async {
-    await initialize();
-    final value = await _client!.call('configure', {
-      'origin': origin,
-      'prefix': prefix,
-      'mode': switch (mode) {
-        NoteSyncEnrollment.newDevice => 'new',
-        NoteSyncEnrollment.existingDevice => 'join',
-        NoteSyncEnrollment.sameDevice => 'local',
-      },
-      'name': name,
-      'secret': secret,
-    });
-    _receiveStatus(Map<String, dynamic>.from(value as Map));
-    await _attachFiles();
-    await _refreshView();
-  });
+  // Startup, the sync panel and the send dialog can request the directory
+  // together. Share only an in-flight read, not a future refresh.
+  Future<void> _refreshView() => _readingCatalog ??= _readCatalog(_client!);
 
-  Future<void> _refreshView() async {
-    final owner = _client!;
-    _acceptCatalog(owner, await owner.call('catalog') as Map);
-  }
-
-  void _acceptCatalog(_RuntimeClient owner, Map? page) {
-    if (page == null || _exiting || owner != _client || _closing != null) {
-      return;
+  Future<void> _readCatalog(_RuntimeClient owner) async {
+    try {
+      final page = await owner.call('catalog') as NoteDeviceCatalog;
+      if (owner != _client || _exiting || _closing != null) {
+        throw StateError('账号已切换，请刷新');
+      }
+      _catalog = (
+        notes: List.unmodifiable(page.notes),
+        files: List.unmodifiable(page.files),
+      );
+      _emit();
+    } finally {
+      if (owner == _client) _readingCatalog = null;
     }
-    _devices = [
-      for (final row in page['installations'] as List)
-        NoteSyncDevice.fromJson(Map<String, dynamic>.from(row as Map)),
-    ];
-    _fileRecipients = _recipientList(page['fileRecipients'] as List);
-    _emit();
   }
-
-  List<NoteFileRecipient> _recipientList(List rows) => List.unmodifiable([
-    for (final row in rows)
-      NoteFileRecipient.fromJson(Map<String, dynamic>.from(row as Map)),
-  ]);
 
   @override
   Future<List<NoteFileRecipient>> fileRecipients() async {
     await initialize();
-    final owner = _client;
-    if (owner == null || _closing != null || !registered || _exiting) {
+    if (_client == null || _closing != null || !registered || _exiting) {
       throw StateError('请先登录账号');
     }
-    final rows = await owner.call('file-recipients') as List;
-    if (owner != _client || _exiting || _closing != null) {
-      throw StateError('账号已切换，请刷新');
-    }
-    return _fileRecipients = _recipientList(rows);
+    await _refreshView();
+    return cachedFileRecipients;
   }
 
-  Future<dynamic> _fileQuery(String operation, [Object? args]) async {
+  Future<T> _fileQuery<T>(String operation, [Object? args]) async {
     await initialize();
     if (_closed || _closing != null) throw StateError('文件发送服务正在关闭');
-    return _client!.call(operation, args);
+    return await _client!.call(operation, args) as T;
   }
 
   @override
-  Future<List<NoteFileTransfer>> fileTransfers() async => [
-    for (final row in await _fileQuery('file-transfers') as List)
-      NoteFileTransfer.fromJson(Map<String, dynamic>.from(row as Map)),
-  ];
+  Future<List<NoteFileTransfer>> fileTransfers() =>
+      _fileQuery('file-transfers');
+
   @override
-  Future<NoteFileTransfer?> fileTransfer(String requestId) async {
-    final row = await _fileQuery('file-transfer', requestId);
-    return row == null
-        ? null
-        : NoteFileTransfer.fromJson(Map<String, dynamic>.from(row as Map));
-  }
+  Future<NoteFileTransfer?> fileTransfer(String requestId) =>
+      _fileQuery('file-transfer', requestId);
 
   @override
   Future<NoteFileTransfer> sendFile({
@@ -597,14 +564,14 @@ class WindowsNoteSyncController extends NoteSyncController {
     required String mimeType,
   }) => _operation(() async {
     await initialize();
-    final row = await _client!.call('file-submit', {
-      'requestId': requestId,
-      'recipient': recipient.toJson(),
-      'bytes': bytes,
-      'filename': filename,
-      'mimeType': mimeType,
-    });
-    return NoteFileTransfer.fromJson(Map<String, dynamic>.from(row as Map));
+    final NoteFileSubmission submission = (
+      requestId: requestId,
+      recipient: recipient,
+      bytes: bytes,
+      filename: filename,
+      mimeType: mimeType,
+    );
+    return await _client!.call('file-submit', submission) as NoteFileTransfer;
   }, reportSyncFailure: false);
   @override
   Future<void> cancelFileTransfer(String requestId) => _operation(() async {
@@ -613,38 +580,11 @@ class WindowsNoteSyncController extends NoteSyncController {
   });
 
   @override
-  Future<List<NoteSyncLocalApp>> localTrustedApps() => _operation(() async {
-    if (!supportsLocalEnrollment) throw UnsupportedError('同机自动关联暂不可用，请使用应用加入码');
-    await initialize();
-    return [
-      for (final row in await _client!.call('localTrustedApps') as List)
-        NoteSyncLocalApp.fromJson(Map<String, dynamic>.from(row as Map)),
-    ];
-  });
-  @override
-  Future<NoteSyncLocalScope> localEnrollmentScope() => _operation(() async {
-    if (!supportsLocalEnrollment) throw UnsupportedError('同机自动关联暂不可用，请使用应用加入码');
-    await initialize();
-    return NoteSyncLocalScope.decode(
-      await _client!.call('localScope') as Uint8List,
-    );
-  });
-  @override
-  Future<void> setLocalEnrollmentScope(
-    NoteSyncLocalScope scope,
-    List<NoteSyncLocalApp> approved,
-  ) => _operation(() async {
-    if (!supportsLocalEnrollment) throw UnsupportedError('同机自动关联暂不可用，请使用应用加入码');
-    await _client!.call('localSetScope', scope.approvedChange(approved));
-  });
-
-  @override
   Future<void> refresh() => _operation(() async {
     await initialize();
     if (!registered) return;
-    final owner = _client!;
-    final result = await owner.call('refresh') as Map;
-    _acceptCatalog(owner, result['catalog'] as Map?);
+    await _refreshView();
+    _exchange?.wake(reconnect: true);
   });
   @override
   Future<void> foregroundExecutionOpportunity({
@@ -658,8 +598,14 @@ class WindowsNoteSyncController extends NoteSyncController {
     final client = _client;
     if (client == null || !registered) return;
     await client.resumeExecution();
-    if (_client == client && !_exiting && _closing == null) {
+    if (_client != client || _exiting || _closing != null) return;
+    try {
       await client.call('foreground', afterSuspension);
+    } finally {
+      // A failed attachment listener must not strand the notebook session.
+      if (_client == client && !_exiting && _closing == null) {
+        _exchange?.wake(reconnect: true);
+      }
     }
   }
 
@@ -670,32 +616,19 @@ class WindowsNoteSyncController extends NoteSyncController {
   Future<NoteSyncAccount> accountAuthorizations() async {
     await initialize();
     final client = _client;
-    final session = _storeSession;
     if (!registered || client == null || _exiting) {
       throw StateError('请先登录账号');
     }
     // Reading account metadata must not disable the rest of the panel.
-    final data = await client.call('account-authorizations') as Map;
-    if (_exiting || _client != client || session != _storeSession) {
+    final data =
+        await client.call('account-authorizations') as NoteAuthorizationList;
+    if (_exiting || _client != client) {
       throw StateError('账号已切换，请刷新');
     }
     return NoteSyncAccount(
-      username: data['username'] as String,
-      session: session,
-      installations: [
-        for (final row in data['installations'] as List)
-          NoteAppAuthorization(
-            device: NoteSyncDevice.fromJson(
-              Map<String, dynamic>.from(row as Map),
-            ),
-            createdAt: DateTime.parse(row['createdAt'] as String).toLocal(),
-            lastActiveAt: row['lastActiveAt'] == null
-                ? null
-                : DateTime.tryParse(row['lastActiveAt'] as String)?.toLocal(),
-            current: row['current'] as bool,
-            canRevoke: row['canRevoke'] as bool,
-          ),
-      ],
+      username: data.username,
+      session: client,
+      installations: data.installations,
     );
   }
 
@@ -706,18 +639,26 @@ class WindowsNoteSyncController extends NoteSyncController {
   ) => _operation(() async {
     final device = authorization.device;
     if (!registered ||
-        !identical(account.session, _storeSession) ||
+        !identical(account.session, _client) ||
         !account.installations.contains(authorization) ||
         authorization.current ||
         !authorization.canRevoke ||
         device.installationId == installationId) {
       throw StateError('授权已变化，请刷新后重新选择');
     }
-    final result = await _client!.call('revoke-app-authorization', {
-      'peer': device.toJson(),
-    });
-    _devices.removeWhere((peer) => peer.route == device.route);
-    _receiveStatus(Map<String, dynamic>.from(result as Map));
+    // Stop accepting writes from this installation before removing its
+    // account grant. Ordinary file recipients do not opt into note exchange.
+    final exchange = _exchange;
+    if (exchange != null && exchange.state(device) != NoteExchangeState.off) {
+      await exchange.select(device, false);
+    }
+    await _client!.call('revoke-app-authorization', device);
+    _catalog = (
+      notes: List.unmodifiable(
+        devices.where((peer) => peer.route != device.route),
+      ),
+      files: cachedFileRecipients,
+    );
   }, reportSyncFailure: false);
   @override
   String? get deviceName => NoteSyncDevice.displayName(
@@ -727,7 +668,7 @@ class WindowsNoteSyncController extends NoteSyncController {
 
   @override
   Future<void> renameDevice(String name) => _operation(() async {
-    _status['deviceName'] = await _client!.call('rename-device', name);
+    await _client!.call('rename-device', name);
   });
 
   @override
@@ -791,21 +732,21 @@ class WindowsNoteSyncController extends NoteSyncController {
     } catch (_) {
       /* Startup failure is already visible. */
     }
-    await _operations;
+    await _operations.settled;
     await _releaseRuntime();
     _closed = true;
   }
 
   // Never remove profile, key, journal, or pending deliveries on retry.
   Future<void> _releaseRuntime({bool exitSync = false}) async {
-    await _localRelay?.close();
-    _localRelay = null;
+    await _exchange?.stop();
+    _exchange = null;
     await _client?.close(exitSync: exitSync);
     _attached = false;
     _client = null;
-    _status.clear();
-    _devices = [];
-    _fileRecipients = const [];
+    _status = const {};
+    _readingCatalog = null;
+    _catalog = null;
   }
 
   @override

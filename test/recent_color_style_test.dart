@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
@@ -12,6 +11,7 @@ import 'package:lightweight_notes/ui/brush_popover.dart';
 import 'package:lightweight_notes/ui/note_color_controls.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 BorderRadius rowRadius(int index, int count) => BorderRadius.only(
@@ -27,20 +27,8 @@ void main() {
       testWidgets('recent $count colors share rounded ends dark=$dark', (
         tester,
       ) async {
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = const Size(1100, 1000);
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          for (final entry in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              entry.key,
-            )..addFont(loadFontFixture(entry.value))).load();
-          }
-        });
+        tester.useView(const Size(1100, 1000));
+        await tester.runAsync(loadTestFonts);
         const initial = BrushPreset();
         final colors = [initial.color, ...noteColorPalette.take(count - 1)];
         final boundary = GlobalKey();

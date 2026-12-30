@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -34,9 +35,7 @@ void main() {
   testWidgets(
     'unchanged grouping survives zoom but invalidates content inputs',
     (tester) async {
-      tester.view.physicalSize = const Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(320, 240));
       final ink = strokes(BrushKind.brush, 2);
       final page = NotePage(
         id: 'grouping',

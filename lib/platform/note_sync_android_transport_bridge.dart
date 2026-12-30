@@ -113,6 +113,36 @@ class NoteSyncAndroidTransportBridge {
     return _call<void>('closeBinding', {'bindingId': bindingId});
   }
 
+  Future<int> openObjects(
+    NativeDispatchWork work,
+    String group,
+    String address,
+  ) async => (await _call<int>('openObjects', {
+    ..._work(work, group),
+    'address': address,
+  }))!;
+
+  Future<void> serveObject() => _call<void>('serveObject', {});
+
+  Future<void> closeObjects() => _call<void>('closeObjects', {});
+
+  Future<void> sendObject(
+    NativeDispatchWork work,
+    String group,
+    String deviceId,
+    String installationId,
+    String spaceId,
+    int round,
+    Uint8List frame,
+  ) => _call<void>('sendObject', {
+    ..._work(work, group),
+    'deviceId': deviceId,
+    'installationId': installationId,
+    'spaceId': spaceId,
+    'round': round,
+    'frame': frame,
+  });
+
   /// Drain native workers before releasing the shared store, center and key.
   Future<void> close() {
     if (_closed) return Future<void>.value();

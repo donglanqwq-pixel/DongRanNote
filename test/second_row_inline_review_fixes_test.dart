@@ -1,6 +1,3 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +9,8 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/toolbar_popover.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/export_preview.dart';
 
@@ -21,22 +20,12 @@ Future<LibraryRepository> _host(
   GlobalKey? capture,
   bool openFiles = true,
 }) async {
-  tester.view.physicalSize = Size(narrow ? 390 : 1180, 1000);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  tester.useView(Size(narrow ? 390 : 1180, 1000));
   if (narrow) {
     tester.platformDispatcher.textScaleFactorTestValue = 1.6;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
   }
-  await tester.runAsync(() async {
-    for (final font in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(font.key)..addFont(loadFontFixture(font.value))).load();
-    }
-  });
+  await tester.runAsync(loadTestFonts);
   final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
   if (narrow) {
     await repo.saveSettings({'toolbarDock': 'left', 'theme': 'light'});
@@ -130,28 +119,12 @@ void main() {
           expect(find.text('三角形'), findsNothing);
           expect(find.byTooltip('插入几何图形').hitTestable(), findsOneWidget);
           await tester.runAsync(() async {
-            final frame =
-                await (capture.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            try {
-              final data = (await frame.toByteData(
-                format: ui.ImageByteFormat.rawRgba,
-              ))!;
-              final raster = img.Image.fromBytes(
-                width: frame.width,
-                height: frame.height,
-                bytes: data.buffer,
-                numChannels: 4,
-              );
-              final outputFile = File(
-                'artifacts/reports/verification/paste-menu-state-20261125/${image ? 'image' : 'text'}-${shortcut ? 'keyboard' : 'button'}.jpg',
-              );
-              await outputFile.parent.create(recursive: true);
-              await outputFile.writeAsBytes(img.encodeJpg(raster, quality: 86));
-            } finally {
-              frame.dispose();
-            }
+            await saveTestFrame(
+              capture,
+              'artifacts/reports/verification/paste-menu-state-20261125/${image ? 'image' : 'text'}-${shortcut ? 'keyboard' : 'button'}.jpg',
+              jpegQuality: 86,
+              rawRgba: true,
+            );
           });
           editor.undo();
           await tester.pumpAndSettle();
@@ -235,21 +208,11 @@ void main() {
     await tester.ensureVisible(find.text('导出笔记'));
     await tester.pumpAndSettle();
     await tester.runAsync(() async {
-      final frame =
-          await (capture.currentContext!.findRenderObject()
-                  as RenderRepaintBoundary)
-              .toImage();
-      final bytes = (await frame.toByteData(format: ui.ImageByteFormat.png))!
-          .buffer
-          .asUint8List();
-      final outputFile = File(
+      await saveTestFrame(
+        capture,
         'artifacts/reports/verification/second-row-inline-20261117/390.0-false-export-review-fixed.jpg',
+        jpegQuality: 86,
       );
-      await outputFile.parent.create(recursive: true);
-      await outputFile.writeAsBytes(
-        img.encodeJpg(img.decodePng(bytes)!, quality: 86),
-      );
-      frame.dispose();
     });
     expect(tester.takeException(), isNull);
     await _finish(tester, repo);

@@ -84,7 +84,7 @@ class _IdleLibraryWork {
         ..add('s/$page')
         ..add('ocr/$page');
     }
-    for (final id in repo._entries.keys) {
+    for (final id in repo._notes.keys) {
       retained
         ..add('n/$id')
         ..add('c/$id');
@@ -138,7 +138,7 @@ class _IdleLibraryWork {
     if (!_initialized) {
       await prune();
       if (!active()) return true;
-      for (final note in repo._entries.values) {
+      for (final note in repo._entries) {
         for (final p in note.pageIds) {
           _schedule('page/${note.id}/$p');
         }
@@ -153,7 +153,7 @@ class _IdleLibraryWork {
       if (key.startsWith('page/')) {
         await blocks!.preparePagePack(key, shouldContinue: active);
       } else {
-        final note = repo._entries[key.substring(2)];
+        final note = repo.catalogEntry(key.substring(2));
         if (note == null) {
           if (_tasks[key] == ticket) _tasks.remove(key);
           return hasWork;
@@ -164,21 +164,8 @@ class _IdleLibraryWork {
             active() &&
             !await target.containsVersion(key, version) &&
             active()) {
-          Notebook? model = repo._notebooks[note.id];
-          if (model == null) {
-            final pages = <NotePage>[];
-            for (final id in note.pageIds) {
-              if (!active()) return true;
-              final page = await blocks!.readPageForMaintenance(
-                'page/${note.id}/$id',
-                shouldContinue: active,
-              );
-              if (!active()) return true;
-              if (page == null) throw const FormatException('已提交页面缺失');
-              pages.add(page);
-            }
-            model = Notebook.fromMetadata(note.toMetadata(), pages);
-          }
+          final model = await repo._borrowNotebook(note, active);
+          if (model == null || !active()) return true;
           final bytes = await prepareNotebookExportEntry(
             model,
             shouldContinue: active,
@@ -209,9 +196,12 @@ class _IdleLibraryWork {
     try {
       await repo._serialized(() async {
         if (!active()) return;
-        final keys = _legacyKeys ??= (await repo.store.keys())
-            .where((key) => key.startsWith('sync/'))
-            .toList();
+        final pages = blocks;
+        final keys = _legacyKeys ??= pages != null
+            ? await pages.legacySyncKeys()
+            : (await repo.store.keys())
+                  .where((key) => key.startsWith('sync/'))
+                  .toList();
         if (!active()) return;
         if (keys.isEmpty) {
           _legacyCleanupDone = true;
@@ -219,7 +209,6 @@ class _IdleLibraryWork {
         }
         final count = keys.length.clamp(0, _legacyCleanupBatchSize);
         final batch = keys.take(count).toSet();
-        final pages = blocks;
         if (pages == null) {
           await repo._commit({}, deletes: batch);
         } else {
@@ -235,18 +224,11 @@ class _IdleLibraryWork {
     }
   }
 
-  Future<Uint8List> exportBackup({
-    Future<Uint8List?> Function(String id)? readAsset,
-  }) async {
-    final target = cache;
-    Future<Uint8List> uncached() async =>
-        encodeArchiveAsync(await repo._snapshot(), backup: true);
-    if (readAsset == null && (target == null || repo._entries.isEmpty)) {
-      return uncached();
-    }
+  Future<Map<String, PreparedNotebookExportEntry>> _preparedNotes() async {
     final entries = <String, PreparedNotebookExportEntry>{};
-    for (final note in repo._entries.values) {
-      if (target == null) break;
+    final target = cache;
+    if (target == null) return entries;
+    for (final note in repo._entries) {
       final version = await _version(note);
       if (version == null) continue;
       final key = 'n/${note.id}';
@@ -259,44 +241,49 @@ class _IdleLibraryWork {
         final entry = await parsePreparedNotebookExportEntry(bytes);
         if (entry.id == note.id && entry.folderId == note.folderId) {
           entries[note.id] = entry;
-        } else {
-          await target.remove(key);
-          _schedule(key);
+          continue;
         }
       } on InvalidPreparedNotebookExportEntry {
-        await target.remove(key);
-        _schedule(key);
+        // A corrupt derived entry is the same cache miss as an outdated ID.
       }
+      await target.remove(key);
+      _schedule(key);
     }
-    if (entries.isEmpty && readAsset == null) return uncached();
-    final ordered = <PreparedNotebookExportEntry>[];
+    return entries;
+  }
+
+  Future<Uint8List> exportBackup({
+    Future<Uint8List?> Function(String id)? readAsset,
+  }) async {
+    final prepared = await _preparedNotes();
     final needed = settingsAssetIds(repo.settings);
-    for (final note in repo._entries.values) {
-      var entry = entries[note.id];
-      if (entry == null) {
-        final model = await repo._loadNotebook(note.id);
-        entry = await prepareLiveNotebookExportEntry(model);
+    final live = <Notebook>[];
+    for (final record in repo._notes.values) {
+      final entry = prepared[record.entry.id];
+      if (entry != null) {
+        needed.addAll(entry.assetIds);
+      } else {
+        final model = record.loaded ?? await repo._readNotebook(record);
+        live.add(model);
+        needed.addAll(notebookAssetIds(model));
       }
-      needed.addAll(entry.assetIds);
-      ordered.add(entry);
     }
-    final assets = <String, AssetRecord>{}, assetBytes = <String, Uint8List>{};
-    for (final id in needed) {
-      final metadata = repo._assets[id],
-          bytes = await (readAsset ?? repo.readAsset)(id);
-      if (metadata == null || bytes == null) {
-        throw const FormatException('备份引用的资源缺失');
-      }
-      assets[id] = metadata;
-      assetBytes[id] = bytes;
-    }
+    final originals = (await repo._archiveAssets(
+      needed,
+      readOriginal: readAsset,
+    ))!;
     await repo._validateRead();
+    for (final note in live) {
+      repo._notes[note.id]!.loaded = note;
+    }
     return assemblePreparedBackup(
-      notebooks: ordered,
+      notebooks: prepared.values.toList(),
+      live: live,
+      order: repo._notes.keys.toList(),
       folders: repo.folders,
       settings: repo.settings,
-      assets: assets,
-      assetBytes: assetBytes,
+      assets: originals.assets,
+      assetBytes: originals.bytes,
       recent: repo.recent,
     );
   }

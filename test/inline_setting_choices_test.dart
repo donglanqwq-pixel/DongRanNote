@@ -1,10 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/core/interaction.dart';
@@ -15,28 +9,36 @@ import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/setting_choice.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as base;
+import 'package:lightweight_notes/ui/settings_screen.dart' as base;
 import 'package:lightweight_notes/ui/tool_properties.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
-Future<void> capture(WidgetTester tester, GlobalKey key, String name) =>
-    tester.runAsync(() async {
-      final boundary =
-          key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-      final frame = await boundary.toImage();
-      final bytes = await frame.toByteData(format: ui.ImageByteFormat.png);
-      frame.dispose();
-      final jpg = image.encodeJpg(
-        image.decodePng(bytes!.buffer.asUint8List())!,
-        quality: 85,
-      );
-      final file = File(
-        'artifacts/reports/verification/frontend-toolbar-round/settings/$name.jpg',
-      );
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(jpg);
-    });
+Future<void> capture(
+  WidgetTester tester,
+  GlobalKey key,
+  String name,
+) => tester.runAsync(
+  () => saveTestFrame(
+    key,
+    'artifacts/reports/verification/frontend-toolbar-round/settings/$name.jpg',
+    jpegQuality: 85,
+  ),
+);
+
+Future<void> selectChoice(WidgetTester tester, String label) async {
+  final option = find.descendant(
+    of: find.byKey(const ValueKey('card-menu-items')),
+    matching: find.text(label),
+  );
+  await tester.ensureVisible(option);
+  await tester.pumpAndSettle();
+  expect(option.hitTestable(), findsOneWidget);
+  await tester.tap(option);
+  await tester.pumpAndSettle();
+}
 
 Finder choice(String label) => find.byWidgetPredicate(
   (widget) => widget is SettingChoice && widget.label == label,
@@ -66,24 +68,13 @@ void checkRow(WidgetTester tester, String label) {
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts();
   });
 
   testWidgets(
     'long press assignments persist without switching the active tool',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 850);
-      tester.view.devicePixelRatio = 1;
-      tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.useView(const Size(390, 850), textScale: 1.6);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': 'dark', 'toolbarDock': 'top'});
       await repo.createNotebook('长按同行');
@@ -111,13 +102,11 @@ void main() {
       await capture(tester, boundary, 'long-press-dark-390-1.6');
       await tester.tap(find.byTooltip('Pencil / 鼠标'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('移动').last);
-      await tester.pumpAndSettle();
+      await selectChoice(tester, '移动');
       expect(repo.settings['pencilTool'], 'move');
       await tester.tap(find.byTooltip('单指工具'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('禁用单指').last);
-      await tester.pumpAndSettle();
+      await selectChoice(tester, '禁用单指');
       expect(repo.settings['fingerTool'], 'disabled');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -131,16 +120,11 @@ void main() {
       final (width, scale) = scenario;
       final suffix = '${dark ? "dark" : "light"}-${width.toInt()}-$scale';
       void configure(WidgetTester tester) {
-        tester.view.physicalSize = Size(width, 850);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.platformDispatcher.textScaleFactorTestValue = scale;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        addTearDown(tester.view.resetPadding);
-        addTearDown(tester.view.resetViewPadding);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          Size(width, 850),
+          safeArea: const FakeViewPadding(top: 24, bottom: 20),
+          textScale: scale,
+        );
       }
 
       for (final drawer in [false, true]) {
@@ -202,6 +186,15 @@ void main() {
             await tester.pumpAndSettle();
             checkRow(tester, label);
           }
+          if (drawer && width >= 600) {
+            // The temporary tablet back button contributes its own glass.
+            final back = find.byKey(const ValueKey('tablet-entry-back'));
+            expect(back, findsOneWidget);
+            expect(find.byType(BackdropFilter), findsNWidgets(3));
+            await tester.pump(const Duration(seconds: 15));
+            await tester.pumpAndSettle();
+            expect(back, findsNothing);
+          }
           await capture(tester, boundary, '$prefix-appearance');
           await tester.tap(find.byTooltip('外观'));
           await tester.pumpAndSettle();
@@ -209,13 +202,9 @@ void main() {
             find.byType(BackdropFilter),
             drawer ? findsNWidgets(3) : findsOneWidget,
           );
-          expect(
-            find.byKey(const ValueKey('card-menu-items')),
-            findsOneWidget,
-          );
+          expect(find.byKey(const ValueKey('card-menu-items')), findsOneWidget);
           await capture(tester, boundary, '$prefix-appearance-menu');
-          await tester.tap(find.text('跟随系统').last);
-          await tester.pumpAndSettle();
+          await selectChoice(tester, '跟随系统');
           expect(repo.settings['theme'], 'system');
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox());
@@ -265,8 +254,7 @@ void main() {
         await tester.tap(find.byTooltip('单指工具'));
         await tester.pumpAndSettle();
         await capture(tester, boundary, 'properties-$suffix-menu');
-        await tester.tap(find.text('书写笔'));
-        await tester.pumpAndSettle();
+        await selectChoice(tester, '书写笔');
         expect(changes, [
           {'fingerTool': 'pen'},
         ]);

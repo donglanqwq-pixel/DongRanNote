@@ -10,69 +10,59 @@ class NotebookAutosave {
   static const operationLimit = 64;
   final Future<void> Function(Notebook) save;
   final void Function(Object?) onErrorChanged;
-  Notebook? _pending;
+  ({Notebook note, Future<Notebook> Function()? prepare})? _pending;
   Future<void>? _running;
   Timer? _timer;
   int _operations = 0;
-  bool _due = false;
-  Object? _error;
-  StackTrace? _errorStack;
+  (Object, StackTrace)? _failure;
+
+  Object? get error => _failure?.$1;
 
   bool get hasPendingChanges =>
-      _running != null || _pending != null || _error != null;
+      _running != null || _pending != null || _failure != null;
 
-  void schedule(Notebook note) {
-    _pending = note;
+  void schedule(Notebook note, {Future<Notebook> Function()? prepare}) {
+    _pending = (note: note, prepare: prepare);
     _operations++;
-    if (_operations == operationLimit) {
-      _timer?.cancel();
+    if (_operations == 1) {
+      _timer = Timer(maxDirtyAge, _checkpoint);
+    } else if (_operations == operationLimit) {
       // Never start storage encoding inside the stroke commit callback.
+      _timer?.cancel();
       _timer = Timer(Duration.zero, _checkpoint);
-    } else {
-      _timer ??= Timer(maxDirtyAge, _checkpoint);
     }
   }
 
   void _checkpoint() {
     _timer?.cancel();
     _timer = null;
-    if (_running != null) {
-      _due = true;
-      return;
-    }
-    final note = _pending;
-    if (note == null) return;
-    _operations = 0;
+    _running ??= _write().whenComplete(() {
+      _running = null;
+      // Only a checkpoint which fell due during the write may run now.
+      // A fresh edit with its own deadline stays pending.
+      if (_pending != null && _timer == null) _checkpoint();
+    });
+  }
+
+  void _clearPending() {
     _pending = null;
-    _due = false;
-    final completed = Completer<void>();
-    _running = completed.future;
-    unawaited(() async {
-      try {
-        await save(note);
-        _error = null;
-        _errorStack = null;
-        // Re-admitting the exact immutable snapshot during its write does not
-        // create another revision. Coalesce only after success so a failed
-        // attempt still leaves that pending snapshot available for retry.
-        if (identical(_pending, note)) {
-          _pending = null;
-          _operations = 0;
-          _due = false;
-          _timer?.cancel();
-          _timer = null;
-        }
-        onErrorChanged(null);
-      } catch (error, stack) {
-        _error = error;
-        _errorStack = stack;
-        onErrorChanged(error);
-      } finally {
-        _running = null;
-        if (_due && _pending != null) _checkpoint();
-        completed.complete();
-      }
-    }());
+    _operations = 0;
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  Future<void> _write() async {
+    final (:note, :prepare) = _pending!;
+    _clearPending();
+    try {
+      await save(prepare == null ? note : await prepare());
+      _failure = null;
+      // Only a successful write can subsume the identical immutable state.
+      if (identical(_pending?.note, note)) _clearPending();
+    } catch (error, stack) {
+      _failure = (error, stack);
+    }
+    onErrorChanged(error);
   }
 
   /// Force every admitted edit to storage; errors are reported to the editor.
@@ -86,8 +76,8 @@ class NotebookAutosave {
 
   Future<void> flush() async {
     await settle();
-    if (_error case final error?) {
-      Error.throwWithStackTrace(error, _errorStack!);
+    if (_failure case final failure?) {
+      Error.throwWithStackTrace(failure.$1, failure.$2);
     }
   }
 }

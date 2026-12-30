@@ -1,9 +1,9 @@
-import 'dart:io';
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -16,9 +16,7 @@ void main() {
   testFlutterDragWidgets(
     'touch moves folders and the complete mixed selection together',
     (tester) async {
-      tester.view.physicalSize = const Size(1180, 820);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1180, 820));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final a = await repo.createFolder('A');
       final b = await repo.createFolder('B');
@@ -124,9 +122,7 @@ void main() {
   testFlutterDragWidgets(
     'drag reuses painted paper pixels at .2 and .8 without building another thumbnail',
     (tester) async {
-      tester.view.physicalSize = const Size(1400, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1400, 1000));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('Snapshot source');
       final pixels = img.Image(width: 16, height: 24);
@@ -223,26 +219,12 @@ void main() {
         }
         if (fraction == .8) {
           await tester.runAsync(() async {
-            final shot =
-                await (boundary.currentContext!.findRenderObject()!
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = await shot.toByteData(
-              format: ui.ImageByteFormat.rawRgba,
-            );
-            final raster = img.Image.fromBytes(
-              width: shot.width,
-              height: shot.height,
-              bytes: bytes!.buffer,
-              numChannels: 4,
-              order: img.ChannelOrder.rgba,
-            );
-            final file = File(
+            await saveTestFrame(
+              boundary,
               'artifacts/reports/verification/web-native-note-drag/flutter-fallback-drag.jpg',
+              jpegQuality: 72,
+              rawRgba: true,
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(img.encodeJpg(raster, quality: 72));
-            shot.dispose();
           });
         }
         await mouse.cancel();
@@ -272,9 +254,7 @@ void main() {
   testFlutterDragWidgets(
     'removing a dragged source cancels its avatar without a late folder move',
     (tester) async {
-      tester.view.physicalSize = const Size(1400, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1400, 1000));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final folder = await repo.createFolder('Target');
       final note = await repo.createNotebook('Removed source');

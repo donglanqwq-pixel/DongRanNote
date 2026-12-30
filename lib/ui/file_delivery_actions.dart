@@ -37,6 +37,7 @@ class FileDeliveryActions extends StatefulWidget {
     this.onDelivered,
     this.shareClient,
     this.iconsOnly = false,
+    this.prepareOnDeviceSelection = false,
     this.onCopy,
     this.onSubmitted,
     this.onShareHandoff,
@@ -47,6 +48,7 @@ class FileDeliveryActions extends StatefulWidget {
   final void Function(bool share)? onDelivered;
   final SharePlus? shareClient;
   final bool iconsOnly;
+  final bool prepareOnDeviceSelection;
   final Future<void> Function()? onCopy;
 
   /// The SDK has durably accepted the original request, not delivered it yet.
@@ -166,6 +168,7 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
         builder: (_) => NoteFileSendDialog(
           controller: controller,
           prepare: () => widget.prepare(true),
+          prepareOnSelection: widget.prepareOnDeviceSelection,
           sourceIsActive: sourceIsActive,
           closeOnSubmitted: widget.onSubmitted != null,
         ),

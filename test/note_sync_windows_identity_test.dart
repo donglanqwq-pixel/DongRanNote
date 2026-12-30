@@ -209,7 +209,7 @@ Map<String, bool> _exercise(
         options: (certificate) => options(certificate),
         engineOwnerScope: scope?.id,
       );
-    } on GlobalSendNativeException {
+    } on NoteSyncKeyAbsent {
       missingRejected = true;
     }
     return {

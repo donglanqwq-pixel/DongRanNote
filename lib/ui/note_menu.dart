@@ -14,7 +14,6 @@ import 'card_menu.dart';
 import 'menu_motion.dart';
 
 const noteCommandMenuMinWidth = 172.0;
-const noteMenuHighlightColor = Color(0x14ffffff);
 const noteDestructiveColor = Color(0xffff8a90);
 const noteDestructiveLightColor = Color(0xff3d0010);
 const noteDestructiveTextStyle = TextStyle(color: noteDestructiveColor);
@@ -26,6 +25,20 @@ Color noteDestructiveColorFor(BuildContext context) =>
 
 TextStyle noteDestructiveTextStyleFor(BuildContext context) =>
     TextStyle(color: noteDestructiveColorFor(context));
+
+/// Keep the destructive style on both the command and its icon row.
+extension NoteCommandItems on BuildContext {
+  PopupMenuItem<String> menuAction(
+    String value,
+    IconData icon,
+    String label, {
+    bool destructive = false,
+  }) => PopupMenuItem(
+    value: value,
+    textStyle: destructive ? noteDestructiveTextStyle : null,
+    child: noteMenuRow(this, icon, label, destructive: destructive),
+  );
+}
 
 Widget noteMenuRow(
   BuildContext context,
@@ -139,7 +152,17 @@ class _CommandMenuBox extends RenderProxyBox {
   bool singleEntry;
 }
 
-/// Opens the existing glass command menu from a non-button source.
+/// Resolve the selection against the entries actually shown, even if the
+/// source rebuilt while the menu was open.
+PopupMenuItem<T>? selectedMenuItem<T>(
+  List<PopupMenuEntry<T>> entries,
+  int? index,
+) {
+  if (index == null || index < 0 || index >= entries.length) return null;
+  final entry = entries[index];
+  return entry is PopupMenuItem<T> && entry.enabled ? entry : null;
+}
+
 Future<T?> showNoteCommandMenu<T>({
   required BuildContext context,
   required Rect anchor,
@@ -149,13 +172,46 @@ Future<T?> showNoteCommandMenu<T>({
   bool anchorIsRegion = false,
   NoteCardMenuAnchorState? card,
 }) async {
+  final item = await _pickCommand(
+    context: context,
+    entries: entries,
+    label: label,
+    anchor: anchor,
+    alignToEnd: alignToEnd,
+    anchorIsRegion: anchorIsRegion,
+    card: card,
+  );
+  item?.onTap?.call();
+  return item?.value;
+}
+
+Future<PopupMenuItem<T>?> _pickCommand<T>({
+  required BuildContext context,
+  required Rect anchor,
+  required List<PopupMenuEntry<T>> entries,
+  required String? label,
+  bool alignToEnd = false,
+  bool anchorIsRegion = false,
+  NoteCardMenuAnchorState? card,
+  Rect? toolbar,
+  Axis axis = Axis.horizontal,
+  bool isChoice = false,
+  T? currentValue,
+}) async {
   final origin = ModalRoute.of(context);
   if (entries.isEmpty || (origin != null && !origin.isCurrent)) return null;
   final index = card != null
-      ? await card.openMenu<T>(entries: entries, label: label)
+      ? await card.openMenu<T>(
+          entries: entries,
+          label: label ?? '操作',
+          isChoice: isChoice,
+          currentValue: currentValue,
+        )
       : await showToolbarCommand<int>(
           context: context,
           anchor: anchor,
+          toolbar: toolbar,
+          axis: axis,
           alignToEnd: alignToEnd,
           anchorIsRegion: anchorIsRegion,
           semanticLabel: label,
@@ -164,22 +220,18 @@ Future<T?> showNoteCommandMenu<T>({
               minWidth: noteCommandMenuMinWidth,
               maxWidth: 320,
             ),
-            child: _NoteMenuEntries<T>(entries: entries, onSelected: select),
+            child: _NoteMenuEntries<T>(
+              entries: entries,
+              onSelected: select,
+              isChoice: isChoice,
+              currentValue: currentValue,
+            ),
           ),
         );
-  if (!context.mounted ||
-      (card != null && origin != null && !origin.isCurrent) ||
-      index == null ||
-      index < 0 ||
-      index >= entries.length) {
+  if (!context.mounted || (card != null && origin?.isCurrent == false)) {
     return null;
   }
-  final entry = entries[index];
-  if (entry is! PopupMenuItem<T> || !entry.enabled) {
-    return null;
-  }
-  entry.onTap?.call();
-  return entry.value;
+  return selectedMenuItem(entries, index);
 }
 
 /// The same anchored glass command menu on every platform.
@@ -256,44 +308,21 @@ class _NoteMenuButtonState<T> extends State<NoteMenuButton<T>> {
         box.getTransformTo(null),
         Offset.zero & box.size,
       );
-      final index = card != null
-          ? await card.openMenu<T>(
-              entries: entries,
-              label: widget.tooltip ?? '操作',
-              isChoice: widget.isChoice,
-              currentValue: widget.currentValue,
-            )
-          : await showToolbarCommand<int>(
-              context: context,
-              anchor: anchor,
-              toolbar: widget.toolbarBounds?.call(),
-              axis: widget.axis,
-              alignToEnd: widget.alignToEnd,
-              semanticLabel: widget.tooltip,
-              builder: (context, select) => ConstrainedBox(
-                constraints: const BoxConstraints(
-                  minWidth: noteCommandMenuMinWidth,
-                  maxWidth: 320,
-                ),
-                child: _NoteMenuEntries<T>(
-                  entries: entries,
-                  onSelected: select,
-                  isChoice: widget.isChoice,
-                  currentValue: widget.currentValue,
-                ),
-              ),
-            );
-      if (!mounted ||
-          (card != null && origin != null && !origin.isCurrent) ||
-          index == null ||
-          index < 0 ||
-          index >= entries.length) {
-        return;
-      }
-      final entry = entries[index];
-      if (entry is PopupMenuItem<T> && entry.enabled && entry.value != null) {
-        entry.onTap?.call();
-        widget.onSelected?.call(entry.value as T);
+      final item = await _pickCommand<T>(
+        context: context,
+        entries: entries,
+        anchor: anchor,
+        label: widget.tooltip,
+        card: card,
+        toolbar: card == null ? widget.toolbarBounds?.call() : null,
+        axis: widget.axis,
+        alignToEnd: widget.alignToEnd,
+        isChoice: widget.isChoice,
+        currentValue: widget.currentValue,
+      );
+      if (item != null && item.value != null && mounted) {
+        item.onTap?.call();
+        widget.onSelected?.call(item.value as T);
       }
     } finally {
       _opening = false;
@@ -907,9 +936,6 @@ class NoteGlassSurface extends StatelessWidget {
   static Color secondaryForegroundOf(BuildContext context) =>
       foregroundOf(context).withValues(alpha: .95);
 
-  static Color highlightOf(BuildContext context) =>
-      foregroundOf(context).withValues(alpha: .08);
-
   static Color accentOf(BuildContext context) =>
       Theme.of(context).extension<NoteAccentTheme>()?.accent ??
       const Color(0xff3b82f6);
@@ -964,9 +990,6 @@ class NoteGlassSurface extends StatelessWidget {
       Theme.of(context).brightness == Brightness.dark
       ? const Color(0x2effffff)
       : const Color(0x22171b23);
-
-  static Color connectionOutlineOf(BuildContext context) =>
-      const Color(0xff3b82f6);
 
   @override
   Widget build(BuildContext context) {

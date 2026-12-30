@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -12,9 +13,7 @@ void main() {
     testWidgets('iOS new folder uses native text result: $answer', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(1180, 820);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1180, 820));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final original = await repo.createNotebook('保留的笔记');
       var calls = 0;
@@ -49,9 +48,7 @@ void main() {
   testWidgets(
     'iOS folder storage failure preserves existing notes and reports error',
     (tester) async {
-      tester.view.physicalSize = const Size(1180, 820);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1180, 820));
       final store = MemoryKeyValueStore();
       final repo = await LibraryRepository.open(store: store);
       final original = await repo.createNotebook('保留的笔记');

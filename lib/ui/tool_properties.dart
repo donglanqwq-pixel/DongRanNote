@@ -6,7 +6,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../core/interaction.dart';
 import 'note_color_controls.dart' show NoteColorSlider;
 import 'note_menu.dart' show NoteGlassSurface;
-import 'settings_base.dart' show toolLabels;
+import 'settings_screen.dart' show toolLabels;
 import 'setting_choice.dart';
 import 'library_controls.dart';
 

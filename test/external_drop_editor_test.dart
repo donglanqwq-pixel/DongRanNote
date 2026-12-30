@@ -7,7 +7,7 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart'
-    show LogicalKeyboardKey, Uint8List, FontLoader;
+    show LogicalKeyboardKey, Uint8List;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -22,9 +22,7 @@ import 'support/font_fixtures.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    await (FontLoader(
-      'sans-serif',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
+    await loadTestFonts([FixtureFont.genericSans]);
   });
   test(
     'image and Markdown storage format failures retain their original error',

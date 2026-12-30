@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -66,9 +67,7 @@ void main() {
   testWidgets('pop guard changes retain the unchanged canvas and can reset', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(390, 844));
     final repository = await LibraryRepository.open(
       store: MemoryKeyValueStore(),
     );

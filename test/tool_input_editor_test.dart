@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/interaction.dart';
@@ -12,10 +13,7 @@ void main() {
     Size size, {
     MemoryKeyValueStore? store,
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(size);
     final repo = await LibraryRepository.open(
       store: store ?? MemoryKeyValueStore(),
     );

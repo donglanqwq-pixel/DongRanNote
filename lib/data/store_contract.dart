@@ -65,8 +65,3 @@ abstract interface class StorePrivateDirectory {
 abstract interface class StoreMaintenance {
   Future<int> compact();
 }
-
-/// Capability required by opt-in chunk storage: reads belong to one immutable
-/// generation; commits atomically compare that generation, publish the whole
-/// batch, and advance the instance. A stale writer must throw StoreConflictException.
-abstract interface class SnapshotKeyValueStore implements KeyValueStore {}

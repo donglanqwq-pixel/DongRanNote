@@ -265,10 +265,15 @@ void main() {
   test(
     'physical catalog format guards reject unknown versions without writes',
     () async {
-      for (final version in [2, 1001, 2001, 3002]) {
+      for (final version in [2, 1001, 1002, 2001, 3002]) {
         final raw = _ObservedStore();
         raw.records['catalog'] = encodeJson({'version': version});
         await expectLater(PageBlockStore.open(raw), throwsFormatException);
+        await expectLater(
+          LibraryRepository.open(store: raw),
+          throwsFormatException,
+        );
+        expect(decodeJsonMap(raw.records['catalog']!)['version'], version);
         expect(raw.commitCount, 0);
       }
     },
@@ -290,7 +295,16 @@ void main() {
     final staleStore = await PageBlockStore.open(await backend());
     final stale = await LibraryRepository.open(store: staleStore);
     final mixed = await PageBlockStore.open(await backend());
+    await first.rememberNotebookPage('n', 'q');
+    await first.saveNotebookTextDrafts('n', {'text': 'keep'});
+    expect((first.store as PageBlockStore).changedPageKeys, isEmpty);
+    await mixed.validateRead();
     await first.saveNotebook(first.notebook('n')!.copyWith(title: '新根'));
+    await expectLater(
+      stale.saveNotebookTextDrafts('n', {'text': 'stale'}),
+      throwsA(isA<StoreConflictException>()),
+    );
+    expect(await first.readNotebookTextDrafts('n'), {'text': 'keep'});
     await expectLater(
       stale.saveNotebook(stale.notebook('n')!.copyWith(title: '旧实例')),
       throwsA(isA<StoreConflictException>()),

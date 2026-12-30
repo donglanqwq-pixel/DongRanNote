@@ -1,11 +1,8 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -22,22 +19,10 @@ void main() {
       testWidgets('list panels ${brightness.name} $width large text', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        await tester.runAsync(() async {
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-        });
+        tester.useView(Size(width, 900));
+        await tester.runAsync(
+          () => loadTestFonts([FixtureFont.lucide, FixtureFont.sans]),
+        );
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final note = Notebook(
           id: 'panels',
@@ -94,19 +79,10 @@ void main() {
           expect(rect.bottom, lessThanOrEqualTo(880));
           expect(tester.takeException(), isNull);
           await tester.runAsync(() async {
-            final image =
-                await (key.currentContext!.findRenderObject()!
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            );
-            final file = File(
+            await saveTestFrame(
+              key,
               'artifacts/reports/verification/list-panels/$name-${brightness.name}-$width.png',
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(bytes!.buffer.asUint8List());
-            image.dispose();
           });
         }
 

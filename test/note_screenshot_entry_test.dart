@@ -15,6 +15,7 @@ import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/note_screenshot.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 const _title = '截图入口真实笔记';
@@ -24,9 +25,7 @@ Future<LibraryRepository> _openApp(
   WidgetTester tester, {
   Size logicalSize = const Size(1100, 850),
 }) async {
-  tester.view.devicePixelRatio = 1.5;
-  tester.view.physicalSize = logicalSize * 1.5;
-  addTearDown(tester.view.reset);
+  tester.useView(logicalSize * 1.5, pixelRatio: 1.5);
   final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
   await repo.saveSettings({'theme': 'light'});
   final note = await repo.createNotebook(_title);
@@ -170,10 +169,7 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     final font = await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
     await (FontLoader('sans-serif')..addFont(Future.value(font))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
 
   testWidgets('screenshot lives only in the editor second toolbar row', (

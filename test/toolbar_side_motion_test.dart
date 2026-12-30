@@ -1,12 +1,8 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
@@ -17,18 +13,8 @@ void main() {
     testWidgets(
       'left-right side switching keeps grip and settles measured property layout width=$width',
       (tester) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          for (final f in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(f.key)..addFont(loadFontFixture(f.value))).load();
-          }
-        });
+        tester.useView(Size(width, 844));
+        await tester.runAsync(loadTestFonts);
         final pen = GlobalKey(), boundary = GlobalKey();
         final saved = <ToolbarPlacement>[];
         await tester.pumpWidget(
@@ -98,21 +84,11 @@ void main() {
         }
 
         Future<void> capture(String frame) => tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/library-reference/toolbar-side/vertical-$width-$frame.jpg',
+            jpegQuality: 82,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            img.encodeJpg(img.decodePng(bytes)!, quality: 82),
-          );
-          image.dispose();
         });
         final point = Offset(width - 160, 250);
         final drag = await tester.startGesture(tester.getCenter(grip));
@@ -147,20 +123,8 @@ void main() {
     testWidgets('row changes side without jumping grip width=$width', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(width, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      tester.useView(Size(width, 844));
+      await tester.runAsync(loadTestFonts);
       final boundary = GlobalKey(), pen = GlobalKey();
       final saved = <ToolbarPlacement>[];
       var presses = 0;
@@ -234,18 +198,11 @@ void main() {
       final main = find.byKey(const ValueKey('toolbar-actions'));
       final panel = find.byKey(const ValueKey('toolbar-property-bar'));
       Future<void> capture(String phase) => tester.runAsync(() async {
-        final image =
-            await (boundary.currentContext!.findRenderObject()
-                    as RenderRepaintBoundary)
-                .toImage();
-        final data = (await image.toByteData(format: ui.ImageByteFormat.png))!;
-        final decoded = img.decodePng(data.buffer.asUint8List())!;
-        final file = File(
+        await saveTestFrame(
+          boundary,
           'artifacts/reports/verification/library-reference/toolbar-side/$width-$phase.jpg',
+          jpegQuality: 82,
         );
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(img.encodeJpg(decoded, quality: 82));
-        image.dispose();
       });
       expect(
         tester.getCenter(secondary).dy,

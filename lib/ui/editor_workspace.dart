@@ -1,5 +1,274 @@
 part of 'editor_screen.dart';
 
+/// Platform subscriptions, toolbar state and input quiet time belong to a
+/// window. A second document brings its own canvas, not a second drop target.
+class _EditorWindow with WidgetsBindingObserver {
+  _EditorWindow(
+    LibraryRepository repo, {
+    required this.current,
+    required this.editors,
+    required this.viewId,
+    required VoidCallback onCapabilities,
+  }) {
+    draft = PreferenceDraft(
+      repo.saveSettings,
+      onSettled: () {
+        if (draft.failed) current()?._reportToolFailure();
+      },
+    );
+    if (repo.settings['currentBrush'] case final Map saved) {
+      try {
+        brush = BrushPreset.fromJson(Map<String, dynamic>.from(saved));
+      } catch (_) {
+        // A malformed saved preset does not prevent opening a note.
+      }
+    }
+    recentColors = (repo.settings['recentBrushColors'] as List? ?? [])
+        .whereType<int>()
+        .toSet()
+        .take(8)
+        .toList();
+    eraser = TemporaryEraserController(
+      initialTool: InputTool.values.firstWhere(
+        (tool) =>
+            tool.name == repo.settings['pencilTool'] &&
+            tool != InputTool.disabled,
+        orElse: () => InputTool.pen,
+      ),
+    );
+    eraser.onDoubleTapSwitch = (tool) => current()?._showPencilToolSwitch(tool);
+    eraser.addListener(_pencilToolChanged);
+    _removeCloseGuard = appCloseGuards.add(
+      save,
+      hasPendingChanges: () =>
+          draft.hasPending || editors().any((pane) => pane._hasPendingChanges),
+    );
+    WidgetsBinding.instance.addObserver(this);
+    final previous = pencil.capabilities;
+    pencil.initialize().then((capabilities) {
+      if (!_samePencilCapabilities(previous, capabilities)) onCapabilities();
+    });
+    _doubleTap = pencil.doubleTaps.listen((_) => current()?._doubleTap());
+    _drops = ExternalDropReceiver(
+      viewId: viewId,
+      pdf: true,
+      accept: (point) => current()?._acceptDrop(point) ?? false,
+      onBegin: (point) => current()?._beginDrop(point) ?? false,
+      onDrop: (values, rejected) async {
+        await current()?._receiveDrop(values, rejected);
+      },
+      onError: (message) {
+        final pane = current();
+        if (pane != null && pane.mounted) showNotice(pane.context, message);
+      },
+    );
+    _selectionDrag = BrowserNoteDragImplementation(
+      sourceAt: (point) => current()?._browserSelectionDragAt(point),
+      targetAt: (id, point, commit) {
+        final source = drag;
+        return source != null &&
+            source.id == id &&
+            source.pane == current() &&
+            source.pane._placeDraggedSelection(
+              id,
+              source.origin,
+              point,
+              commit,
+            );
+      },
+      onEnd: () => drag = null,
+    );
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_pointer);
+    HardwareKeyboard.instance.addHandler(_key);
+    FocusManager.instance.addEarlyKeyEventHandler(_escape);
+    FocusManager.instance.addLateKeyEventHandler(_unfocusedKey);
+  }
+
+  late final VoidCallback _removeCloseGuard;
+  Future<void>? _saving;
+  final canLeave = ValueNotifier(false);
+  final closing = ValueNotifier(false);
+
+  // One route, one back handler, even while a second pane is entering.
+  Widget guard(Widget body) => ValueListenableBuilder<bool>(
+    valueListenable: canLeave,
+    child: body,
+    builder: (_, approved, child) => PopScope(
+      canPop: approved,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop || closing.value) return;
+        final pane = current();
+        if (pane != null &&
+            !pane._settingsBusy &&
+            !pane.busy &&
+            !pane._dismissEditorPanel()) {
+          unawaited(pane.leave());
+        }
+      },
+      child: child!,
+    ),
+  );
+
+  Future<bool> close(
+    Future<void> Function() action,
+    ValueChanged<Object> onError,
+  ) async {
+    if (closing.value) return false;
+    closing.value = true;
+    try {
+      await action();
+      return true;
+    } catch (error) {
+      if (current()?.mounted == true) onError(error);
+      return false;
+    } finally {
+      if (current()?.mounted == true) closing.value = false;
+    }
+  }
+
+  AppLifecycleState lifecycleState = AppLifecycleState.resumed;
+  final settingsVisibility = ValueNotifier(false);
+  bool toolbarVisible = true, toolsOpening = false, utilityVisible = false;
+  bool pagesVisible = false;
+  late final TemporaryEraserController eraser;
+
+  void _pencilToolChanged() {
+    final pane = current();
+    if (pane != null && pane.mounted) pane._toolsChanged();
+  }
+
+  ToolbarPopoverSession? commandSession;
+  int commandGeneration = 0;
+  InputTool? propertyTool;
+  Completer<bool>? propertyExit;
+  BrushPreset? propertyInitialBrush;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    lifecycleState = state;
+    if (state != AppLifecycleState.resumed) held.clear();
+    for (final pane in editors().toList()) {
+      pane._lifecycleChanged(state);
+    }
+  }
+
+  Future<void> save() =>
+      _saving ??= _saveEditors().whenComplete(() => _saving = null);
+
+  Future<void> _saveEditors() async {
+    final panes = editors().toList();
+    for (final pane in panes) {
+      await pane._saveForClose();
+    }
+    // Optional position writes must not queue ahead of the other document.
+    for (final pane in panes) {
+      if (pane.mounted) pane._rememberPosition();
+    }
+  }
+
+  final int viewId;
+  final _EditorScreenState? Function() current;
+  final Iterable<_EditorScreenState> Function() editors;
+  final pencil = PencilBridge();
+  final nativeFiles = NativeFiles();
+  final geometry = FloatingToolbarGeometry();
+  final scroll = ScrollController();
+  final toolbarKey = GlobalKey();
+  final brushAnchor = GlobalKey();
+  final commandAnchors = <String, GlobalKey>{};
+  final toolAnchors = {
+    for (final tool in [
+      InputTool.pen,
+      InputTool.eraser,
+      InputTool.lasso,
+      InputTool.move,
+    ])
+      tool: GlobalKey(),
+  };
+  late final ExternalDropReceiver _drops;
+  late final BrowserNoteDragImplementation _selectionDrag;
+  late final StreamSubscription<void> _doubleTap;
+  ({_EditorScreenState pane, String id, Offset origin})? drag;
+  final held = <int>{};
+  final _clock = GestureBinding.instance.samplingClock.stopwatch()..start();
+  Duration _lastInput = Duration.zero;
+  int inputGeneration = 0;
+  bool get quiet =>
+      _clock.elapsed - _lastInput >= const Duration(milliseconds: 400);
+
+  void _activity() {
+    inputGeneration++;
+    _lastInput = _clock.elapsed;
+  }
+
+  void _pointer(PointerEvent event) {
+    if (event.viewId != viewId) return;
+    switch (event) {
+      case PointerDownEvent():
+        held.add(event.pointer);
+        for (final pane in editors()) {
+          pane._panelWarmup?.cancel();
+          pane._panelWarmup = null;
+        }
+      case PointerUpEvent() || PointerCancelEvent() || PointerRemovedEvent():
+        if (!held.remove(event.pointer)) return;
+        if (held.isEmpty) {
+          for (final pane in editors()) {
+            pane._schedulePanelWarmup();
+            if (pane._positionPending) pane._schedulePositionSave();
+          }
+        }
+      case PointerMoveEvent():
+        if (!held.contains(event.pointer)) return;
+      default:
+        return;
+    }
+    _activity();
+  }
+
+  bool _key(KeyEvent event) {
+    if (current()?._activeWindow == true) _activity();
+    return false;
+  }
+
+  KeyEventResult _escape(KeyEvent event) =>
+      current()?._escape(event) ?? KeyEventResult.ignored;
+  KeyEventResult _unfocusedKey(KeyEvent event) =>
+      current()?._unfocusedKey(event) ?? KeyEventResult.ignored;
+
+  void dispose() {
+    _removeCloseGuard();
+    canLeave.dispose();
+    closing.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    settingsVisibility.dispose();
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(_pointer);
+    HardwareKeyboard.instance.removeHandler(_key);
+    FocusManager.instance.removeEarlyKeyEventHandler(_escape);
+    FocusManager.instance.removeLateKeyEventHandler(_unfocusedKey);
+    _doubleTap.cancel();
+    _drops.dispose();
+    _selectionDrag.dispose();
+    nativeFiles.dispose();
+    eraser.dispose();
+    pencil.dispose();
+    scroll.dispose();
+    geometry.dispose();
+  }
+
+  late final PreferenceDraft draft;
+  BrushPreset brush = const BrushPreset();
+  late List<int> recentColors;
+
+  void rememberColor() {
+    recentColors = [
+      brush.color,
+      ...recentColors.where((color) => color != brush.color).take(7),
+    ];
+    draft.edit({'recentBrushColors': recentColors});
+  }
+}
+
 /// Owns window-wide controls. Each keyed editor keeps its own document,
 /// input transactions, viewport, local update guard and autosave for its lifetime.
 class EditorWorkspace extends StatefulWidget {
@@ -13,6 +282,20 @@ class EditorWorkspace extends StatefulWidget {
 
   @override
   State<EditorWorkspace> createState() => _EditorWorkspaceState();
+}
+
+/// One split calculation places both documents and the divider. Only these
+/// three surfaces depend on the animation, not the editor controls.
+class _PaneLayout extends InheritedWidget {
+  const _PaneLayout(this.areas, this.divider, {required super.child});
+  final Map<String, Rect> areas;
+  final Widget divider;
+
+  static _PaneLayout of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_PaneLayout>()!;
+
+  @override
+  bool updateShouldNotify(_PaneLayout oldWidget) => true;
 }
 
 class _EditorWorkspaceState extends State<EditorWorkspace>
@@ -30,7 +313,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
         transition.isAnimating ||
         !swap.isCompleted ||
         _closing ||
-        editors.any((e) => e.busy || e.coordinator.hasActiveTransaction)) {
+        editors.any((e) => e.busy || e._inputInFlight)) {
       return;
     }
     try {
@@ -45,7 +328,6 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   }
 
   final switchKey = GlobalKey();
-  final scroll = ScrollController();
   late final transition = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 220),
@@ -93,59 +375,71 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
         (e) =>
             e.busy ||
             e._settingsBusy ||
-            e._leaving ||
             e.editor.hasTransaction ||
-            e.coordinator.hasActiveTransaction ||
+            e._inputInFlight ||
             e.coordinator.fingerState != FingerState.idle,
       );
 
-  // Clamp the visible geometry, not the stored preference: rotation and a
-  // temporarily narrow window must not discard the user's chosen proportion.
-  double clampSplitRatio(double ratio, Size size, bool horizontal) {
-    final extent = horizontal ? size.width : size.height;
-    final minimum = math.min(horizontal ? 160.0 : 180.0, extent / 2);
-    if (extent <= 0) return .5;
-    return ratio.clamp(minimum / extent, 1 - minimum / extent);
-  }
-
-  double effectiveSplitRatio(Size size, bool horizontal) =>
-      clampSplitRatio(splitRatio.value, size, horizontal);
-
-  void resizeSplit(double ratio, Size size, bool horizontal) {
-    if (!canResize) return;
-    splitRatio.value = clampSplitRatio(ratio, size, horizontal);
-  }
-
-  Widget divider() => AnimatedBuilder(
-    animation: Listenable.merge([transition, splitRatio]),
-    builder: (context, _) {
-      if (!split) return const SizedBox.shrink();
-      return LayoutBuilder(
-        builder: (context, bounds) {
-          final horizontal =
-              MediaQuery.orientationOf(context) == Orientation.landscape;
-          final ratio = effectiveSplitRatio(bounds.biggest, horizontal);
+  Widget _arrange(Widget panes) => LayoutBuilder(
+    builder: (context, bounds) {
+      final size = bounds.biggest;
+      final horizontal =
+          MediaQuery.orientationOf(context) == Orientation.landscape;
+      final extent = horizontal ? size.width : size.height;
+      // Clamp the displayed split, not the user's preference on rotation.
+      final min = extent <= 0
+          ? .5
+          : math.min(.5, (horizontal ? 160 : 180) / extent);
+      Rect area(double start, double end) => horizontal
+          ? Rect.fromLTRB(start, 0, end, size.height)
+          : Rect.fromLTRB(0, start, size.width, end);
+      return AnimatedBuilder(
+        animation: Listenable.merge([transition, splitRatio]),
+        child: panes,
+        builder: (_, child) {
+          if (!split) {
+            return _PaneLayout(
+              {active: Offset.zero & size},
+              const SizedBox.shrink(),
+              child: child!,
+            );
+          }
+          final first = _windows.keys.first, second = _windows.keys.last;
+          final ratio = splitRatio.value.clamp(min, 1 - min);
           final t = Curves.easeInOutCubic.transform(transition.value);
-          final firstMoving = movingPane == _windows.keys.first;
-          final position = firstMoving ? ratio * t : 1 - (1 - ratio) * t;
-          return IgnorePointer(
-            ignoring: !transition.isCompleted || _closing,
-            child: FadeTransition(
-              opacity: chrome,
-              child: Opacity(
-                opacity: t,
-                child: _SplitDivider(
-                  horizontal: horizontal,
-                  position: position,
-                  ratio: ratio,
-                  minimum: clampSplitRatio(0, bounds.biggest, horizontal),
-                  maximum: clampSplitRatio(1, bounds.biggest, horizontal),
-                  canResize: () => canResize,
-                  onChanged: (value) =>
-                      resizeSplit(value, bounds.biggest, horizontal),
+          final slidingFirst = movingPane == first;
+          final position = slidingFirst ? ratio * t : 1 - (1 - ratio) * t;
+          final seam = position * extent;
+          final start = slidingFirst ? seam - ratio * extent : 0.0;
+          final end = slidingFirst ? extent : seam + (1 - ratio) * extent;
+          return _PaneLayout(
+            {
+              first: area(start, math.max(start, seam - t)),
+              second: area(seam, end),
+            },
+            IgnorePointer(
+              ignoring: !transition.isCompleted,
+              child: FadeTransition(
+                opacity: chrome,
+                child: Opacity(
+                  opacity: t,
+                  child: _SplitDivider(
+                    horizontal: horizontal,
+                    position: position,
+                    ratio: ratio,
+                    minimum: min,
+                    maximum: 1 - min,
+                    canResize: () => canResize,
+                    onChanged: (value) {
+                      if (canResize) {
+                        splitRatio.value = value.clamp(min, 1 - min);
+                      }
+                    },
+                  ),
                 ),
               ),
             ),
+            child: child!,
           );
         },
       );
@@ -155,17 +449,13 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   late final _windows = <String, EditorScreen>{
     widget.initial.notebook.id: widget.initial,
   };
-  final _keys = <String, GlobalKey<_EditorScreenState>>{};
   late String active = widget.initial.notebook.id;
-  final toolbarKey = GlobalKey();
-  final brushAnchor = GlobalKey();
-  final toolAnchors = <InputTool, GlobalKey>{};
-  final commandAnchors = <String, GlobalKey>{};
-  final geometry = FloatingToolbarGeometry();
-  final pencil = PencilBridge();
-  final liveTools = <String, dynamic>{};
-  final _closingState = ValueNotifier(false);
-  bool get _closing => _closingState.value;
+  late final _EditorWindow window;
+  GlobalObjectKey<_EditorScreenState> _key(String id) =>
+      GlobalObjectKey(_windows[id]!);
+  _EditorScreenState? _pane(String id) =>
+      _windows.containsKey(id) ? _key(id).currentState : null;
+  bool get _closing => window.closing.value;
   bool _opening = false;
   late final NoteWindowsState? host;
   late final int viewId;
@@ -176,7 +466,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
       id,
       viewId: viewId,
       activate: () {
-        final editor = _keys[id]?.currentState;
+        final editor = _pane(id);
         if (!mounted || editor == null) return;
         focusPane(editor);
         if (active == id && ModalRoute.isCurrentOf(context) == true) {
@@ -199,19 +489,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     if (!mounted || _closing || editors.any((e) => e._settingsBusy)) {
       return false;
     }
-    setClosing(true);
-    try {
-      for (final editor in editors.toList()) {
-        await editor._saveForClose();
-        if (editor.mounted) editor._rememberPosition();
-      }
-      return true;
-    } catch (error) {
-      if (mounted) _reportCloseError(error);
-      return false;
-    } finally {
-      setClosing(false);
-    }
+    return window.close(window.save, _reportCloseError);
   }
 
   void _reportCloseError(Object error) {
@@ -226,10 +504,9 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   }
 
   bool get split => _windows.length == 2;
-  _EditorScreenState? get current => _keys[active]?.currentState;
-  Iterable<_EditorScreenState> get editors => _keys.values
-      .map((key) => key.currentState)
-      .whereType<_EditorScreenState>();
+  _EditorScreenState? get current => _pane(active);
+  Iterable<_EditorScreenState> get editors =>
+      _windows.keys.map(_pane).whereType<_EditorScreenState>();
 
   @override
   void initState() {
@@ -240,15 +517,15 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     if (host != null && viewId != 0) {
       widget.initial.repository.addListener(_updateCaption);
     }
-    final previousCapabilities = pencil.capabilities;
-    pencil.initialize().then((capabilities) {
-      // Unsupported platforms return the same default capabilities. Avoid
-      // rebuilding every editor during entrance for that unchanged result.
-      if (mounted &&
-          !_samePencilCapabilities(previousCapabilities, capabilities)) {
-        setState(() {});
-      }
-    });
+    window = _EditorWindow(
+      widget.initial.repository,
+      current: () => current,
+      editors: () => editors,
+      viewId: viewId,
+      onCapabilities: () {
+        if (mounted) setState(() {});
+      },
+    );
   }
 
   @override
@@ -263,10 +540,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     transition.dispose();
     swap.dispose();
     splitRatio.dispose();
-    _closingState.dispose();
-    scroll.dispose();
-    pencil.dispose();
-    geometry.dispose();
+    window.dispose();
     super.dispose();
   }
 
@@ -303,8 +577,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
             _closing ||
             !source.mounted ||
             source.busy ||
-            source._leaving ||
-            source.coordinator.hasActiveTransaction ||
+            source._inputInFlight ||
             ModalRoute.isCurrentOf(context) != true ||
             repo.restoreEpoch != source._restoreEpoch ||
             !identical(repo.catalogEntry(id), opening.entry) ||
@@ -327,7 +600,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
         _registerPane(id);
         transition.forward(from: 0);
         await WidgetsBinding.instance.endOfFrame;
-        final target = _keys[id]?.currentState;
+        final target = _pane(id);
         if (mounted && target != null) {
           focusPane(target);
           await guarded(context, () => repo.markOpened(id));
@@ -349,70 +622,55 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
       return;
     }
     final old = current!;
-    if (old._settingsBusy || old.busy || old._leaving) return;
-    old._commitRecentBrushColor();
-    old._dismissImageProperties?.call();
+    if (old._settingsBusy || old.busy) return;
+    unawaited(old._finishToolEdit());
+    _activate(old, target);
+  }
+
+  void _activate(_EditorScreenState old, _EditorScreenState target) {
+    old._liveEdit?.close();
     old._dismissCommandPopover();
-    old._propertyTool = null;
+    window.propertyTool = null;
     old._finishPropertyExit(false);
     old._invalidateDrop();
     old._hidePencilToolSwitch();
     old._settingsVisible = false;
     old._clearPageSelection();
-    unawaited(old._flushBrushSettings());
-    target._adoptTools(old);
-    target._utilityVisible = old._utilityVisible;
-    target.pagesVisible = old.pagesVisible && target.editor.notebookComplete;
-    old._utilityVisible = false;
-    old.pagesVisible = false;
+    old._jumpRequest++;
+    if (target._readingFont != null) old._utilityVisible = false;
+    if (window.utilityVisible) target._workspaceWarm.value = true;
+    target._applyFingerPreference(target.settings);
+    window.pagesVisible = window.pagesVisible && target.editor.notebookComplete;
     setState(() => active = target.widget.notebook.id);
     _updateCaption();
     target._editorFocus.requestFocus();
   }
 
-  void setClosing(bool value) {
-    if (mounted) _closingState.value = value;
-  }
-
   Future<void> closePane(String id) async {
-    final target = _keys[id]?.currentState;
+    final target = _pane(id);
     if (_closing ||
         transition.isAnimating ||
         !swap.isCompleted ||
         !split ||
         target == null ||
-        editors.any(
-          (e) =>
-              e.busy ||
-              e._settingsBusy ||
-              e._leaving ||
-              e.coordinator.hasActiveTransaction,
-        )) {
+        editors.any((e) => e.busy || e._settingsBusy || e._inputInFlight)) {
       return;
     }
-    setClosing(true);
-    try {
+    await window.close(() async {
       await target._saveForClose();
       if (!mounted || !target.mounted) return;
       target._rememberPosition();
       await removePane(id);
-    } catch (error) {
-      if (mounted) _reportCloseError(error);
-    } finally {
-      setClosing(false);
-    }
+    }, _reportCloseError);
   }
 
   Future<void> removePane(String id) async {
-    final target = _keys[id]?.currentState;
+    final target = _pane(id);
     if (target == null || !split) return;
     if (active == id) {
       // Transfer the shared toolbar while both editor trees are mounted.
       final next = editors.firstWhere((e) => e != target);
-      next._adoptTools(target);
-      next._utilityVisible = target._utilityVisible;
-      target._utilityVisible = false;
-      setState(() => active = next.widget.notebook.id);
+      _activate(target, next);
       await WidgetsBinding.instance.endOfFrame;
     }
     if (!mounted || !split || !_windows.containsKey(id)) return;
@@ -426,24 +684,16 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     }
     if (!mounted || !split || !_windows.containsKey(id)) return;
     final remaining = _windows.keys.firstWhere((key) => key != id);
-    final next = _keys[remaining]!.currentState!;
+    final next = _pane(remaining)!;
 
     setState(() {
       _windows.remove(id);
-      _keys.remove(id);
+      next._readingFont = null;
       active = remaining;
     });
     host?.unregister(id, viewId);
     _updateCaption();
     next._editorFocus.requestFocus();
-  }
-
-  Future<void> saveOthers(_EditorScreenState source) async {
-    for (final other in editors.toList()) {
-      if (other == source) continue;
-      await other._saveForClose();
-      if (other.mounted) other._rememberPosition();
-    }
   }
 
   String _visiblePaneName(
@@ -508,8 +758,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   }
 
   String _paneName(String id) =>
-      _keys[id]?.currentState?.editor.notebook.title ??
-      _windows[id]!.notebook.title;
+      _pane(id)?.editor.notebook.title ?? _windows[id]!.notebook.title;
 
   Widget _title(BuildContext context, String id, double nameWidth) {
     final name = _paneName(id);
@@ -547,7 +796,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
                   key: ValueKey('select-pane-$id'),
                   borderRadius: BorderRadius.circular(10),
                   onTap: () {
-                    final target = _keys[id]?.currentState;
+                    final target = _pane(id);
                     if (target != null) focusPane(target);
                   },
                   child: Tooltip(
@@ -645,44 +894,45 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
   @override
   Widget build(BuildContext context) {
     final order = [..._windows.keys.where((id) => id != active), active];
-    return RepaintBoundary(
-      key: captureBoundary,
-      child: _EditorScaffold(
-        body: AnimatedBuilder(
-          animation: Listenable.merge([controls, swap, _closingState]),
-          builder: (_, child) => NoteMotionInteraction(
-            motion: swap,
-            enabled: swap.isCompleted,
-            child: AbsorbPointer(
-              absorbing: _closing || !controls.isCompleted,
-              child: child,
+    return window.guard(
+      RepaintBoundary(
+        key: captureBoundary,
+        child: _EditorScaffold(
+          body: AnimatedBuilder(
+            animation: Listenable.merge([controls, swap, window.closing]),
+            builder: (_, child) => NoteMotionInteraction(
+              motion: swap,
+              enabled: swap.isCompleted,
+              child: AbsorbPointer(
+                absorbing: _closing || !controls.isCompleted,
+                child: child,
+              ),
             ),
-          ),
-          child: EditorWindowBackground(
-            repository: widget.initial.repository,
-            child: _EditorEntranceSnapshot(
-              enabled:
-                  widget.snapshotEntrance &&
-                  !kIsWeb &&
-                  defaultTargetPlatform == TargetPlatform.android,
-              animation: ModalRoute.of(context)?.animation,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  for (final id in order)
-                    EditorScreen(
-                      key: _keys.putIfAbsent(
-                        id,
-                        () => GlobalKey<_EditorScreenState>(),
-                      ),
-                      repository: _windows[id]!.repository,
-                      notebook: _windows[id]!.notebook,
-                      opening: _windows[id]!.opening,
-                      openingMedia: _windows[id]!.openingMedia,
-                      initialSearchHit: _windows[id]!.initialSearchHit,
-                      initialSearchQuery: _windows[id]!.initialSearchQuery,
-                    ),
-                ],
+            child: EditorWindowBackground(
+              repository: widget.initial.repository,
+              child: _EditorEntranceSnapshot(
+                enabled:
+                    widget.snapshotEntrance &&
+                    !kIsWeb &&
+                    defaultTargetPlatform == TargetPlatform.android,
+                animation: ModalRoute.of(context)?.animation,
+                child: _arrange(
+                  Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      for (final id in order)
+                        EditorScreen(
+                          key: _key(id),
+                          repository: _windows[id]!.repository,
+                          notebook: _windows[id]!.notebook,
+                          opening: _windows[id]!.opening,
+                          openingMedia: _windows[id]!.openingMedia,
+                          initialSearchHit: _windows[id]!.initialSearchHit,
+                          initialSearchQuery: _windows[id]!.initialSearchQuery,
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),

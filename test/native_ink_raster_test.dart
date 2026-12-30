@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
@@ -16,9 +17,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(800, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(800, 700));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final objects = strokes(BrushKind.brush, 55, width: 9);
       final h = f.Harness(

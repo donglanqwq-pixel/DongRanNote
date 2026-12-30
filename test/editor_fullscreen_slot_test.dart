@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -10,10 +11,7 @@ void main() {
   testWidgets('unavailable fullscreen leaves no empty grid slot', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1100, 850);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1100, 850));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final note = await repo.createNotebook('全屏空槽测试');
     await tester.pumpWidget(
@@ -45,9 +43,7 @@ void main() {
     testWidgets(
       'tablet entry return expires and secondary return preserves save guard failure=$failSave',
       (tester) async {
-        tester.view.physicalSize = const Size(1100, 850);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1100, 850));
         final store = MemoryKeyValueStore();
         final repo = await LibraryRepository.open(store: store);
         final note = await repo.createNotebook('退出入口');

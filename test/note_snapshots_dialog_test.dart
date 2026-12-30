@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:async';
@@ -116,10 +117,7 @@ Future<void> _mount(
   bool settle = true,
   GlobalKey? captureKey,
 }) async {
-  tester.view.physicalSize = Size(width, height);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  tester.useView(Size(width, height));
   await tester.pumpWidget(
     RepaintBoundary(
       key: captureKey,
@@ -297,13 +295,7 @@ Future<NotePainter> _readyPainter(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    for (final font in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(font.key)..addFont(loadFontFixture(font.value))).load();
-    }
+    await loadTestFonts();
   });
 
   for (final width in [390.0, 1180.0]) {
@@ -611,18 +603,9 @@ void main() {
       testWidgets('snapshots ${brightness.name} $width safe large text', (
         tester,
       ) async {
-        await tester.runAsync(() async {
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-        });
+        await tester.runAsync(
+          () => loadTestFonts([FixtureFont.lucide, FixtureFont.sans]),
+        );
         final fixture = _Fixture();
         await _drive(tester, fixture.open(versions: 18));
         final key = GlobalKey();
@@ -1240,15 +1223,9 @@ void main() {
   testWidgets('resizing snapshot preview keeps its historical image alive', (
     tester,
   ) async {
-    await tester.runAsync(() async {
-      await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-            rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-          ))
-          .load();
-      await (FontLoader('NotoSansSC')
-            ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-          .load();
-    });
+    await tester.runAsync(
+      () => loadTestFonts([FixtureFont.lucide, FixtureFont.sans]),
+    );
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final fixture = _Fixture();

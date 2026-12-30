@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:io';
@@ -6,7 +7,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -21,10 +21,7 @@ void main() {
     LibraryRepository repo, {
     GlobalKey? boundary,
   }) async {
-    tester.view.physicalSize = const Size(1400, 1100);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1400, 1100));
     await tester.pumpWidget(
       RepaintBoundary(
         key: boundary,
@@ -47,15 +44,7 @@ void main() {
   Finder noteCard(String id) => find.byKey(ValueKey('note-card-$id'));
   final rootEntry = find.byKey(const ValueKey('sidebar-root-folder'));
 
-  Future<void> loadFonts(WidgetTester tester) => tester.runAsync(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
-  });
+  Future<void> loadFonts(WidgetTester tester) => tester.runAsync(loadTestFonts);
 
   Future<void> captureJpg(
     WidgetTester tester,

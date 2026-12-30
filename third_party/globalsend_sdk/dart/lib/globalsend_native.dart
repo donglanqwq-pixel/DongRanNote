@@ -17,11 +17,13 @@ part 'src_windows_local_join.dart';
 part 'src_folder.dart';
 part 'src_folder_watch.dart';
 part 'src_folder_dispatch.dart';
+part 'src_windows_pair.dart';
 part 'src_link.dart';
 part 'src_link_receiver.dart';
 part 'src_link_recovery.dart';
 part 'src_directory_page.dart';
 part 'src_directory_work.dart';
+part 'src_object_frame_work.dart';
 part 'src_batch.dart';
 part 'src_batch_source.dart';
 part 'src_sync_metadata.dart';
@@ -132,6 +134,9 @@ final class GlobalSendNative {
       GlobalSendNative._(DynamicLibrary.process());
 
   final DynamicLibrary _library;
+
+  /// Reuse this loaded SDK image for object exchange callbacks and baselines.
+  DynamicLibrary get objectLibrary => _library;
 
   /// Opens a text-compute context without changing the vector API.
   NativeTextContext openTextContext({

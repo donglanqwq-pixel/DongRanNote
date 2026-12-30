@@ -1,13 +1,8 @@
-import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/gestures.dart';
 import 'package:lightweight_notes/ui/editor_utility_panels.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -20,32 +15,22 @@ import 'package:lightweight_notes/ui/setting_choice.dart';
 import 'package:lightweight_notes/ui/settings_screen.dart';
 import 'package:lightweight_notes/core/editor_controller.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   for (final width in [320.0, 390.0, 1180.0]) {
     for (final dark in [false, true]) {
       testWidgets('retained page workspace $width dark=$dark', (tester) async {
-        tester.view.physicalSize = Size(width, 1000);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.platformDispatcher.textScaleFactorTestValue = width < 400
-            ? 1.6
-            : 1;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          Size(width, 1000),
+          safeArea: const FakeViewPadding(top: 44, bottom: 34),
+          textScale: width < 400
+              ? 1.6
+              : 1,
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': dark ? 'dark' : 'light'});
         final note = await repo.createNotebook('纸张与书签');
@@ -62,9 +47,26 @@ void main() {
                   ),
                 ],
               ),
-              NotePage(id: 'two', bookmarked: true, label: '公式'),
+              NotePage(
+                id: 'two',
+                bookmarked: true,
+                label: '公式',
+                objects: [
+                  NoteObject(id: 'content', type: ObjectType.text, text: '公式'),
+                ],
+              ),
               for (var i = 3; i <= 42; i++)
-                NotePage(id: 'page-$i', label: '页面 $i'),
+                NotePage(
+                  id: 'page-$i',
+                  label: '页面 $i',
+                  objects: [
+                    NoteObject(
+                      id: 'content-$i',
+                      type: ObjectType.text,
+                      text: '页面 $i',
+                    ),
+                  ],
+                ),
             ],
           ),
         );
@@ -113,21 +115,11 @@ void main() {
         }
 
         Future<void> shot(String name) => tester.runAsync(() async {
-          final frame =
-              await (capture.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await frame.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/embedded-page-workspace-20261117/workspace-$width-$dark-$name.jpg',
+            jpegQuality: 86,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            image.encodeJpg(image.decodePng(bytes)!, quality: 86),
-          );
-          frame.dispose();
         });
         expect(tester.getSize(panel).width, width < 600 ? 280 : 340);
         expect(

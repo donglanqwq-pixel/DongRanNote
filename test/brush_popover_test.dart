@@ -1,8 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -11,6 +7,8 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/editor_dialogs.dart' show brushNames;
 import 'package:lightweight_notes/ui/note_menu.dart' show NoteGlassSurface;
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -18,20 +16,8 @@ void main() {
     testWidgets('brush selection preserves visible size dark=$dark', (
       tester,
     ) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(1100, 1000);
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        for (final entry in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-        }.entries) {
-          await (FontLoader(
-            entry.key,
-          )..addFont(loadFontFixture(entry.value))).load();
-        }
-      });
+      tester.useView(const Size(1100, 1000));
+      await tester.runAsync(loadTestFonts);
       final boundary = GlobalKey();
       BrushPreset? changed;
       Future<void> mount({double textScale = 1}) async {
@@ -75,22 +61,10 @@ void main() {
 
       Future<void> capture(String name) async {
         await tester.runAsync(() async {
-          final raster =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          try {
-            final bytes = await raster.toByteData(
-              format: ui.ImageByteFormat.png,
-            );
-            final file = File(
-              'artifacts/reports/verification/toolbar-capture-fixes/brush-selection-${dark ? 'dark' : 'light'}-$name.png',
-            );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(bytes!.buffer.asUint8List());
-          } finally {
-            raster.dispose();
-          }
+          await saveTestFrame(
+            boundary,
+            'artifacts/reports/verification/toolbar-capture-fixes/brush-selection-${dark ? 'dark' : 'light'}-$name.png',
+          );
         });
       }
 

@@ -1,13 +1,13 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/erase_dataset.dart';
@@ -78,20 +78,8 @@ void main() {
     testWidgets('test-book selectors use glass ${brightness.name}', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 1100);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      tester.useView(const Size(390, 1100));
+      await tester.runAsync(loadTestFonts);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final boundary = GlobalKey();
       await tester.pumpWidget(
@@ -114,17 +102,10 @@ void main() {
       );
       await settleCollector(tester);
       Future<void> capture(String kind) => tester.runAsync(() async {
-        final image =
-            await (boundary.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        final file = File(
+        await saveTestFrame(
+          boundary,
           'artifacts/reports/verification/default-actions/test-book-$kind-${brightness.name}.png',
         );
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(data!.buffer.asUint8List());
-        image.dispose();
       });
       await tester.ensureVisible(find.byTooltip('原迹笔型'));
       await tester.tap(find.byTooltip('原迹笔型'));
@@ -224,10 +205,7 @@ void main() {
   testWidgets(
     'queued save never blocks rapid strokes and template copies remain independent',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1200, 1000));
       final store = _HeldStore()..failNextCommit = true;
       final repo = await LibraryRepository.open(store: store);
       await tester.pumpWidget(
@@ -277,11 +255,7 @@ void main() {
     'export cancellation and failure never report success; unsaved exit requires choice',
     (tester) async {
       final capture = GlobalKey();
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-      });
+      await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
       final picker = _Picker();
       FilePicker.platform = picker;
       final store = MemoryKeyValueStore();
@@ -333,17 +307,10 @@ void main() {
       await settleCollector(tester);
       expect(find.text('还有未保存的样本'), findsOneWidget);
       await tester.runAsync(() async {
-        final image =
-            await (capture.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        final file = File(
+        await saveTestFrame(
+          capture,
           'artifacts/reports/verification/list-panels/unsaved-erase-confirm-dark.png',
         );
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(data!.buffer.asUint8List());
-        image.dispose();
       });
       await tester.tap(find.text('返回保存'));
       await settleCollector(tester);
@@ -360,10 +327,7 @@ void main() {
   testWidgets(
     'narrow viewport horizontal and vertical scrolling preserves cell-local trace coordinates',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 1100);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(390, 1100));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await tester.pumpWidget(
         MaterialApp(home: EraseDatasetScreen(repository: repo)),
@@ -602,10 +566,7 @@ void main() {
   testWidgets(
     'local save reload, zoom coordinates, reset cancel and save retry',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1200, 1000));
       final store = MemoryKeyValueStore();
       final repo = await LibraryRepository.open(store: store);
       await tester.pumpWidget(
@@ -672,10 +633,7 @@ void main() {
   testWidgets('three cells stay independent and zoom keeps local coordinates', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1200, 1000));
     final store = MemoryKeyValueStore();
     final repo = await LibraryRepository.open(store: store);
     await tester.pumpWidget(
@@ -749,24 +707,8 @@ void main() {
       testWidgets('table ${brightness.name} $width readable at large text', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 1000);
-        tester.view.devicePixelRatio = 1;
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        tester.useView(Size(width, 1000), textScale: 1.6);
+        await tester.runAsync(loadTestFonts);
         final store = MemoryKeyValueStore();
         final row = EraseTestRow()
           ..addOriginal(line(70), brush)
@@ -791,17 +733,10 @@ void main() {
         await settleCollector(tester);
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final image =
-              await (key.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            key,
             'artifacts/reports/verification/donglan/erase-table-${brightness.name}-$width.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes!.buffer.asUint8List());
-          image.dispose();
         });
       });
     }

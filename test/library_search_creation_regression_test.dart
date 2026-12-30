@@ -6,6 +6,7 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 
+import 'support/test_view.dart';
 import 'support/library_actions.dart';
 
 void main() {
@@ -34,11 +35,11 @@ void main() {
     LibraryRepository repo, {
     bool phone = false,
   }) async {
-    tester.view.physicalSize = phone
-        ? const Size(390, 844)
-        : const Size(1400, 1100);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(
+      phone
+          ? const Size(390, 844)
+          : const Size(1400, 1100),
+    );
     await tester.pumpWidget(
       MaterialApp(
         theme: buildNoteTheme(Brightness.light),

@@ -13,6 +13,7 @@ import 'package:lightweight_notes/ui/note_file_send_dialog.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_dialog_route.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'support/file_account_controller.dart';
@@ -52,7 +53,7 @@ class FileController extends FakeFileAccountController {
   Completer<List<NoteFileTransfer>>? historyGate;
   Completer<NoteFileTransfer>? sendGate;
   List<NoteFileRecipient> cachedRecipients = [];
-  int catalogCalls = 0;
+  int catalogCalls = 0, statusReads = 0;
   @override
   List<NoteFileRecipient> get cachedFileRecipients => cachedRecipients;
   NoteFileDeliveryStage resultStage = NoteFileDeliveryStage.queued;
@@ -68,6 +69,7 @@ class FileController extends FakeFileAccountController {
       historyGate?.future ?? records.values.toList();
   @override
   Future<NoteFileTransfer?> fileTransfer(String requestId) async {
+    statusReads++;
     if (lookupFails) throw StateError('暂不可查询');
     return records[requestId];
   }
@@ -151,6 +153,7 @@ void main() {
     WidgetTester tester,
     FileController c, {
     bool closeOnSubmitted = false,
+    Future<PreparedNoteFile?> Function()? prepareSelection,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -162,7 +165,8 @@ void main() {
                 barrierDismissible: false,
                 builder: (_) => NoteFileSendDialog(
                   controller: c,
-                  prepare: () async => exported(),
+                  prepare: prepareSelection ?? () async => exported(),
+                  prepareOnSelection: prepareSelection != null,
                   sourceIsActive: () => true,
                   closeOnSubmitted: closeOnSubmitted,
                 ),
@@ -248,6 +252,37 @@ void main() {
       await disposePanel(tester);
     },
   );
+
+  testWidgets('capture preparation survives target changes without sending', (
+    tester,
+  ) async {
+    final c = FileController();
+    final bytes = Completer<PreparedNoteFile>();
+    var prepares = 0;
+    await openDirect(
+      tester,
+      c,
+      prepareSelection: () {
+        prepares++;
+        return bytes.future;
+      },
+    );
+    expect(prepares, 0);
+    await tester.tap(target());
+    await tester.pump();
+    await tester.tap(target(second));
+    await tester.pump();
+    expect(prepares, 1);
+    expect(c.calls, isEmpty);
+    await tester.tap(find.text('发送'));
+    await tester.pump();
+    expect(c.calls, isEmpty);
+    bytes.complete(exported());
+    await tester.pumpAndSettle();
+    expect(prepares, 1);
+    expect(c.calls.single.$2.key, second.key);
+    await disposePanel(tester);
+  });
 
   testWidgets('late history does not erase newly sent or cancelled task', (
     tester,
@@ -506,6 +541,25 @@ void main() {
       await disposePanel(tester);
     },
   );
+  testWidgets('a terminal receipt stops observing the original file', (tester) async {
+    final controller = FileController();
+    await open(tester, controller);
+    await selectAndSend(tester);
+    final id = controller.calls.single.$1;
+    controller.records[id] = NoteFileTransfer(
+      requestId: id,
+      recipient: recipient,
+      stage: NoteFileDeliveryStage.saved,
+    );
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text('已保存'), findsOneWidget);
+    final reads = controller.statusReads;
+    await tester.pump(const Duration(seconds: 5));
+    expect(controller.statusReads, reads);
+    await disposePanel(tester);
+  });
+
   testWidgets('recovery observes original task without resubmitting', (
     tester,
   ) async {
@@ -940,10 +994,7 @@ void main() {
         testWidgets(
           'late history preserves same-name platform target width=$width expanded=$expanded timeout=$timeout',
           (tester) async {
-            tester.view.physicalSize = Size(width, 800);
-            tester.view.devicePixelRatio = 1;
-            addTearDown(tester.view.resetPhysicalSize);
-            addTearDown(tester.view.resetDevicePixelRatio);
+            tester.useView(Size(width, 800));
             const phone = NoteFileRecipient(
               deviceId: 'android',
               name: '书桌电脑',
@@ -1153,12 +1204,7 @@ void main() {
             'assets/fonts/NotoSansSC-Regular.ttf',
           );
           await (FontLoader('sans-serif')..addFont(Future.value(bytes))).load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
+          await loadTestFonts([FixtureFont.lucide]);
         });
         const phone = NoteFileRecipient(
           deviceId: 'phone',

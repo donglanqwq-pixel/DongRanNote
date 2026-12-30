@@ -1,9 +1,5 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -13,6 +9,8 @@ import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 const evidence = 'artifacts/reports/verification/toolbar-capture-fixes';
@@ -37,17 +35,7 @@ Future<void> fonts(WidgetTester tester) async {
 
 Future<void> capture(WidgetTester tester, GlobalKey key, String name) async {
   await tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final data = (await image.toByteData(format: ui.ImageByteFormat.png))!;
-      final file = File('$evidence/properties-$name.png');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(data.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(key, '$evidence/properties-$name.png');
   });
 }
 
@@ -56,9 +44,7 @@ void main() {
     testWidgets(
       'desktop text properties gutter and formatting ${brightness.name}',
       (tester) async {
-        tester.view.physicalSize = const Size(1180, 620);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1180, 620));
         await fonts(tester);
         final boundary = GlobalKey();
         await tester.pumpWidget(
@@ -194,9 +180,7 @@ void main() {
   testWidgets(
     'production command menu separators and full row edge activation',
     (tester) async {
-      tester.view.physicalSize = const Size(1180, 620);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1180, 620));
       await fonts(tester);
       final boundary = GlobalKey();
       final selections = <String>[];

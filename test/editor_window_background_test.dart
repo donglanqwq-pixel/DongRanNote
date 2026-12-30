@@ -1,8 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -10,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_background.dart';
-import 'package:lightweight_notes/ui/settings_base.dart';
+import 'package:lightweight_notes/ui/settings_screen.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Uint8List picture(int red) => Uint8List.fromList(
@@ -177,20 +175,8 @@ void main() {
       testWidgets('settings window wallpaper render $width dark=$dark', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 1000);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(Size(width, 1000));
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.setEditorWindowBackground(picture(180));
         final capture = GlobalKey();
@@ -230,21 +216,11 @@ void main() {
         expect(find.text('笔记窗口背景').hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final image =
-              await (capture.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final png = (await image.toByteData(format: ui.ImageByteFormat.png))!
-              .buffer
-              .asUint8List();
-          final file = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/editor-window-background/settings-$width-$dark.jpg',
+            jpegQuality: 88,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            img.encodeJpg(img.decodePng(png)!, quality: 88),
-          );
-          image.dispose();
         });
         await tester.tap(find.text('自定义').last);
         await tester.pumpAndSettle();

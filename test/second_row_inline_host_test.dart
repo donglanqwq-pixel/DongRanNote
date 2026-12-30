@@ -1,9 +1,5 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:file_picker/file_picker.dart';
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -17,6 +13,7 @@ import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/toolbar_popover.dart';
 
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 import 'support/export_preview.dart';
 
@@ -91,17 +88,7 @@ void main() {
         addTearDown(tester.view.reset);
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
 
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': dark ? 'dark' : 'light'});
         await repo.createNotebook('Inline commands');
@@ -119,21 +106,11 @@ void main() {
         await tester.tap(find.byTooltip('更多工具'));
         await tester.pumpAndSettle();
         Future<void> shot(String stage) => tester.runAsync(() async {
-          final frame =
-              await (capture.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await frame.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/second-row-inline-20261117/$width-$dark-$stage.jpg',
+            jpegQuality: 86,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            img.encodeJpg(img.decodePng(bytes)!, quality: 86),
-          );
-          frame.dispose();
         });
         Future<void> open(String tooltip, {bool hold = false}) async {
           final button = find.byTooltip(tooltip);

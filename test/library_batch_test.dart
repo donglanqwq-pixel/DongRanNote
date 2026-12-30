@@ -5,16 +5,14 @@ import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 
+import 'support/test_view.dart';
 import 'support/library_actions.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   Future<void> mount(WidgetTester tester, LibraryRepository repo) async {
-    tester.view.physicalSize = const Size(1400, 1200);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1400, 1200));
     await tester.pumpWidget(NotesApp(repository: repo));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('library-select')));

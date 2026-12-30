@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -123,10 +124,7 @@ void main() {
       (tester) async {
         debugDefaultTargetPlatformOverride = platform;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        tester.view.physicalSize = const Size(1200, 1000);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        tester.useView(const Size(1200, 1000));
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final first = await repo.createNotebook('一');
         final second = await repo.createNotebook('二');
@@ -135,15 +133,40 @@ void main() {
           MaterialApp(home: LibraryScreen(repository: repo)),
         );
         await tester.pumpAndSettle();
+        final sourceFinder = find.byKey(
+          ValueKey('note-drag-source-${first.id}'),
+        );
+        final native = find.descendant(
+          of: sourceFinder,
+          matching: find.byType(NativeDragSource),
+        );
+        NativeDragPreview? preview() => tester
+            .widget<NativeDragSource>(native)
+            .preview!(tester.getCenter(sourceFinder));
+        Future<void> expectSystemPreview() async {
+          for (var i = 0; i < 50 && preview() == null; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump();
+          }
+          final picture = preview()!;
+          expect(picture.bytes.take(8), [137, 80, 78, 71, 13, 10, 26, 10]);
+          expect(picture.size.width, 64);
+        }
+
+        await expectSystemPreview();
         await tester.tap(find.byKey(const ValueKey('library-select')));
         await tester.pumpAndSettle();
         for (final id in [first.id, second.id]) {
           await tester.tap(find.byKey(ValueKey('note-select-$id')));
           await tester.pumpAndSettle();
         }
-        final sourceFinder = find.byKey(
-          ValueKey('note-drag-source-${first.id}'),
-        );
+        if (platform == TargetPlatform.android) {
+          await expectSystemPreview();
+        } else {
+          expect(preview(), isNull);
+        }
         var source = tester.widget<LibraryNoteDragSource>(sourceFinder);
         expect(source.prepareFiles!().map((file) => file.name), [
           '一.dlnote',
@@ -157,6 +180,11 @@ void main() {
         source = tester.widget<LibraryNoteDragSource>(sourceFinder);
         expect(source.prepareFiles, isNull);
         expect(source.count, 3);
+        expect(
+          preview(),
+          isNull,
+          reason: 'Mixed selection has no system offer',
+        );
         final pointer = await tester.startGesture(
           tester.getCenter(find.byKey(ValueKey('note-card-${first.id}'))),
           kind: PointerDeviceKind.mouse,

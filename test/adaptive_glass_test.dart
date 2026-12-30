@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:io';
 import 'dart:convert';
 import 'dart:ui' as ui;
@@ -189,11 +190,10 @@ void main() {
   testWidgets('supplementary narrow real menu respects nonzero safe area', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 900);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-    tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 20);
-    addTearDown(tester.view.reset);
+    tester.useView(
+      const Size(390, 900),
+      safeArea: const FakeViewPadding(top: 24, bottom: 20),
+    );
     await loadMenuFonts(tester);
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final note = await repo.createNotebook('安全区材质');
@@ -332,9 +332,7 @@ void main() {
   testWidgets(
     'supplementary presence reversal keeps live filter and pixels continuous',
     (tester) async {
-      tester.view.physicalSize = const Size(600, 400);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(600, 400));
       final root = GlobalKey(), glass = GlobalKey();
       var visible = true;
       late StateSetter update;
@@ -479,9 +477,7 @@ void main() {
     testWidgets(
       'actual backdrop converges toward paired theme tones dark=$dark',
       (tester) async {
-        tester.view.physicalSize = const Size(1200, 600);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1200, 600));
         await loadMenuFonts(tester);
         final capture = GlobalKey();
         final colors = <Color>[
@@ -625,9 +621,7 @@ void main() {
     testWidgets('real winter library transmits backdrop ${scene.$1}', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(scene.$3, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(Size(scene.$3, 900));
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('冬日材质');
@@ -770,11 +764,10 @@ void main() {
   ]) {
     testWidgets(scene.label, (tester) async {
       final narrow = scene.name.contains('phone');
-      tester.view.physicalSize = Size(narrow ? 390 : 1280, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      tester.platformDispatcher.textScaleFactorTestValue = narrow ? 1.6 : 1;
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.useView(
+        Size(narrow ? 390 : 1280, 900),
+        textScale: narrow ? 1.6 : 1,
+      );
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': scene.darkApp ? 'dark' : 'light'});

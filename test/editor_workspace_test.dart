@@ -25,6 +25,9 @@ import 'package:lightweight_notes/ui/note_screenshot.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
 
+import 'support/drop_channel.dart';
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 class _SplitStore extends MemoryKeyValueStore {
@@ -113,21 +116,13 @@ Future<Uint8List> _captureEditor(WidgetTester tester, String name) async {
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts();
   });
 
   testWidgets('paper crop, size, template and independent window image', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1220, 860);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1220, 860));
     FilePicker.platform = _SnowPicker();
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.saveSettings({'theme': 'light', 'toolbarDock': 'bottom'});
@@ -159,16 +154,10 @@ void main() {
 
     Future<void> rendered(String label) async {
       await tester.runAsync(() async {
-        final image =
-            await (key.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        await Directory('artifacts/reports/verification')
-            .create(recursive: true);
-        await File('artifacts/reports/verification/paper-$label.png')
-            .writeAsBytes(data!.buffer.asUint8List());
-        image.dispose();
+        await saveTestFrame(
+          key,
+          'artifacts/reports/verification/paper-$label.png',
+        );
       });
     }
 
@@ -317,10 +306,9 @@ void main() {
   testWidgets(
     'split library: cancel, browse folders and create the second note',
     (tester) async {
-      tester.view.physicalSize = const Size(1120, 820);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1120, 820));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+      final channel = DropTestChannel(tester.binding);
       final first = await repo.createNotebook('课堂笔记');
       final folder = await repo.createFolder('数学');
       await tester.pumpWidget(NotesApp(repository: repo));
@@ -334,6 +322,8 @@ void main() {
       await tap(find.byTooltip('更多工具'));
       await tap(find.byTooltip('笔记与页面'));
       final original = tester.state(find.byType(NoteCanvas));
+      final receiver = channel.receiver;
+      expect(receiver, isNotNull);
       await tap(find.text('分屏打开'));
       expect(find.text('选择'), findsNothing);
       expect(find.text('回收站'), findsNothing);
@@ -351,6 +341,7 @@ void main() {
       );
       await tap(find.text('开始写'));
       expect(find.byType(NoteCanvas), findsNWidgets(2));
+      expect(channel.receiver, receiver, reason: 'both panes share one window receiver');
       expect(find.byType(FloatingToolbar), findsOneWidget);
       expect(
         repo.notebooks.singleWhere((n) => n.title == '习题草稿').folderId,
@@ -365,9 +356,7 @@ void main() {
   testWidgets('split library: favorites and search exclude the active note', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1120, 820);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1120, 820));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final first = await repo.createNotebook('同名笔记');
     final folder = await repo.createFolder('第二章');
@@ -419,9 +408,7 @@ void main() {
     (size: const Size(390, 844), theme: 'dark', scale: 1.3),
   ]) {
     testWidgets('shared editor ${spec.theme}', (tester) async {
-      tester.view.physicalSize = spec.size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(spec.size);
       if (spec.theme == 'light') {
         debugDefaultTargetPlatformOverride = TargetPlatform.windows;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -476,26 +463,12 @@ void main() {
 
       Future<void> shot(String name) async {
         await tester.runAsync(() async {
-          final image =
-              await (capture.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final data = await image.toByteData(
-            format: ui.ImageByteFormat.rawRgba,
-          );
-          final pixels = img.Image.fromBytes(
-            width: image.width,
-            height: image.height,
-            bytes: data!.buffer,
-            bytesOffset: data.offsetInBytes,
-            numChannels: 4,
-          );
-          await Directory('artifacts/reports/verification/split-resize')
-              .create(recursive: true);
-          await File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/split-resize/${spec.theme}-$name.jpg',
-          ).writeAsBytes(img.encodeJpg(pixels, quality: 85));
-          image.dispose();
+            jpegQuality: 85,
+            rawRgba: true,
+          );
         });
       }
 

@@ -99,10 +99,17 @@ class NoteCardMenuAnchorState extends State<NoteCardMenuAnchor>
 
   @override
   bool get wantKeepAlive => _entry != null;
-  static bool dismissActive(BuildContext context) {
+  static bool dismissActive(
+    BuildContext context, {
+    bool includeClosing = true,
+  }) {
     final active = _activeByView[View.of(context).viewId];
-    if (active?._entry == null) return false;
-    active!._close(null, restoreFocus: true);
+    if (active == null ||
+        active._entry == null ||
+        (!includeClosing && active._closing)) {
+      return false;
+    }
+    active._close(null, restoreFocus: true);
     return true;
   }
 
@@ -922,10 +929,6 @@ class _CardMenuLayout extends SingleChildLayoutDelegate {
   bool horizontal = true, positive = true;
   Size get liftedSize => source.size * cardMenuScale;
   double get corner => radius * (1 + .2 * scale);
-  RRect get imageClip => RRect.fromRectAndRadius(
-    card.deflate(1.2),
-    Radius.circular(math.max(0, corner - 1.2)),
-  );
   Path get sourceArea {
     final sourcePath = Path()
       ..addRRect(RRect.fromRectAndRadius(card, Radius.circular(corner)));

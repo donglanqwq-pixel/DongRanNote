@@ -1,7 +1,3 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -16,6 +12,8 @@ import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/export_preview.dart';
 import 'package:lightweight_notes/ui/toolbar_popover.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -24,26 +22,14 @@ void main() {
       testWidgets('toolbar parameters use connected popovers $width $dark', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 1000);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.platformDispatcher.textScaleFactorTestValue = width < 400
-            ? 1.6
-            : 1;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          Size(width, 1000),
+          safeArea: const FakeViewPadding(top: 44, bottom: 34),
+          textScale: width < 400
+              ? 1.6
+              : 1,
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': dark ? 'dark' : 'light'});
         final media = MediaService(repo);
@@ -82,21 +68,11 @@ void main() {
             .widget<NoteCanvas>(find.byType(NoteCanvas))
             .editor;
         Future<void> shot(String stage) => tester.runAsync(() async {
-          final frame =
-              await (capture.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await frame.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/page-workspace-20261117/popover-final-$width-$dark-$stage.jpg',
+            jpegQuality: 86,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            img.encodeJpg(img.decodePng(bytes)!, quality: 86),
-          );
-          frame.dispose();
         });
         Future<void> popover(String stage) async {
           expect(find.byType(InheritedToolbarPopover), findsOneWidget);

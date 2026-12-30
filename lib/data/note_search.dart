@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/painting.dart';
 
@@ -62,8 +61,6 @@ class NoteSearchHit {
       end: end - from + prefix.length,
     );
   }
-
-  String get snippet => excerpt.text;
 
   Rect? get bounds {
     Rect? result;
@@ -139,6 +136,60 @@ class _SearchPage {
   );
 }
 
+/// The persisted index is addressed only by a committed catalog entry. Editor
+/// locations point directly at their immutable, possibly unsaved paper.
+class _SearchTarget {
+  _SearchTarget.committed(NotebookCatalogEntry book, this.index)
+    : entry = book,
+      page = null,
+      id = book.id,
+      title = book.title,
+      pageId = book.pageIds[index];
+  _SearchTarget.editor(Notebook book, this.index)
+    : entry = null,
+      page = book.pages[index],
+      id = book.id,
+      title = book.title,
+      pageId = book.pages[index].id;
+
+  final NotebookCatalogEntry? entry;
+  final NotePage? page;
+  final String id, title, pageId;
+  final int index;
+  String? get key => entry == null ? null : 'page/$id/$pageId';
+
+  Future<NotePage?> load(LibraryRepository repo, bool Function() current) =>
+      entry == null
+      ? Future.value(page)
+      : repo.readCatalogPage(entry!, index, shouldContinue: current);
+
+  NoteSearchUpdate failure(Object error) {
+    final prefix = entry == null ? '' : '$title · ';
+    return NoteSearchUpdate(issue: '$prefix第 ${index + 1} 页：$error');
+  }
+
+  NoteSearchHit hit(
+    NoteSearchSource source,
+    String text,
+    Match match, {
+    String? objectId,
+    List<List<Offset>> polygons = const [],
+    Rect? anchorBounds,
+  }) => NoteSearchHit(
+    noteId: id,
+    noteTitle: title,
+    pageId: pageId,
+    pageIndex: index,
+    source: source,
+    text: text,
+    start: match.start,
+    end: match.end,
+    objectId: objectId,
+    polygons: polygons,
+    anchorBounds: anchorBounds,
+  );
+}
+
 /// Page-sized, cancellable search. Persistent entries are disposable derived
 /// data; originals and export/backup formats are not changed by searching.
 class NoteSearch {
@@ -163,164 +214,25 @@ class NoteSearch {
     final expression = pattern(query);
     if (expression == null) return;
     final epoch = repository.restoreEpoch;
-    final candidates =
-        (entries ??
-                repository.catalogEntries.where(
-                  (entry) => entry.kind == NotebookKind.note,
-                ))
-            .toList();
     bool active() => shouldContinue() && repository.restoreEpoch == epoch;
-    final blocks = repository.store is PageBlockStore
-        ? repository.store as PageBlockStore
-        : null;
-    final cache = blocks?.derivedCache;
-    final pendingOcr =
-        <
-          ({
-            NotebookCatalogEntry entry,
-            String pageId,
-            int index,
-            String? root,
-            bool hasPdfText,
-          })
-        >[];
-    for (final entry in candidates) {
-      if (!active()) return;
-      bool current() =>
-          active() && identical(repository.catalogEntry(entry.id), entry);
-      if (!current()) continue;
-      final titleHits = _titleHits(
-        entry.id,
-        entry.title,
-        entry.pageIds.first,
-        expression,
-      );
-      if (titleHits.isNotEmpty) yield NoteSearchUpdate(hits: titleHits);
-      for (var i = 0; i < entry.pageIds.length; i++) {
-        if (!current()) break;
-        final pageId = entry.pageIds[i];
-        final key = 'page/${entry.id}/$pageId';
-        final root = blocks?.pageRootFor(key);
-        final version = root == null ? null : '1:$root';
-        try {
-          NotePage? page;
-          _SearchPage? indexed;
-          var needsCache = false;
-          if (cache != null && version != null) {
-            indexed = await _readCache(cache, 's/$key', version);
-          }
-          if (!current()) break;
-          if (indexed == null) {
-            page = await repository.readCatalogPage(
-              entry,
-              i,
-              shouldContinue: current,
-            );
-            if (page == null || !current()) break;
-            indexed = await _index(page);
-            if (!current()) break;
-            needsCache = indexed.issue == null;
-          }
-          if (!current()) break;
-          final hits = _matches(
-            indexed,
-            entry.id,
-            entry.title,
-            pageId,
-            i,
-            expression,
-          );
-          if (hits.isNotEmpty) yield NoteSearchUpdate(hits: hits);
-          if (!current()) break;
-          if (indexed.issue != null) {
-            yield NoteSearchUpdate(
-              issue: '${entry.title} · 第 ${i + 1} 页：${indexed.issue}',
-            );
-          }
-          // Publish useful matches before optional disk work. Await admission
-          // here to keep at most one page's cache write in flight.
-          if (!current()) break;
-          if (needsCache &&
-              cache != null &&
-              version != null &&
-              blocks?.pageRootFor(key) == root) {
-            await _writeCache(cache, 's/$key', version, indexed);
-          }
-          if (!current()) break;
-          if (indexed.hasOcrSource) {
-            pendingOcr.add((
-              entry: entry,
-              pageId: pageId,
-              index: i,
-              root: root,
-              hasPdfText: indexed.hasPdfText,
-            ));
-          }
-        } catch (error) {
-          if (!current()) break;
-          yield NoteSearchUpdate(issue: '${entry.title} · 第 ${i + 1} 页：$error');
+    final books =
+        entries?.toList() ??
+        repository.catalogEntries.where(
+          (entry) => entry.kind == NotebookKind.note,
+        );
+    Iterable<_SearchTarget> targets() sync* {
+      for (final entry in books) {
+        for (var i = 0; i < entry.pageIds.length; i++) {
+          if (!active()) return;
+          if (!identical(repository.catalogEntry(entry.id), entry)) break;
+          yield _SearchTarget.committed(entry, i);
         }
-        // Allow typing, cancellation and ordinary writes between page work.
-        await Future<void>.delayed(Duration.zero);
       }
     }
-    // Complete every ordinary page/title pass before starting slow system work.
-    if (!active() || pendingOcr.isEmpty) return;
-    try {
-      if (!await ocr.available()) return;
-    } catch (error) {
-      if (active()) yield NoteSearchUpdate(issue: '系统识别：$error');
-      return;
-    }
-    for (final job in pendingOcr) {
-      if (!active()) return;
-      bool current() =>
-          active() &&
-          identical(repository.catalogEntry(job.entry.id), job.entry);
-      if (!current()) continue;
-      final key = 'page/${job.entry.id}/${job.pageId}';
-      if (blocks != null && blocks.pageRootFor(key) != job.root) continue;
-      try {
-        final page = await repository.readCatalogPage(
-          job.entry,
-          job.index,
-          shouldContinue: current,
-        );
-        if (page == null || !current()) continue;
-        final recognized = await ocr.read(
-          page,
-          hasPdfText: job.hasPdfText,
-          shouldContinue: current,
-          committedKey: key,
-          committedVersion: job.root,
-        );
-        if (!current()) continue;
-        if (recognized != null) {
-          final found = _positionedMatches(
-            recognized.text,
-            recognized.characterBounds,
-            NoteSearchSource.ocr,
-            job.entry.id,
-            job.entry.title,
-            job.pageId,
-            job.index,
-            expression,
-          );
-          if (found.isNotEmpty) yield NoteSearchUpdate(hits: found);
-        }
-      } catch (error) {
-        if (current()) {
-          yield NoteSearchUpdate(
-            issue: '${job.entry.title} · 第 ${job.index + 1} 页：$error',
-          );
-        }
-      }
-      await Future<void>.delayed(Duration.zero);
-    }
+
+    yield* _search(targets(), expression, active);
   }
 
-  /// Searches the editor's immutable snapshot, including edits not yet saved.
-  /// Such entries never enter the persisted committed-page cache.
   Stream<NoteSearchUpdate> notebook(
     Notebook notebook,
     String query, {
@@ -328,58 +240,117 @@ class NoteSearch {
   }) async* {
     final expression = pattern(query);
     if (expression == null) return;
-    final pendingOcr = <int, bool>{};
-    for (var i = 0; i < notebook.pages.length; i++) {
-      if (!shouldContinue()) return;
-      final page = notebook.pages[i];
-      try {
-        final indexed = await _index(page);
-        if (!shouldContinue()) return;
-        final hits = _matches(
-          indexed,
-          notebook.id,
-          notebook.title,
-          page.id,
-          i,
-          expression,
-        );
+    yield* _search(
+      Iterable.generate(
+        notebook.pages.length,
+        (i) => _SearchTarget.editor(notebook, i),
+      ),
+      expression,
+      shouldContinue,
+    );
+  }
+
+  /// Ordinary hits from every page precede system OCR. The deferred queue holds
+  /// no decoded library pages, PDFs or rendered images.
+  Stream<NoteSearchUpdate> _search(
+    Iterable<_SearchTarget> targets,
+    RegExp expression,
+    bool Function() active,
+  ) async* {
+    final store = repository.store;
+    final blocks = store is PageBlockStore ? store : null;
+    final cache = blocks?.derivedCache;
+    final pending = <({_SearchTarget target, String? root, bool hasPdfText})>[];
+    bool valid(_SearchTarget t) =>
+        active() &&
+        (t.entry == null || identical(repository.catalogEntry(t.id), t.entry));
+
+    for (final target in targets) {
+      if (!active()) return;
+      bool current() => valid(target);
+      if (target.entry != null && target.index == 0) {
+        final hits = [
+          for (final match in expression.allMatches(target.title))
+            target.hit(NoteSearchSource.title, target.title, match),
+        ];
         if (hits.isNotEmpty) yield NoteSearchUpdate(hits: hits);
-        if (indexed.issue != null) {
-          yield NoteSearchUpdate(issue: '第 ${i + 1} 页：${indexed.issue}');
+        if (!current()) continue;
+      }
+      final key = target.key;
+      final root = key == null ? null : blocks?.pageRootFor(key);
+      final version = root == null ? null : '1:$root';
+      try {
+        final cached = cache != null && version != null
+            ? await _readCache(cache, 's/$key', version)
+            : null;
+        if (!current()) continue;
+        var indexed = cached;
+        if (indexed == null) {
+          final page = await target.load(repository, current);
+          if (page == null || !current()) continue;
+          indexed = await _index(page);
+          if (!current()) continue;
         }
-        if (indexed.hasOcrSource) pendingOcr[i] = indexed.hasPdfText;
+        final hits = _matches(indexed, target, expression);
+        if (hits.isNotEmpty) yield NoteSearchUpdate(hits: hits);
+        if (!current()) continue;
+        if (indexed.issue case final issue?) {
+          yield target.failure(issue);
+        } else if (cached == null &&
+            cache != null &&
+            version != null &&
+            key != null &&
+            blocks?.pageRootFor(key) == root) {
+          // Publish first, then bound optional cache writes to one at a time.
+          await _writeCache(cache, 's/$key', version, indexed);
+        }
+        if (indexed.hasOcrSource && current()) {
+          pending.add((
+            target: target,
+            root: root,
+            hasPdfText: indexed.hasPdfText,
+          ));
+        }
       } catch (error) {
-        if (!shouldContinue()) return;
-        yield NoteSearchUpdate(issue: '第 ${i + 1} 页：$error');
+        if (current()) yield target.failure(error);
       }
       await Future<void>.delayed(Duration.zero);
     }
-    for (final job in pendingOcr.entries) {
-      if (!shouldContinue()) return;
-      final page = notebook.pages[job.key];
+
+    if (pending.isEmpty || !active()) return;
+    try {
+      if (!await ocr.available()) return;
+    } catch (error) {
+      if (active()) yield NoteSearchUpdate(issue: '系统识别：$error');
+      return;
+    }
+    for (final job in pending) {
+      if (!active()) return;
+      final target = job.target, key = target.key;
+      bool current() =>
+          valid(target) &&
+          (key == null || blocks?.pageRootFor(key) == job.root);
+      if (!current()) continue;
       try {
-        final recognized = await ocr.read(
-          page,
-          hasPdfText: job.value,
-          shouldContinue: shouldContinue,
+        final recognized = await ocr.readPage(
+          () => target.load(repository, current),
+          hasPdfText: job.hasPdfText,
+          shouldContinue: current,
+          committedKey: key,
+          committedVersion: job.root,
         );
-        if (!shouldContinue()) return;
-        if (recognized != null) {
-          final found = _positionedMatches(
+        if (current() && recognized != null) {
+          final hits = _positionedMatches(
             recognized.text,
             recognized.characterBounds,
             NoteSearchSource.ocr,
-            notebook.id,
-            notebook.title,
-            page.id,
-            job.key,
+            target,
             expression,
           );
-          if (found.isNotEmpty) yield NoteSearchUpdate(hits: found);
+          if (hits.isNotEmpty) yield NoteSearchUpdate(hits: hits);
         }
       } catch (error) {
-        if (!shouldContinue()) return;
-        yield NoteSearchUpdate(issue: '第 ${job.key + 1} 页：$error');
+        if (current()) yield target.failure(error);
       }
       await Future<void>.delayed(Duration.zero);
     }
@@ -443,7 +414,7 @@ class NoteSearch {
     _SearchPage page,
   ) async {
     try {
-      final bytes = Uint8List.fromList(utf8.encode(jsonEncode(page.toJson())));
+      final bytes = encodeJson(page.toJson());
       if (bytes.length <= derivedCacheMaxEntryBytes) {
         await cache.put(key, version, bytes);
       }
@@ -452,37 +423,17 @@ class NoteSearch {
     }
   }
 
-  List<NoteSearchHit> _titleHits(
-    String id,
-    String title,
-    String pageId,
-    RegExp pattern,
-  ) => [
-    for (final match in pattern.allMatches(title))
-      NoteSearchHit(
-        noteId: id,
-        noteTitle: title,
-        pageId: pageId,
-        pageIndex: 0,
-        source: NoteSearchSource.title,
-        text: title,
-        start: match.start,
-        end: match.end,
-      ),
-  ];
-
   List<NoteSearchHit> _matches(
     _SearchPage page,
-    String id,
-    String title,
-    String pageId,
-    int pageIndex,
+    _SearchTarget target,
     RegExp pattern,
   ) {
     final hits = <NoteSearchHit>[];
     for (final object in page.objects) {
       final matches = pattern.allMatches(object.text).toList();
       if (matches.isEmpty) continue;
+      final bounds = objectBounds(object);
+      final clip = Rect.fromLTWH(0, 0, object.width, object.height);
       final painter = layoutNoteText(object);
       try {
         for (final match in matches) {
@@ -490,9 +441,7 @@ class NoteSearch {
           for (final box in painter.getBoxesForSelection(
             TextSelection(baseOffset: match.start, extentOffset: match.end),
           )) {
-            final clipped = box.toRect().intersect(
-              Rect.fromLTWH(0, 0, object.width, object.height),
-            );
+            final clipped = box.toRect().intersect(clip);
             if (!clipped.isEmpty) {
               polygons.add(
                 _corners(clipped).map((p) => objectToPage(object, p)).toList(),
@@ -500,18 +449,13 @@ class NoteSearch {
             }
           }
           hits.add(
-            NoteSearchHit(
-              noteId: id,
-              noteTitle: title,
-              pageId: pageId,
-              pageIndex: pageIndex,
-              source: NoteSearchSource.text,
+            target.hit(
+              NoteSearchSource.text,
+              object.text,
+              match,
               objectId: object.id,
-              text: object.text,
-              start: match.start,
-              end: match.end,
               polygons: polygons,
-              anchorBounds: objectBounds(object),
+              anchorBounds: bounds,
             ),
           );
         }
@@ -526,10 +470,7 @@ class NoteSearch {
           pdf.text,
           pdf.characterBounds,
           page.isMarkdown ? NoteSearchSource.text : NoteSearchSource.pdf,
-          id,
-          title,
-          pageId,
-          pageIndex,
+          target,
           pattern,
         ),
       );
@@ -541,19 +482,15 @@ class NoteSearch {
     String text,
     List<Rect> characterBounds,
     NoteSearchSource source,
-    String id,
-    String title,
-    String pageId,
-    int pageIndex,
+    _SearchTarget target,
     RegExp pattern,
   ) {
     final hits = <NoteSearchHit>[];
     for (final match in pattern.allMatches(text)) {
-      final rectangles = characterBounds
-          .sublist(match.start, match.end)
-          .where((r) => !r.isEmpty);
       final lines = <Rect>[];
-      for (final rect in rectangles) {
+      for (var i = match.start; i < match.end; i++) {
+        final rect = characterBounds[i];
+        if (rect.isEmpty) continue;
         if (lines.isNotEmpty) {
           final last = lines.last;
           final overlap = last.intersect(rect);
@@ -572,19 +509,7 @@ class NoteSearch {
       }
       final polygons = lines.map(_corners).toList();
       if (polygons.isEmpty) continue;
-      hits.add(
-        NoteSearchHit(
-          noteId: id,
-          noteTitle: title,
-          pageId: pageId,
-          pageIndex: pageIndex,
-          source: source,
-          text: text,
-          start: match.start,
-          end: match.end,
-          polygons: polygons,
-        ),
-      );
+      hits.add(target.hit(source, text, match, polygons: polygons));
     }
     return hits;
   }

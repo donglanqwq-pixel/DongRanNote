@@ -78,6 +78,65 @@ void researchSnapshot(String stage, Set<String> whole, Set<String> partial) {
 '''
 
 
+def instrument_rows(main):
+    """Capture complete row evidence only in the isolated replay library."""
+    def before(anchor, snippet):
+        nonlocal main
+        main = replace_once(main, anchor, snippet + '\n' + anchor)
+
+    before('  final delimiters = _pairedDelimiterDecisions(entries, clipped, recallAnchors);', '''
+  final diagnosticEntries = {
+    for (final e in entries) e.object.id: <String, dynamic>{
+      'id': e.object.id, 'length': e.length, 'covered': e.covered,
+      'bounds': e.modelBounds, 'removed': removed.contains(e.object.id),
+      'clipped': clipped.contains(e.object.id),
+      'turn': learnedGeometryAllowed && !removed.contains(e.object.id)
+          ? rangeTurnGeometry(e.page, hull) : null,
+      'vertical_reachable': learnedGeometryAllowed && !removed.contains(e.object.id)
+          && e.verticallyReachable,
+    },
+  };
+  final diagnosticRows = <Map<String, dynamic>>[
+    {'stage': 'before_rows', 'entries': diagnosticEntries.values.toList()},
+  ];''')
+    before('    modelRows,', '    diagnosticRows,')
+    before('  List<_RangeRow>? modelRows,', '  List<Map<String, dynamic>> diagnosticRows,')
+    before('      modelRows?.add(row);', '''
+      diagnosticRows.add({...row.modelInput(),
+        'short_marks': [for(final e in shortMarks) e.object.id]});''')
+    before('      if (box.height > median * _rowMaximumHeightRatio) continue;',
+           "      diagnosticRows.last['height_ratio'] = box.height / median;")
+    before('  bool permitsOwnership(', '  String? ownershipFailure;')
+    main = replace_once(main, '  bool permitsOwnership(_InkRegion e, _RangeRow row)',
+                        '  bool permitsOwnership(_InkRegion e, _RangeRow row, String source)')
+    assert main.count('permitsOwnership(e, row)') == 3
+    for tag in ('row_member', 'centered_glyph', 'short_mark'):
+        main = main.replace('permitsOwnership(e, row)', f"permitsOwnership(e, row, '{tag}')", 1)
+    before('      return !allOutside;', '''
+      if (allOutside) diagnosticRows.add({
+        'stage': 'body_ownership_rejection', 'id': id, 'source': source,
+        'anchors': row.anchors.toList(), 'bodies': block.bodies,
+        'hull': [for (final p in hull) [p.dx,p.dy]],
+      });''')
+    before('        rowFailed = true;\n        return false;', "        ownershipFailure = 'context_unavailable';")
+    before('      rowFailed = true;\n      return false;', "      ownershipFailure = 'work_budget';")
+    before('  if (rowFailed || rowBudget.exhausted || splitBudget.exhausted) return false;', '''
+  diagnosticRows.add({'stage': 'body_ownership_budget', 'used': ownershipBudget.used,
+    'limit': ownershipBudget.limit, 'failure': ownershipFailure});
+  diagnosticRows.add({'stage': 'row_end', 'row_failed':rowFailed,
+    'row_budget':rowBudget.exhausted, 'split_budget':splitBudget.exhausted,
+    'glyph_budget':glyphBudget.exhausted, 'proposals':rowProposals.toList()});''')
+    before('  removed.addAll(rowProposals);',
+           "  researchProposal('_completeRowBoundaryStrokes', rowProposals, destination: 'removed');")
+    before('      if (features != null && features.isNotEmpty) {', '''
+      diagnosticRows.add({'stage':'member_budget', 'allowed':features != null});
+      features?.forEach((id, motion) { diagnosticEntries[id]!['member_motion'] = motion; });''')
+    before('  if (rowCompleted && context != null) {', '''
+  diagnosticRows.add({'stage':'learned_budget', 'geometry_work':learnedGeometryWork,
+    'allowed':learnedGeometryAllowed});''')
+    return main
+
+
 def generate(source_root, output):
     source_root, output = Path(source_root).resolve(), Path(output)
     if output.exists():
@@ -129,9 +188,10 @@ def generate(source_root, output):
       }
       break;
 ''')
-    sweep = replace_once(sweep, '  return selected;\n}\n\n({double length, double covered}) _measureBlockCoverage(',
-        "  researchSnapshot('large_final_selection', selected, {});\n  return selected;\n}\n\n({double length, double covered}) _measureBlockCoverage(")
-    names = ('_completeRowBoundaryStrokes', 'learnedWholeProposals', 'recallOwnedMembers',
+    sweep = replace_once(sweep, '  return selected;',
+        "  researchSnapshot('large_final_selection', selected, {});\n  return selected;")
+    main = instrument_rows(main)
+    names = ('learnedWholeProposals', 'recallOwnedMembers',
              '_completeCoveredBodyTails', '_completeBoundedBodyReturns',
              'recallThreeMarkSymbols', 'recallDetachedStemDots',
              'recallUpperRowMembers', '_completeColumnMembers', '_completeLongRowSymbols',
@@ -153,6 +213,8 @@ def generate(source_root, output):
             content = replace_once(content, "part of '../scribble_eraser.dart';",
                                     "part of '../traced_eraser.dart';")
         content, wrapped = wrap_proposals(content, names)
+        if name == 'traced_eraser.dart':
+            wrapped.insert(0, '_completeRowBoundaryStrokes')
         files[name], hooks[name] = content, wrapped
     output.mkdir(parents=True)
     for name, content in files.items():

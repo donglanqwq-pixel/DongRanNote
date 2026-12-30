@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -9,10 +10,7 @@ void main() {
   testWidgets('phone settings waits for drawer dismissal and returns closed', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(390, 844));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.saveSettings({libraryBackgroundSettingKey: null});
     final note = await repo.createNotebook('原稿');

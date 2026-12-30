@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -18,9 +19,7 @@ void main() {
   testWidgets('a lasso tap picks just the front object even in a group', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1100, 840);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1100, 840));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final note = Notebook(
       id: 'fixture',
@@ -126,9 +125,7 @@ void main() {
   testWidgets('glass already samples the backdrop in its intermediate frames', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390, 420);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(390, 420));
     final capture = GlobalKey();
     late StateSetter change;
     var reveal = 0.0;

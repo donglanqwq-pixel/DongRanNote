@@ -1,7 +1,5 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +8,8 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -20,10 +20,7 @@ void main() {
             ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
           .load();
     }
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
   for (final variant in [
     (const Size(1180, 900), false, 1.0),
@@ -41,17 +38,16 @@ void main() {
         previousErrorHandler?.call(details);
       };
       addTearDown(() => FlutterError.onError = previousErrorHandler);
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = FakeViewPadding(
-        top: 24,
-        bottom: 20,
-        left: size.width == 844 ? 44 : 0,
-        right: size.width == 844 ? 20 : 0,
+      tester.useView(
+        size,
+        padding: FakeViewPadding(
+          top: 24,
+          bottom: 20,
+          left: size.width == 844 ? 44 : 0,
+          right: size.width == 844 ? 20 : 0,
+        ),
+        textScale: variant.$3,
       );
-      tester.platformDispatcher.textScaleFactorTestValue = variant.$3;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final store = MemoryKeyValueStore();
       final repo = await LibraryRepository.open(store: store);
       await repo.saveSettings({'theme': variant.$2 ? 'dark' : 'light'});
@@ -120,19 +116,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/reusable-content/$tag-$stage.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes);
-          image.dispose();
         });
       }
 

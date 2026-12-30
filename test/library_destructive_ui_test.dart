@@ -1,10 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
@@ -12,6 +6,8 @@ import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
 
@@ -24,20 +20,8 @@ void main() {
     testWidgets('destructive commands, selection and confirmation $name', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        for (final font in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-        }.entries) {
-          await (FontLoader(
-            font.key,
-          )..addFont(loadFontFixture(font.value))).load();
-        }
-      });
+      tester.useView(size);
+      await tester.runAsync(loadTestFonts);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('课堂笔记');
       final folder = await repo.createFolder('课堂资料');
@@ -63,29 +47,12 @@ void main() {
 
       Future<void> capture(String stage) async {
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          try {
-            final data = await image.toByteData(
-              format: ui.ImageByteFormat.rawRgba,
-            );
-            final raster = img.Image.fromBytes(
-              width: image.width,
-              height: image.height,
-              bytes: data!.buffer,
-              numChannels: 4,
-              order: img.ChannelOrder.rgba,
-            );
-            final file = File(
-              'artifacts/reports/verification/command-shell-20261125/$name-$stage.jpg',
-            );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(img.encodeJpg(raster, quality: 88));
-          } finally {
-            image.dispose();
-          }
+          await saveTestFrame(
+            boundary,
+            'artifacts/reports/verification/command-shell-20261125/$name-$stage.jpg',
+            jpegQuality: 88,
+            rawRgba: true,
+          );
         });
       }
 

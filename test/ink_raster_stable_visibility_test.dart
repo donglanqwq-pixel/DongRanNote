@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,49 @@ import 'package:lightweight_notes/ui/ink_raster_cache.dart';
 import 'ink_raster_progressive_test.dart' show drain;
 
 void main() {
+  testWidgets(
+    'a re-used key cannot publish the previous owner’s pending pixels',
+    (tester) async {
+      final cache = InkRasterCache();
+      addTearDown(cache.dispose);
+      final started = Completer<void>();
+      final release = Completer<void>();
+      void demand(double density, {InkRasterPreparation? prepare}) {
+        cache.requestVisible(
+          key: 'reused',
+          size: const ui.Size(20, 20),
+          pixelScale: density,
+          paperPixelScale: density,
+          viewport: const ui.Rect.fromLTWH(0, 0, 20, 20),
+          settled: true,
+          draw: (canvas) =>
+              canvas.drawColor(const ui.Color(0xff000000), ui.BlendMode.src),
+          prepareVector: prepare,
+        );
+      }
+
+      demand(
+        2,
+        prepare: (region, report) async {
+          started.complete();
+          await release.future;
+          final recorder = ui.PictureRecorder();
+          ui.Canvas(recorder);
+          return recorder.endRecording();
+        },
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(started.isCompleted, isTrue);
+      cache.release('reused');
+      demand(1);
+      release.complete();
+      await drain(tester, cache);
+      expect(cache.builds, 1);
+      expect(cache.pixelScaleFor('reused'), 1);
+      expect(cache.paperPixelScaleFor('reused'), 1);
+    },
+  );
+
   testWidgets(
     'unchanged visibility and pixel-free releases do not retry blocked density',
     (tester) async {

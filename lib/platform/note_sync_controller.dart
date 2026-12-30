@@ -2,10 +2,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
-import 'note_sync_local_enrollment.dart';
 import 'note_file_delivery.dart';
 
-export 'note_sync_local_enrollment.dart';
 export 'note_file_delivery.dart';
 
 class NoteLoginRequest {
@@ -17,7 +15,15 @@ class NoteLoginRequest {
       Uri.parse('$center/app/').replace(fragment: 'authorize=$id');
 }
 
-enum NoteSyncEnrollment { newDevice, existingDevice, sameDevice }
+String notePlatformName(String platform) => switch (platform.toLowerCase()) {
+  'windows' => 'Windows',
+  'android' => 'Android',
+  'ios' => 'iOS',
+  'ipados' => 'iPadOS',
+  'macos' || 'mac' => 'macOS',
+  'linux' => 'Linux',
+  _ => platform,
+};
 
 class NoteSyncDevice {
   static String? displayName(String? name, String platform) {
@@ -47,28 +53,18 @@ class NoteSyncDevice {
   );
   final String deviceId, name, platform, applicationId, installationId, spaceId;
 
-  String get platformName => switch (platform.toLowerCase()) {
-    'windows' => 'Windows',
-    'android' => 'Android',
-    'ios' => 'iOS',
-    'ipados' => 'iPadOS',
-    'macos' || 'mac' => 'macOS',
-    'linux' => 'Linux',
-    _ => platform,
-  };
+  String get platformName => notePlatformName(platform);
 
   (String, String, String, String) get route =>
       (deviceId, applicationId, installationId, spaceId);
-
-  Map<String, String> toJson() => {
-    'deviceId': deviceId,
-    'name': name,
-    'platform': platform,
-    'applicationId': applicationId,
-    'installationId': installationId,
-    'spaceId': spaceId,
-  };
 }
+
+/// Both lists describe the same authenticated directory read. Only the first
+/// list is eligible for notebook exchange; a file target may be another app.
+typedef NoteDeviceCatalog = ({
+  List<NoteSyncDevice> notes,
+  List<NoteFileRecipient> files,
+});
 
 /// Account scope is application-wide. A locally removed peer can still have
 /// an active login, and one device can have multiple Note installations.
@@ -101,10 +97,17 @@ class NoteSyncAccount {
   final Object session;
 }
 
+enum NoteExchangeState { off, waiting, exchanging, connected, conflict, failed }
+
 /// Application-facing state; native handles and credentials stay on the SDK
 /// executor. UI commands represent user choices, never transport queue entries.
 abstract class NoteSyncController extends ChangeNotifier
     implements NoteFileDeliveryController {
+  bool get supportsLibraryExchange => false;
+  NoteExchangeState exchangeState(NoteSyncDevice device) =>
+      NoteExchangeState.off;
+  Future<void> setLibraryExchange(NoteSyncDevice device, bool enabled) =>
+      Future.error(UnsupportedError('当前平台暂不支持笔记同步'));
   @override
   bool get supportsFileDelivery => false;
 
@@ -131,15 +134,6 @@ abstract class NoteSyncController extends ChangeNotifier
   @override
   Future<void> cancelFileTransfer(String requestId) =>
       Future.error(UnsupportedError('当前平台尚无文件发送入口'));
-  bool get supportsLocalEnrollment => false;
-  Future<List<NoteSyncLocalApp>> localTrustedApps() =>
-      Future.error(UnsupportedError('当前平台不支持同机加入'));
-  Future<NoteSyncLocalScope> localEnrollmentScope() =>
-      Future.error(UnsupportedError('当前平台不支持同机加入'));
-  Future<void> setLocalEnrollmentScope(
-    NoteSyncLocalScope scope,
-    List<NoteSyncLocalApp> approved,
-  ) => Future.error(UnsupportedError('当前平台不支持同机加入'));
   bool get supported;
   bool get loading;
   bool get initializationFailed => false;
@@ -193,13 +187,6 @@ abstract class NoteSyncController extends ChangeNotifier
   Future<void> foregroundExecutionOpportunity({
     bool afterSuspension = false,
   }) async {}
-  Future<void> configure({
-    required String origin,
-    required String prefix,
-    required NoteSyncEnrollment mode,
-    required String name,
-    required String secret,
-  });
   Future<void> refresh();
   Future<void> close();
 }

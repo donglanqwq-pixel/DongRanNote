@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -9,6 +10,7 @@ import 'menu_motion.dart';
 
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../core/serial_queue.dart';
 import '../core/models.dart';
 import '../data/export_service.dart';
 
@@ -33,11 +35,45 @@ class ExportPreviewStrip extends StatefulWidget {
 
 class _ExportPreviewStripState extends State<ExportPreviewStrip> {
   final _scroll = ScrollController();
-  final _queue = _PreviewQueue();
+  final _renders = SerialQueue();
+
+  // The same bytes are also the key of Flutter's decoded MemoryImage.
+  // Keep recent pages, not their widgets or an entire notebook of bitmaps.
+  final _recent = LinkedHashMap<NotePage, Uint8List>.identity();
+  static const _capacity = 12;
+
+  Uint8List? _lookup(NotePage page) {
+    final bytes = _recent.remove(page);
+    if (bytes != null) _recent[page] = bytes;
+    return bytes;
+  }
+
+  void _remember(NotePage page, Uint8List bytes) {
+    _recent[page] = bytes;
+    if (_recent.length > _capacity) {
+      final oldest = _recent.remove(_recent.keys.first)!;
+      imageCache.evict(MemoryImage(oldest), includeLive: false);
+    }
+  }
+
+  void _clearPreviews({bool closing = false}) {
+    for (final bytes in _recent.values) {
+      final key = MemoryImage(bytes);
+      // Visible images are released when their crossfade ends.
+      if (closing || !imageCache.statusForKey(key).live) imageCache.evict(key);
+    }
+    _recent.clear();
+  }
 
   @override
   void didUpdateWidget(covariant ExportPreviewStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!_ExportPreviewState._sameAppearance(
+      oldWidget.options,
+      widget.options,
+    )) {
+      _clearPreviews();
+    }
     final oldIds = oldWidget.pages.map((entry) => entry.page.id).join('\n');
     final newIds = widget.pages.map((entry) => entry.page.id).join('\n');
     if (oldIds != newIds) {
@@ -49,6 +85,7 @@ class _ExportPreviewStripState extends State<ExportPreviewStrip> {
 
   @override
   void dispose() {
+    _clearPreviews(closing: true);
     _scroll.dispose();
     super.dispose();
   }
@@ -62,7 +99,7 @@ class _ExportPreviewStripState extends State<ExportPreviewStrip> {
       );
     }
     return _PreviewQueueScope(
-      queue: _queue,
+      strip: this,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final itemWidth = math.min(180.0, constraints.maxWidth * .8);
@@ -133,20 +170,12 @@ class _ExportPreviewStripState extends State<ExportPreviewStrip> {
   }
 }
 
-// All visible tiles share one render/decode flight. Disposed or superseded
-// requests are checked again when their turn arrives, before touching media.
-class _PreviewQueue {
-  Future<void> _tail = Future<void>.value();
-  Future<void> run(Future<void> Function() task) =>
-      _tail = _tail.then((_) => task());
-}
-
 class _PreviewQueueScope extends InheritedWidget {
-  const _PreviewQueueScope({required this.queue, required super.child});
-  final _PreviewQueue queue;
+  const _PreviewQueueScope({required this.strip, required super.child});
+  final _ExportPreviewStripState strip;
   @override
   bool updateShouldNotify(_PreviewQueueScope oldWidget) =>
-      queue != oldWidget.queue;
+      strip != oldWidget.strip;
 }
 
 /// A bounded, single-page preview of the current export appearance.
@@ -176,6 +205,7 @@ class _ExportPreviewState extends State<ExportPreview> {
   bool _loading = true;
   Uint8List? _bytes;
   String? _error;
+  _ExportPreviewStripState? _strip;
 
   @override
   void initState() {
@@ -195,6 +225,7 @@ class _ExportPreviewState extends State<ExportPreview> {
   static bool _sameAppearance(ExportOptions a, ExportOptions b) =>
       a.format == b.format &&
       a.includeBackground == b.includeBackground &&
+      a.includeInk == b.includeInk &&
       a.scale == b.scale &&
       a.quality == b.quality &&
       a.watermark == b.watermark &&
@@ -209,13 +240,22 @@ class _ExportPreviewState extends State<ExportPreview> {
   void _schedule() {
     _timer?.cancel();
     _ready = false;
+    _revision++;
+    _strip = context.getInheritedWidgetOfExactType<_PreviewQueueScope>()?.strip;
+    final cached = _strip?._lookup(widget.page);
+    _error = null;
+    if (cached != null) {
+      _pending = null;
+      _bytes = cached;
+      _loading = false;
+      return;
+    }
     _pending = (
       page: widget.page,
       options: widget.options,
-      revision: ++_revision,
+      revision: _revision,
     );
     _loading = true;
-    _error = null;
     _timer = Timer(_debounce, () {
       _ready = true;
       unawaited(_drain());
@@ -228,13 +268,11 @@ class _ExportPreviewState extends State<ExportPreview> {
     _pending = null;
     _ready = false;
     _rendering = true;
-    final queue = context
-        .getInheritedWidgetOfExactType<_PreviewQueueScope>()
-        ?.queue;
-    if (queue == null) {
+    final strip = _strip;
+    if (strip == null) {
       await _renderRequest(request);
     } else {
-      await queue.run(() => _renderRequest(request));
+      await strip._renders.run(() => _renderRequest(request));
     }
   }
 
@@ -244,17 +282,28 @@ class _ExportPreviewState extends State<ExportPreview> {
     Uint8List? candidate;
     try {
       if (!mounted || request.revision != _revision) return;
-      candidate = await widget.render(request.page, request.options);
-      if (!mounted || request.revision != _revision) return;
+      final strip = _strip;
+      final owner = strip?.context ?? context;
+      // A previous tile for this page may have finished while we were queued.
+      candidate =
+          strip?._lookup(request.page) ??
+          await widget.render(request.page, request.options);
+      bool current() => strip == null
+          ? mounted && request.revision == _revision
+          : strip.mounted &&
+                _sameAppearance(strip.widget.options, request.options);
+      if (!owner.mounted || !current()) return;
       Object? decodeError;
       // Include decoding in the single flight: Image.memory reuses this cache
       // entry, rather than starting overlapping decodes for transient options.
       await precacheImage(
         MemoryImage(candidate),
-        context,
+        owner,
         onError: (error, stack) => decodeError = error,
       );
       if (decodeError != null) throw decodeError!;
+      if (!current()) return;
+      strip?._remember(request.page, candidate);
       if (!mounted || request.revision != _revision) return;
       setState(() {
         _bytes = candidate;
@@ -269,7 +318,9 @@ class _ExportPreviewState extends State<ExportPreview> {
         });
       }
     } finally {
-      if (candidate != null && !identical(candidate, _bytes)) {
+      if (candidate != null &&
+          !identical(candidate, _bytes) &&
+          _strip?._recent.containsValue(candidate) != true) {
         unawaited(MemoryImage(candidate).evict());
       }
       _rendering = false;
@@ -284,8 +335,6 @@ class _ExportPreviewState extends State<ExportPreview> {
     _timer?.cancel();
     _pending = null;
     _revision++;
-    final bytes = _bytes;
-    if (bytes != null) unawaited(MemoryImage(bytes).evict());
     super.dispose();
   }
 
@@ -313,7 +362,11 @@ class _ExportPreviewState extends State<ExportPreview> {
                   duration: const Duration(milliseconds: 120),
                   child: _bytes == null
                       ? const SizedBox.shrink()
-                      : _PreviewImage(key: ObjectKey(_bytes), bytes: _bytes!),
+                      : _PreviewImage(
+                          key: ObjectKey(_bytes),
+                          bytes: _bytes!,
+                          strip: _strip,
+                        ),
                 ),
                 NotePresence(
                   visible: _loading,
@@ -361,8 +414,9 @@ class _ExportPreviewState extends State<ExportPreview> {
 // Keep the old cache entry until the content transition actually removes its image.
 // Evicting at render completion would make an outgoing frame decode it again.
 class _PreviewImage extends StatefulWidget {
-  const _PreviewImage({super.key, required this.bytes});
+  const _PreviewImage({super.key, required this.bytes, required this.strip});
   final Uint8List bytes;
+  final _ExportPreviewStripState? strip;
 
   @override
   State<_PreviewImage> createState() => _PreviewImageState();
@@ -371,7 +425,9 @@ class _PreviewImage extends StatefulWidget {
 class _PreviewImageState extends State<_PreviewImage> {
   @override
   void dispose() {
-    unawaited(MemoryImage(widget.bytes).evict());
+    if (widget.strip?._recent.containsValue(widget.bytes) != true) {
+      unawaited(MemoryImage(widget.bytes).evict());
+    }
     super.dispose();
   }
 

@@ -1,12 +1,9 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/editor_controller.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -20,26 +17,18 @@ import 'package:lightweight_notes/ui/note_menu.dart';
 // ignore: depend_on_referenced_packages
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
   await tester.runAsync(() async {
-    final frame =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    final rgba = (await frame.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-    final image = img.Image.fromBytes(
-      width: frame.width,
-      height: frame.height,
-      bytes: rgba.buffer,
-      numChannels: 4,
-    );
-    final file = File(
+    await saveTestFrame(
+      key,
       'artifacts/reports/verification/notebook-opening/$name.jpg',
+      jpegQuality: 75,
+      rawRgba: true,
     );
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(img.encodeJpg(image, quality: 75));
-    frame.dispose();
   });
 }
 
@@ -460,18 +449,7 @@ void main() {
         addTearDown(tester.view.reset);
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
 
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
 
         final store = _DelayedPages();
         final repo = await _cold(store);
@@ -881,38 +859,22 @@ void main() {
     testWidgets(
       'long-book library entry is writable before blocked remaining reads; close waits and saves whole book narrow=$narrow',
       (tester) async {
-        tester.view.physicalSize = narrow
-            ? const Size(390, 844)
-            : const Size(1100, 850);
-        tester.view.padding = FakeViewPadding(
-          top: narrow ? 44 : 0,
-          bottom: narrow ? 34 : 0,
+        tester.useView(
+          narrow
+              ? const Size(390, 844)
+              : const Size(1100, 850),
+          safeArea: FakeViewPadding(
+            top: narrow ? 44 : 0,
+            bottom: narrow ? 34 : 0,
+          ),
+          textScale: narrow ? 1.5 : 1,
         );
-        tester.view.viewPadding = FakeViewPadding(
-          top: narrow ? 44 : 0,
-          bottom: narrow ? 34 : 0,
-        );
-        tester.platformDispatcher.textScaleFactorTestValue = narrow ? 1.5 : 1;
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
         final store = _DelayedPages();
         final repo = await _cold(store, linked: narrow);
         if (narrow) {
           await repo.saveSettings({...repo.settings, 'theme': 'dark'});
         }
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final renderKey = GlobalKey();
         await tester.pumpWidget(
           RepaintBoundary(

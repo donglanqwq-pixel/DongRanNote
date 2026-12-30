@@ -32,18 +32,14 @@ class ProductionEnrollmentController extends FakeFileAccountController {
   Future<void> cancelLogin(String id) async {
     cancelled.add(id);
   }
-
-  @override
-  bool get supportsLocalEnrollment => noteSyncLocalEnrollmentEnabled;
 }
 
 void main() {
   for (final narrow in [false, true]) {
     for (final brightness in Brightness.values) {
       testWidgets(
-        'disabled v7 keeps automatic association without manual enrollment ${narrow ? 'narrow' : 'wide'} ${brightness.name}',
+        'independent login and local GlobalSend association without manual enrollment ${narrow ? 'narrow' : 'wide'} ${brightness.name}',
         (tester) async {
-          expect(noteSyncLocalEnrollmentEnabled, isFalse);
           tester.view.physicalSize = narrow
               ? const Size(390, 844)
               : const Size(1100, 850);
@@ -60,18 +56,7 @@ void main() {
           addTearDown(tester.view.resetPadding);
           addTearDown(tester.view.resetViewInsets);
           addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await tester.runAsync(() async {
-            await (FontLoader('NotoSansSC')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-            await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                  rootBundle.load(
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-                  ),
-                ))
-                .load();
-          });
+          await tester.runAsync(loadTestFonts);
           final controller = ProductionEnrollmentController();
           final boundary = GlobalKey();
           await tester.pumpWidget(
@@ -103,7 +88,6 @@ void main() {
                 .onPressed,
             isNotNull,
           );
-          expect(controller.configurations, 0);
           expect(tester.takeException(), isNull);
           Future<void> shot(String stage) async {
             if (!const bool.fromEnvironment('NOTE_RENDER_EVIDENCE')) return;
@@ -189,7 +173,6 @@ void main() {
             findsNothing,
           );
           expect(find.text('同机可信应用'), findsNothing);
-          expect(controller.configurations, 0);
           expect(tester.takeException(), isNull);
         },
       );

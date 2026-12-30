@@ -57,6 +57,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.4.1"
+  cipherlib:
+    dependency: transitive
+    description:
+      name: cipherlib
+      sha256: "667e16a94f26edccdd1c1f2cc75e370c89c1518639015c216a7deaa6f8b7989f"
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.11.0"
   clock:
     dependency: transitive
     description:
@@ -81,6 +89,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.19.1"
+  convertlib:
+    dependency: transitive
+    description:
+      name: convertlib
+      sha256: "57c9536bb6d413ce0724494e0aa8cadeae564b4dc3524b8df583689f897beaf2"
+      url: "https://pub.dev"
+    source: hosted
+    version: "4.4.4"
   cross_file:
     dependency: "direct main"
     description:
@@ -97,14 +113,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.0.8"
-  cupertino_icons:
-    dependency: "direct main"
-    description:
-      name: cupertino_icons
-      sha256: "41e005c33bd814be4d3096aff55b1908d419fde52ca656c8c47719ec745873cd"
-      url: "https://pub.dev"
-    source: hosted
-    version: "1.0.9"
   cupertino_ui:
     dependency: "direct main"
     description:
@@ -254,6 +262,14 @@ packages:
       relative: true
     source: path
     version: "0.1.0"
+  hashlib:
+    dependency: transitive
+    description:
+      name: hashlib
+      sha256: e994998fcd22683958cdfb84b62e289e7de288a39bb7bb39611df89eb96b500b
+      url: "https://pub.dev"
+    source: hosted
+    version: "4.2.6"
   hooks:
     dependency: transitive
     description:
@@ -594,6 +610,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.13.1"
+  pdfcore:
+    dependency: "direct main"
+    description:
+      name: pdfcore
+      sha256: dc3d114cd821a556b46026332e66402a62370f9a19482586ca71f6911a937e8e
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.1.3"
   pdfium_dart:
     dependency: transitive
     description:
@@ -944,13 +968,21 @@ packages:
     source: hosted
     version: "7.0.1"
   yaml:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: yaml
       sha256: f67cdd8e07d3c6329146aaef1ba043542b3134c12489f553ca9a7435d1068aea
       url: "https://pub.dev"
     source: hosted
     version: "3.1.4"
+  zcodec:
+    dependency: transitive
+    description:
+      name: zcodec
+      sha256: "55e349d95763f15cd5fb06634b43076eeb946233a23b37440ac75e47752da061"
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.2.7"
 sdks:
   dart: ">=3.13.2 <4.0.0"
   flutter: ">=3.47.0"

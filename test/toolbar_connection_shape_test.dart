@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -143,9 +144,7 @@ void main() {
   testWidgets(
     'hidden connection cannot escape rounded toolbar; fade is shared',
     (tester) async {
-      tester.view.physicalSize = const Size(420, 300);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(420, 300));
       final changes = ValueNotifier(0), capture = GlobalKey();
       var opacity = 0.0, hasPanel = true;
       late StateSetter update;

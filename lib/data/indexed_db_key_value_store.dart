@@ -157,6 +157,14 @@ class IndexedDbKeyValueStore
         pendingDeletes.contains('catalog');
     final compareCatalog = changesCatalog && _catalogObserved;
     final expectedDigest = _catalogDigest;
+    final nextDigest = _digest(pendingWrites['catalog']);
+    // A byte-identical catalog still participates in the atomic comparison.
+    // It need not be written again for drafts, navigation or housekeeping.
+    if (compareCatalog &&
+        !pendingDeletes.contains('catalog') &&
+        nextDigest == expectedDigest) {
+      pendingWrites.remove('catalog');
+    }
     await _transaction(idbModeReadWrite, (records) async {
       if (compareCatalog) {
         // IndexedDB serializes read/write transactions for this object store.
@@ -202,7 +210,7 @@ class IndexedDbKeyValueStore
     });
     if (changesCatalog) {
       _catalogObserved = true;
-      _catalogDigest = _digest(pendingWrites['catalog']);
+      _catalogDigest = nextDigest;
     }
   }
 

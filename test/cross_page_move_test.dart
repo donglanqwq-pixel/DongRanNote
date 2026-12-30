@@ -88,6 +88,43 @@ void expectRestoredPages(Notebook actual, Notebook expected) {
 }
 
 void main() {
+  test(
+    'successive drag frames onto an automatic blank keep one logical stroke',
+    () {
+      final source = fixture();
+      addTearDown(source.dispose);
+      final editor = EditorController(
+        source.notebook.copyWith(
+          pages: [
+            source.page,
+            source.notebook.pages.last.copyWith(automaticBlank: true),
+          ],
+        ),
+        automaticBlankPages: 1,
+      );
+      addTearDown(editor.dispose);
+      editor.selectIds({'ink'});
+      editor.beginTransaction();
+      for (final dy in [160.0, 165.0, 170.0]) {
+        editor.moveSelectionAcrossPages(Offset(0, dy));
+        final pages = editor.notebook.pages;
+        expect(pages, hasLength(3));
+        expect(pages.last.automaticBlank, isTrue);
+        expect(pages.take(2).map((p) => p.objects.single.crossPageId), [
+          'ink',
+          'ink',
+        ]);
+      }
+      editor.commitTransaction();
+      expect(editor.selectedObjects, hasLength(1));
+      editor.undo();
+      expect(editor.notebook.pages, hasLength(2));
+      editor.redo();
+      editor.deleteSelection();
+      expect(editor.notebook.pages.every((p) => p.objects.isEmpty), isTrue);
+    },
+  );
+
   test('a cross-page stroke survives full backup and restore', () async {
     final editor = fixture();
     addTearDown(editor.dispose);

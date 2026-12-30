@@ -12,7 +12,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'package:lightweight_notes/ui/settings_screen.dart' as settings;
 
 import 'support/font_fixtures.dart';
 
@@ -162,18 +162,9 @@ void main() {
           );
           addTearDown(tester.view.reset);
           addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await tester.runAsync(() async {
-            await (FontLoader('sans-serif')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-            await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                  rootBundle.load(
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-                  ),
-                ))
-                .load();
-          });
+          await tester.runAsync(
+            () => loadTestFonts([FixtureFont.genericSans, FixtureFont.lucide]),
+          );
           final store = _SlowNotebookStore();
           final repo = await LibraryRepository.open(store: store);
           final note = await repo.createNotebook('Panel latency');

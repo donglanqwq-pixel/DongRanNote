@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -13,14 +12,62 @@ import 'paper_appearance.dart';
 import 'scribble_eraser.dart';
 import 'scribble_contact.dart';
 
+part 'selection_projection.dart';
+
+typedef _Selected = ({int pageIndex, NoteObject object, NoteObject view});
+
+/// Early history and pending saves share one page attachment. Once those
+/// snapshots expire the controller no longer holds the opening manuscript.
+class _OpeningPage {
+  _OpeningPage(NotePage page)
+    : id = page.id,
+      originals = {
+        for (final object in page.objects)
+          if (object.crossPageId != null) object.id: object,
+      };
+
+  final String id;
+  final Map<String, NoteObject> originals;
+  late Notebook baseline;
+  late int index;
+
+  NotePage protect(NotePage page) => originals.isEmpty
+      ? page
+      : page.copyWith(
+          objects: [
+            for (final object in page.objects)
+              originals.containsKey(object.id)
+                  ? object.copyWith(locked: true)
+                  : object,
+          ],
+        );
+
+  NotePage restore(NotePage page) => originals.isEmpty
+      ? page
+      : page.copyWith(
+          objects: [
+            for (final object in page.objects) originals[object.id] ?? object,
+          ],
+        );
+
+  Notebook attach(Notebook partial) {
+    if (partial.id != baseline.id || partial.pages.single.id != id) {
+      throw StateError('未加载完整笔记时不能改变页面结构');
+    }
+    final pages = List.of(baseline.pages);
+    pages[index] = restore(partial.pages.single);
+    return partial.copyWith(pages: pages);
+  }
+}
+
 class _EditorSnapshot {
-  _EditorSnapshot(
+  const _EditorSnapshot(
     this.notebook,
     this.pageId,
-    Map<String, Set<String>> selection,
-  ) : selection = {
-        for (final entry in selection.entries) entry.key: Set.of(entry.value),
-      };
+    this.selection, {
+    required this.opening,
+  });
+  final _OpeningPage? opening;
   final Notebook notebook;
   final String pageId;
   final Map<String, Set<String>> selection;
@@ -65,8 +112,6 @@ class EditorController extends ChangeNotifier {
     bool notebookComplete = true,
     EditorClipboard? clipboard,
   }) : _notebook = notebook,
-       _notebookComplete = notebookComplete,
-       _openingPageId = notebookComplete ? null : notebook.pages.single.id,
        clipboard = clipboard ?? sharedClipboard {
     if (notebook.pages.isEmpty) throw ArgumentError('笔记至少需要一页');
     if (automaticBlankPages < 0 || automaticBlankPages > 10) {
@@ -74,23 +119,10 @@ class EditorController extends ChangeNotifier {
     }
     if (!notebookComplete) {
       final first = notebook.pages.single;
-      for (final object in first.objects) {
-        if (object.crossPageId != null) {
-          _openingProtectedObjects[object.id] = object;
-        }
+      final opening = _opening = _OpeningPage(first);
+      if (opening.originals.isNotEmpty) {
+        notebook = notebook.copyWith(pages: [opening.protect(first)]);
       }
-      notebook = notebook.copyWith(
-        pages: [
-          first.copyWith(
-            objects: [
-              for (final object in first.objects)
-                _openingProtectedObjects.containsKey(object.id)
-                    ? object.copyWith(locked: true)
-                    : object,
-            ],
-          ),
-        ],
-      );
     }
     _notebook = _extendPages(notebook);
     _index.rebuild(page.objects);
@@ -101,61 +133,41 @@ class EditorController extends ChangeNotifier {
   final int automaticBlankPages;
   final EditorClipboard clipboard;
   Notebook _notebook;
-  bool _notebookComplete;
-  final String? _openingPageId;
-  final _openingProtectedObjects = <String, NoteObject>{};
-  final _openingOriginalObjects = <String, NoteObject>{};
-  Notebook? _completedOpeningBaseline;
-  bool get notebookComplete => _notebookComplete;
+  _OpeningPage? _opening;
+  bool get notebookComplete => _opening == null;
+  Map<String, NoteObject> get _openingProtectedObjects =>
+      _opening?.originals ?? const {};
   bool get hasOpeningProtectedSelection =>
-      !_notebookComplete && selection.any(_openingProtectedObjects.containsKey);
-  static NotePage _restoreOpeningPage(
-    NotePage page,
-    Map<String, NoteObject> originals,
-  ) => originals.isEmpty
-      ? page
-      : page.copyWith(
-          objects: [
-            for (final object in page.objects) originals[object.id] ?? object,
-          ],
-        );
+      !notebookComplete && selection.any(_openingProtectedObjects.containsKey);
 
-  Notebook get recoverableNotebook => _notebookComplete
-      ? _notebook
-      : _notebook.copyWith(
-          pages: [
-            for (final page in _notebook.pages)
-              _restoreOpeningPage(page, _openingProtectedObjects),
-          ],
-        );
+  Notebook get recoverableNotebook {
+    final opening = _opening;
+    return opening == null
+        ? _notebook
+        : _notebook.copyWith(pages: [opening.restore(_notebook.pages.single)]);
+  }
 
-  /// Materialize an admitted early autosave, not the potentially newer live
-  /// editor state. Callers must distinguish early snapshots from later edits
-  /// that intentionally delete pages back to a single paper.
-  Notebook materializeOpeningSnapshot(Notebook partial) {
-    final full = _completedOpeningBaseline;
-    if (!_notebookComplete ||
-        full == null ||
-        partial.id != full.id ||
-        partial.pages.length != 1 ||
-        partial.pages.single.id != _openingPageId) {
-      throw StateError('笔记尚未完整读取，不能保存局部快照');
-    }
-    final index = full.pages.indexWhere((page) => page.id == _openingPageId);
-    return _extendPages(
-      partial.copyWith(
-        pages: [
-          ...full.pages.take(index),
-          _restoreOpeningPage(partial.pages.single, _openingOriginalObjects),
-          ...full.pages.skip(index + 1),
-        ],
-      ),
-    );
+  /// Capture this edit, not the live page at the time the write finally runs.
+  Notebook Function()? captureOpeningEdit() {
+    final opening = _opening;
+    if (opening == null) return null;
+    final edit = _notebook;
+    return () {
+      if (!notebookComplete) throw StateError('笔记尚未完整读取，不能保存局部快照');
+      return _extendPages(opening.attach(edit));
+    };
   }
 
   int _pageIndex = 0;
-  final Map<String, Set<String>> _selectionByPage = {};
-  Set<String> get _selection => _selectionByPage.putIfAbsent(page.id, () => {});
+  // Selection changes publish a new value. Readers and both history stacks
+  // can safely retain it without copying every selected ID on each access.
+  Map<String, Set<String>> _selectionByPage = const {};
+  static Map<String, Set<String>> _freezeSelection(
+    Map<String, Set<String>> value,
+  ) => Map.unmodifiable({
+    for (final e in value.entries)
+      if (e.value.isNotEmpty) e.key: Set<String>.unmodifiable(e.value),
+  });
   final SpatialIndex _index = SpatialIndex();
   final List<_EditCommand> _undo = [], _redo = [];
   _EditorSnapshot? _transaction;
@@ -163,17 +175,25 @@ class EditorController extends ChangeNotifier {
   int revision = 0;
   int committedRevision = 0;
   Notebook get notebook => _notebook;
+
+  ContinuousPageLayout? _layout;
+  ContinuousPageLayout get pageLayout {
+    final current = _layout;
+    if (current != null &&
+        current.pageGap == _notebook.pageGap &&
+        identical(current.pages, _notebook.pages)) {
+      return current;
+    }
+    return _layout = ContinuousPageLayout.forNotebook(_notebook, current);
+  }
+
   int get pageIndex => _pageIndex;
   NotePage get page => _notebook.pages[_pageIndex];
-  Set<String> get selection => UnmodifiableSetView(_selection);
-  bool get hasSelection => _selectionByPage.values.any((ids) => ids.isNotEmpty);
-  Map<String, Set<String>> get selectionByPage => Map.unmodifiable({
-    for (final entry in _selectionByPage.entries)
-      if (entry.value.isNotEmpty)
-        entry.key: Set<String>.unmodifiable(entry.value),
-  });
+  Set<String> get selection => selectionForPage(page.id);
+  bool get hasSelection => _selectionByPage.isNotEmpty;
+  Map<String, Set<String>> get selectionByPage => _selectionByPage;
   Set<String> selectionForPage(String pageId) =>
-      Set.unmodifiable(_selectionByPage[pageId] ?? const <String>{});
+      _selectionByPage[pageId] ?? const <String>{};
 
   final Map<String, ({String pageId, String objectId, Offset origin})>
   _viewSources = {};
@@ -214,21 +234,24 @@ class EditorController extends ChangeNotifier {
     return id;
   }
 
-  List<({int pageIndex, NoteObject object, NoteObject view})> _selectedRecords(
+  List<_Selected> _selectedRecords(
     Notebook note,
     Map<String, Set<String>> selection,
     String focusId,
   ) {
-    if (!selection.values.any((ids) => ids.isNotEmpty)) return [];
-    final focus = note.pages.indexWhere((p) => p.id == focusId);
+    if (selection.isEmpty) return [];
+    final focus = identical(note, _notebook) && page.id == focusId
+        ? _pageIndex
+        : note.pages.indexWhere((p) => p.id == focusId);
     // Off-page views need document coordinates and collision-safe synthetic
     // IDs. Local selection (including copy) needs neither full-library scan.
-    late final layout = ContinuousPageLayout(note.pages);
+    late final layout = identical(note, _notebook)
+        ? pageLayout
+        : ContinuousPageLayout.forNotebook(note, _layout);
     late final origin = layout.offsetOf(focus < 0 ? 0 : focus);
-    late final realIds = note.pages
-        .expand((p) => p.objects)
-        .map((o) => o.id)
-        .toSet();
+    late final realIds = {
+      for (final p in note.pages) ...p.relations.reservedViewIds,
+    };
     final seen = <String>{};
     return [
       for (var i = 0; i < note.pages.length; i++)
@@ -255,31 +278,27 @@ class EditorController extends ChangeNotifier {
     ];
   }
 
-  Notebook? _selectedNotebook;
-  String? _selectedFocus;
-  int _selectedRevision = -1, _selectedIdsRevision = -1;
-  List<NoteObject> _selectedViews = const [];
-  List<NoteObject> get selectedObjects {
-    if (!identical(_selectedNotebook, _notebook) ||
-        _selectedFocus != page.id ||
-        _selectedRevision != revision ||
-        _selectedIdsRevision != _selectionRevision) {
-      _selectedViews = _selectedRecords(
-        _notebook,
-        _selectionByPage,
-        page.id,
-      ).map((record) => record.view).toList();
-      _selectedNotebook = _notebook;
-      _selectedFocus = page.id;
-      _selectedRevision = revision;
-      _selectedIdsRevision = _selectionRevision;
-    }
-    // Preserve the original caller-owned list contract.
-    return List.of(_selectedViews);
+  EditorSelection? _currentSelection;
+  EditorSelection get selectionView => _currentSelection ??= EditorSelection._(
+    _selectedRecords(_notebook, _selectionByPage, page.id),
+    page.id,
+    _selectionRevision,
+  );
+
+  // Callers that own and edit the returned list still receive an independent copy.
+  List<NoteObject> get selectedObjects => selectionView.objects.toList();
+  Rect? get selectionBounds => selectionView.bounds;
+  SpatialIndex get spatialIndex => _index;
+
+  bool hasEditableInk(int index, Rect region) {
+    return _candidates(_notebook.pages[index], region).any(
+      (object) =>
+          object.type == ObjectType.ink &&
+          !object.locked &&
+          objectBounds(object).overlaps(region),
+    );
   }
 
-  Rect? get selectionBounds => selectionBoundsOf(selectedObjects);
-  SpatialIndex get spatialIndex => _index;
   bool get canUndo => _undo.isNotEmpty;
   bool get canRedo => _redo.isNotEmpty;
   bool get hasTransaction => _transaction != null;
@@ -287,74 +306,96 @@ class EditorController extends ChangeNotifier {
   String? get redoLabel => _redo.isEmpty ? null : _redo.last.label;
   int get undoCount => _undo.length;
 
-  Notebook _extendPages(Notebook value) {
-    if (!_notebookComplete) return value;
-    if (automaticBlankPages == 0 || value.scratchpadMode) return value;
-    final chapterPages = <String>{};
-    final pendingChapters = List<NoteChapter>.of(value.chapters);
-    while (pendingChapters.isNotEmpty) {
-      final chapter = pendingChapters.removeLast();
-      chapterPages.add(chapter.pageId);
-      pendingChapters.addAll(chapter.children);
+  // The outline is immutable and shared by ordinary content edits.
+  static final _anchors = Expando<Set<String>>();
+  static Set<String> _chapterPages(List<NoteChapter> chapters) {
+    final result = <String>{};
+    final pending = List.of(chapters);
+    while (pending.isNotEmpty) {
+      final chapter = pending.removeLast();
+      result.add(chapter.pageId);
+      pending.addAll(chapter.children);
     }
-    final pages = value.pages.map((page) {
-      if (page.automaticBlank &&
-          (!page.isBlank ||
-              page.bookmarked ||
-              page.label.isNotEmpty ||
-              chapterPages.contains(page.id))) {
-        return page.copyWith(automaticBlank: false);
-      }
-      return page;
-    }).toList();
+    return result;
+  }
+
+  Notebook _extendPages(Notebook value, {Notebook? previous}) {
+    if (!notebookComplete) return value;
+    final extend = automaticBlankPages > 0 && !value.scratchpadMode;
+    // Even with automatic extension off, a new chapter makes its sheet permanent.
+    if (!extend &&
+        (previous == null || identical(value.chapters, previous.chapters))) {
+      return value;
+    }
+    late final anchors = _anchors[value.chapters] ??= _chapterPages(
+      value.chapters,
+    );
+    final pages = value.pages;
+    List<NotePage>? changed;
     var trailing = 0;
-    for (final page in pages.reversed) {
-      if (!page.automaticBlank || !page.isBlank) break;
-      trailing++;
+    for (var i = 0; i < pages.length; i++) {
+      final paper = pages[i];
+      if (!paper.automaticBlank) {
+        trailing = 0;
+      } else if ((extend &&
+              (!paper.isBlank || paper.bookmarked || paper.label.isNotEmpty)) ||
+          anchors.contains(paper.id)) {
+        (changed ??= pages.toList())[i] = paper.copyWith(automaticBlank: false);
+        trailing = 0;
+      } else {
+        trailing++;
+      }
     }
-    // Keep an explicitly created page even for an otherwise empty notebook.
-    if (trailing == pages.length) {
-      pages[0] = pages[0].copyWith(automaticBlank: false);
-      trailing--;
+    if (extend) {
+      // Keep one permanent sheet even when every page was a blank placeholder.
+      if (trailing == pages.length) {
+        (changed ??= pages.toList())[0] = pages.first.copyWith(
+          automaticBlank: false,
+        );
+        trailing--;
+      }
+      if (trailing != automaticBlankPages) {
+        final result = changed ??= pages.toList();
+        if (trailing > automaticBlankPages) {
+          result.length -= trailing - automaticBlankPages;
+        }
+        final template = result.last;
+        for (; trailing < automaticBlankPages; trailing++) {
+          result.add(
+            value.newPageStyle?.createPage(automaticBlank: true) ??
+                NotePage(
+                  id: newId('page'),
+                  width: template.width,
+                  height: template.height,
+                  background: template.background.kind.hasSource
+                      ? const PageBackground()
+                      : template.background,
+                  automaticBlank: true,
+                ),
+          );
+        }
+      }
     }
-    if (trailing > automaticBlankPages) {
-      pages.removeRange(
-        pages.length - trailing + automaticBlankPages,
-        pages.length,
-      );
-    }
-    final template = pages.last;
-    while (trailing < automaticBlankPages) {
-      pages.add(
-        value.newPageStyle?.createPage(automaticBlank: true) ??
-            NotePage(
-              id: newId('page'),
-              width: template.width,
-              height: template.height,
-              background: template.background.kind.hasSource
-                  ? const PageBackground()
-                  : template.background,
-              automaticBlank: true,
-            ),
-      );
-      trailing++;
-    }
-    if (listEquals(pages, value.pages)) return value;
-    return value.copyWith(pages: pages);
+    return changed == null ? value : value.copyWith(pages: changed);
   }
 
   _EditorSnapshot _snapshot() =>
-      _EditorSnapshot(_notebook, page.id, _selectionByPage);
+      _EditorSnapshot(_notebook, page.id, _selectionByPage, opening: _opening);
   void _notify() {
     revision++;
-    _selectedNotebook = null;
-    _selectedViews = const [];
+    _currentSelection = null;
     notifyListeners();
   }
 
   void _restore(_EditorSnapshot snapshot, {String? preferredPageId}) {
     final previousPage = page;
-    _notebook = _extendPages(snapshot.notebook);
+    _currentSelection = null;
+    final opening = snapshot.opening;
+    _notebook = _extendPages(
+      opening != null && notebookComplete
+          ? opening.attach(snapshot.notebook)
+          : snapshot.notebook,
+    );
     // Content history must not replay the navigation performed before that
     // edit. Keep the viewed page while it exists; a removed page falls back to
     // the command's valid page, allowing the canvas to reposition only then.
@@ -365,26 +406,32 @@ class EditorController extends ChangeNotifier {
       target = _notebook.pages.indexWhere((p) => p.id == snapshot.pageId);
     }
     _pageIndex = target < 0 ? 0 : target;
-    _selectionByPage
-      ..clear()
-      ..addAll({
-        for (final entry in snapshot.selection.entries)
-          entry.key: Set.of(entry.value),
-      });
+    _selectionByPage = snapshot.selection;
     _pruneSelection();
     _updatePageIndex(previousPage);
   }
 
   void _pruneSelection() {
-    final pages = {for (final p in _notebook.pages) p.id: p};
-    _selectionByPage.removeWhere((id, selected) {
-      if (_notebook.scratchpadMode && id != page.id) return true;
-      final p = pages[id];
-      if (p == null) return true;
-      final ids = p.objects.map((o) => o.id).toSet();
-      selected.removeWhere((id) => !ids.contains(id));
-      return selected.isEmpty;
-    });
+    if (!hasSelection) return;
+    final retained = <String, Set<String>>{};
+    for (final paper in _notebook.pages) {
+      final selected = _selectionByPage[paper.id];
+      if (selected == null ||
+          (_notebook.scratchpadMode && paper.id != page.id)) {
+        continue;
+      }
+      final ids = <String>{};
+      for (final object in paper.objects) {
+        if (selected.contains(object.id)) ids.add(object.id);
+        if (ids.length == selected.length) break;
+      }
+      if (ids.length == selected.length) {
+        retained[paper.id] = selected;
+      } else if (ids.isNotEmpty) {
+        retained[paper.id] = Set.unmodifiable(selected.where(ids.contains));
+      }
+    }
+    _selectionByPage = Map.unmodifiable(retained);
   }
 
   void _record(String label, _EditorSnapshot before) {
@@ -401,64 +448,57 @@ class EditorController extends ChangeNotifier {
     int? pageIndex,
     Set<String>? selection,
     Map<String, Set<String>>? selectionByPage,
-    bool notify = true,
     List<NoteObject>? appendedToCurrentPage,
   }) {
     if (identical(next, _notebook)) return;
-    if (!_notebookComplete &&
+    if (!notebookComplete &&
         (next.pages.length != 1 ||
-            next.pages.single.id != _openingPageId ||
+            next.pages.single.id != _opening!.id ||
             next.pages.single.size != page.size)) {
       throw StateError('页面结构操作需要先读取完整笔记');
     }
     // A page insertion/reorder/resize changes document-space placement. Keep
     // each visible view exactly where it is on its paper, but detach identities
     // whose old shared coordinates no longer describe the new layout.
-    if (appendedToCurrentPage == null) {
-      final oldLayout = ContinuousPageLayout(_notebook.pages);
-      final newLayout = ContinuousPageLayout(next.pages);
-      final newBounds = {
-        for (var i = 0; i < next.pages.length; i++)
-          next.pages[i].id: newLayout.bounds[i],
-      };
-      final topologyChanged = _notebook.pages.asMap().entries.any(
-        (entry) => newBounds[entry.value.id] != oldLayout.bounds[entry.key],
+    if (appendedToCurrentPage == null &&
+        !ContinuousPageLayout.preservesPlacement(
+          _notebook.pages,
+          next.pages,
+          beforeGap: _notebook.pageGap,
+          afterGap: next.pageGap,
+        )) {
+      next = next.copyWith(
+        pages: [
+          for (final page in next.pages)
+            page.objects.any((o) => o.crossPageId != null)
+                ? page.copyWith(
+                    objects: page.objects
+                        .map(
+                          (o) => o.crossPageId == null
+                              ? o
+                              : o.copyWith(crossPageId: null),
+                        )
+                        .toList(),
+                  )
+                : page,
+        ],
       );
-      if (topologyChanged) {
-        next = next.copyWith(
-          pages: [
-            for (final page in next.pages)
-              page.objects.any((o) => o.crossPageId != null)
-                  ? page.copyWith(
-                      objects: page.objects
-                          .map(
-                            (o) => o.crossPageId == null
-                                ? o
-                                : o.copyWith(crossPageId: null),
-                          )
-                          .toList(),
-                    )
-                  : page,
-          ],
-        );
-      }
     }
-    final before = _snapshot(), previousPage = page;
-    _notebook = _extendPages(next).copyWith(updatedAt: DateTime.now().toUtc());
+    final before = _transaction ?? _snapshot(), previousPage = page;
+    _currentSelection = null;
+    // Appending to a permanent page cannot affect the automatic tail.
+    if (appendedToCurrentPage == null || previousPage.automaticBlank) {
+      next = _extendPages(next, previous: _notebook);
+    }
+    _notebook = next.copyWith(updatedAt: DateTime.now().toUtc());
     if (pageIndex != null) _pageIndex = pageIndex;
     _pageIndex = _pageIndex.clamp(0, _notebook.pages.length - 1);
-    if (selection != null) {
-      _selectionByPage
-        ..clear()
-        ..[page.id] = Set.of(selection);
-    }
     if (selectionByPage != null) {
-      _selectionByPage
-        ..clear()
-        ..addAll({
-          for (final entry in selectionByPage.entries)
-            entry.key: Set.of(entry.value),
-        });
+      _selectionByPage = _freezeSelection(selectionByPage);
+    } else if (selection != null) {
+      _selectionByPage = selection.isEmpty
+          ? const {}
+          : _freezeSelection({page.id: selection});
     }
     if (appendedToCurrentPage == null) {
       _pruneSelection();
@@ -470,11 +510,11 @@ class EditorController extends ChangeNotifier {
       }
     }
     if (_transaction == null) _record(label, before);
-    if (notify) _notify();
+    _notify();
   }
 
   void _updatePageIndex(NotePage previousPage) {
-    if (identical(previousPage, page)) return;
+    if (identical(previousPage.objects, page.objects)) return;
     if (previousPage.id != page.id) {
       _index.rebuild(page.objects);
     } else {
@@ -497,31 +537,26 @@ class EditorController extends ChangeNotifier {
       final previous = {
         for (var i = start; i < oldEnd; i++) before[i].id: before[i],
       };
-      final ids = <String>{};
       for (var i = start; i < newEnd; i++) {
         final object = after[i];
-        ids.add(object.id);
-        if (!identical(previous[object.id], object)) _index.insert(object);
+        if (!identical(previous.remove(object.id), object)) {
+          _index.insert(object);
+        }
       }
       for (final id in previous.keys) {
-        if (!ids.contains(id)) _index.remove(id);
+        _index.remove(id);
       }
     }
   }
 
-  Notebook _withPage(NotePage value) {
-    final pages = List<NotePage>.of(_notebook.pages);
-    pages[_pageIndex] = value;
-    return _notebook.copyWith(pages: pages);
-  }
+  Notebook _withPage(NotePage value) => _notebook.withPage(_pageIndex, value);
 
   /// Live transforms/erasures stay private until this transaction commits.
   /// Navigation taking over a single-finger edit must call cancelTransaction.
   Object beginTransaction([String label = '编辑对象']) {
     if (_transaction != null) throw StateError('已有未结束的编辑事务');
-    _crossPageCarriers = {};
-    _crossPageTargets = {};
     _transaction = _snapshot();
+    _baseline = _currentSelection;
     _transactionLabel = label;
     return _transaction!;
   }
@@ -530,12 +565,9 @@ class EditorController extends ChangeNotifier {
       transaction != null && identical(_transaction, transaction);
 
   void commitTransaction() {
-    finishCrossPageMove();
     final before = _transaction;
     if (before == null) return;
-    _transaction = null;
-    _transactionViewsOwner = null;
-    _transactionViews = const [];
+    _endTransaction();
     if (!identical(before.notebook, _notebook)) {
       _record(_transactionLabel, before);
     }
@@ -545,68 +577,47 @@ class EditorController extends ChangeNotifier {
   void cancelTransaction() {
     final before = _transaction;
     if (before == null) return;
-    _transaction = null;
-    _transactionViewsOwner = null;
-    _transactionViews = const [];
+    _endTransaction();
     _restore(before);
     _notify();
   }
 
-  /// Returns a stable baseline for control-handle previews.
-  _EditorSnapshot? _transactionViewsOwner;
-  List<NoteObject> _transactionViews = const [];
-  List<NoteObject> get transactionObjects {
+  void _endTransaction() {
+    _transaction = null;
+    _baseline = null;
+    _projection = null;
+  }
+
+  EditorSelection? _baseline;
+  EditorSelection get transactionSelection {
     final before = _transaction;
-    if (before == null) return selectedObjects;
-    if (!identical(before, _transactionViewsOwner)) {
-      _transactionViewsOwner = before;
-      _transactionViews = _selectedRecords(
-        before.notebook,
-        before.selection,
-        before.pageId,
-      ).map((record) => record.view).toList();
-    }
-    return List.of(_transactionViews);
-  }
-
-  void undo() {
-    cancelTransaction();
-    if (_undo.isEmpty) return;
-    final command = _undo.removeLast();
-    _redo.add(command);
-    _restore(command.before, preferredPageId: page.id);
-    committedRevision++;
-    onChanged?.call(_notebook);
-    _notify();
-  }
-
-  void redo() {
-    cancelTransaction();
-    if (_redo.isEmpty) return;
-    final command = _redo.removeLast();
-    _undo.add(command);
-    _restore(command.after, preferredPageId: page.id);
-    committedRevision++;
-    onChanged?.call(_notebook);
-    _notify();
-  }
-
-  void _remapHistory(Notebook Function(Notebook) merge) {
-    _EditorSnapshot snapshot(_EditorSnapshot value) =>
-        _EditorSnapshot(merge(value.notebook), value.pageId, value.selection);
-    _EditCommand command(_EditCommand value) => _EditCommand(
-      value.label,
-      snapshot(value.before),
-      snapshot(value.after),
+    if (before == null) return selectionView;
+    return _baseline ??= EditorSelection._(
+      _selectedRecords(before.notebook, before.selection, before.pageId),
+      before.pageId,
+      _selectionRevision,
     );
-    final undo = _undo.map(command).toList(),
-        redo = _redo.map(command).toList();
-    _undo
-      ..clear()
-      ..addAll(undo);
-    _redo
-      ..clear()
-      ..addAll(redo);
+  }
+
+  List<NoteObject> get transactionObjects =>
+      transactionSelection.objects.toList();
+
+  void undo() => _replay(_undo, _redo, (command) => command.before);
+  void redo() => _replay(_redo, _undo, (command) => command.after);
+
+  void _replay(
+    List<_EditCommand> from,
+    List<_EditCommand> to,
+    _EditorSnapshot Function(_EditCommand) target,
+  ) {
+    cancelTransaction();
+    if (from.isEmpty) return;
+    final command = from.removeLast();
+    to.add(command);
+    _restore(target(command), preferredPageId: page.id);
+    committedRevision++;
+    onChanged?.call(_notebook);
+    _notify();
   }
 
   /// A library action in a different window must not erase this editor's undo
@@ -625,7 +636,22 @@ class EditorController extends ChangeNotifier {
         updatedAt: saved.updatedAt,
       ),
     );
-    _remapHistory(refresh);
+    _EditorSnapshot snapshot(_EditorSnapshot value) => _EditorSnapshot(
+      refresh(value.notebook),
+      value.pageId,
+      value.selection,
+      opening: value.opening,
+    );
+    for (final stack in [_undo, _redo]) {
+      for (var i = 0; i < stack.length; i++) {
+        final command = stack[i];
+        stack[i] = _EditCommand(
+          command.label,
+          snapshot(command.before),
+          snapshot(command.after),
+        );
+      }
+    }
     _notebook = refresh(_notebook);
     _notify();
   }
@@ -636,7 +662,7 @@ class EditorController extends ChangeNotifier {
     _notebook = _extendPages(value);
     _viewSources.clear();
     _pageIndex = 0;
-    _selectionByPage.clear();
+    _selectionByPage = const {};
     _undo.clear();
     _redo.clear();
     _index.rebuild(page.objects);
@@ -645,43 +671,21 @@ class EditorController extends ChangeNotifier {
 
   /// Add persisted off-screen pages without replaying navigation, recording an
   /// edit, replacing local ink, or losing edits in either history direction.
-  /// Publish between gestures: canvas transactions retain page-index carriers.
+  /// Publish between gestures: the transaction baseline uses page indices.
   void completeOpening(Notebook full) {
-    if (_notebookComplete) return;
+    final opening = _opening;
+    if (opening == null) return;
     if (hasTransaction) throw StateError('请在编辑事务结束后补全页面');
-    final index = full.pages.indexWhere((page) => page.id == _openingPageId);
+    final index = full.pages.indexWhere((page) => page.id == opening.id);
     if (full.id != _notebook.id || index < 0) throw StateError('打开的笔记已更改');
     final indexedPage = page;
-    // Adjacent undo/redo entries often reference the same immutable notebook;
-    // their selections may differ, so share the notebook, not the snapshot.
-    final merged = Map<Notebook, Notebook>.identity();
-    Notebook merge(Notebook partial) => merged.putIfAbsent(partial, () {
-      if (partial.pages.length != 1 ||
-          partial.pages.single.id != _openingPageId) {
-        throw StateError('未加载完整笔记时不能改变页面结构');
-      }
-      final restored = _restoreOpeningPage(
-        partial.pages.single,
-        _openingProtectedObjects,
-      );
-      return partial.copyWith(
-        pages: [
-          ...full.pages.take(index),
-          restored,
-          ...full.pages.skip(index + 1),
-        ],
-      );
-    });
-
-    // Validate all histories before mutating anything, so a failed completion
-    // retains the original editable state and both recovery directions.
-    final next = merge(_notebook);
-    _remapHistory(merge);
-    _notebookComplete = true;
-    _openingOriginalObjects.addAll(_openingProtectedObjects);
-    _openingProtectedObjects.clear();
+    opening.index = index;
+    opening.baseline = full;
+    final next = opening.attach(_notebook);
+    _opening = null;
     _notebook = _extendPages(next);
-    _completedOpeningBaseline = _notebook;
+    // Reuse the same automatically added blank pages in early undo and writes.
+    opening.baseline = _notebook;
     _pageIndex = index;
     _viewSources.clear();
     if (!identical(indexedPage, page)) _index.rebuild(page.objects);
@@ -695,7 +699,7 @@ class EditorController extends ChangeNotifier {
     cancelTransaction();
     _pageIndex = index;
     if (!preserveSelection || _notebook.scratchpadMode) {
-      _selectionByPage.clear();
+      _selectionByPage = const {};
     }
     _index.rebuild(page.objects);
     _notify();
@@ -712,33 +716,17 @@ class EditorController extends ChangeNotifier {
     _apply('草稿本模式', _notebook.copyWith(scratchpadMode: enabled), selection: {});
   }
 
-  void insertPage(NotePage value, {int? at}) {
-    cancelTransaction();
-    if (_notebook.pages.any((p) => p.id == value.id)) {
-      throw ArgumentError('重复页面 ID');
+  void setPageGap(double? gap) {
+    if (gap != null && (!gap.isFinite || gap < 0 || gap > 120)) {
+      throw ArgumentError.value(gap, 'gap', '页面间距必须在 0–120 pt 之间');
     }
-    final index = (at ?? _pageIndex + 1).clamp(0, _notebook.pages.length);
-    final pages = List<NotePage>.of(_notebook.pages)..insert(index, value);
-    _apply(
-      '插入页面',
-      _notebook.copyWith(pages: pages),
-      pageIndex: index,
-      selection: {},
-    );
+    if (_notebook.pageGap == gap) return;
+    if (!notebookComplete) throw StateError('页面间距操作需要先读取完整笔记');
+    cancelTransaction();
+    _apply('页面间距', _notebook.copyWith(pageGap: gap));
   }
 
-  List<NoteChapter> _mergedImportChapters(
-    List<NotePage> pages,
-    List<NoteChapter> chapters,
-  ) {
-    if (chapters.isEmpty) return _notebook.chapters;
-    final merged = [..._notebook.chapters, ...chapters];
-    NoteChapter.parseList(
-      merged.map((c) => c.toJson()).toList(),
-      pages.map((p) => p.id).toSet(),
-    );
-    return merged;
-  }
+  void insertPage(NotePage value, {int? at}) => insertPages([value], at: at);
 
   void insertPages(
     List<NotePage> values, {
@@ -747,23 +735,11 @@ class EditorController extends ChangeNotifier {
   }) {
     if (values.isEmpty) return;
     cancelTransaction();
-    final ids = _notebook.pages.map((p) => p.id).toSet();
-    if (values.any((p) => !ids.add(p.id))) throw ArgumentError('重复页面 ID');
     final index = (at ?? _pageIndex + 1).clamp(0, _notebook.pages.length);
-    final pages = List<NotePage>.of(_notebook.pages)..insertAll(index, values);
-    _apply(
-      '插入页面',
-      _notebook.copyWith(
-        pages: pages,
-        chapters: _mergedImportChapters(pages, chapters),
-      ),
-      pageIndex: index,
-      selection: {},
-    );
+    _insertPages(index, values, chapters, '插入页面');
   }
 
-  /// Drops objects onto the target sheet and adds PDF sheets just after it.
-  /// A mixed batch is one edit, including when it promotes an automatic page.
+  /// Mixed drops keep the original sheet active with the new objects selected.
   void insertDroppedContent(
     List<NoteObject> objects,
     List<NotePage> pdfPages, {
@@ -774,22 +750,31 @@ class EditorController extends ChangeNotifier {
       return;
     }
     cancelTransaction();
-    final index = _pageIndex;
-    final pages = List<NotePage>.of(_notebook.pages);
-    if (objects.isNotEmpty) {
-      pages[index] = page.copyWith(objects: [...page.objects, ...objects]);
-    }
-    pages.insertAll(index + 1, pdfPages);
+    _insertPages(_pageIndex + 1, pdfPages, chapters, '拖入内容', objects);
+  }
+
+  void _insertPages(
+    int index,
+    List<NotePage> values,
+    List<NoteChapter> chapters,
+    String label, [
+    List<NoteObject> objects = const [],
+  ]) {
+    final ids = _notebook.pages.map((p) => p.id).toSet();
+    if (values.any((p) => !ids.add(p.id))) throw ArgumentError('重复页面 ID');
+    final pages = List.of(_notebook.pages);
+    if (objects.isNotEmpty) pages[_pageIndex] = page.appendObjects(objects);
+    pages.insertAll(index, values);
     _apply(
-      '拖入内容',
+      label,
       _notebook.copyWith(
         pages: pages,
-        chapters: _mergedImportChapters(pages, chapters),
+        chapters: chapters.isEmpty
+            ? null
+            : NoteChapter.parseList([..._notebook.chapters, ...chapters], ids),
       ),
-      pageIndex: objects.isEmpty ? index + 1 : index,
-      selectionByPage: objects.isEmpty
-          ? {}
-          : {page.id: objects.map((object) => object.id).toSet()},
+      pageIndex: objects.isEmpty ? index : _pageIndex,
+      selection: objects.map((object) => object.id).toSet(),
     );
   }
 
@@ -836,38 +821,18 @@ class EditorController extends ChangeNotifier {
   ];
 
   void _setChapters(String label, List<NoteChapter> chapters) {
-    if (!_notebookComplete) throw StateError('章节操作需要先读取完整笔记');
-    NoteChapter.parseList(
-      chapters.map((c) => c.toJson()).toList(),
+    if (!notebookComplete) throw StateError('章节操作需要先读取完整笔记');
+    final validated = NoteChapter.parseList(
+      chapters,
       _notebook.pages.map((p) => p.id).toSet(),
     );
     cancelTransaction();
-    final targets = <String>{};
-    void collect(List<NoteChapter> nodes) {
-      for (final node in nodes) {
-        targets.add(node.pageId);
-        collect(node.children);
-      }
-    }
-
-    collect(chapters);
-    _apply(
-      label,
-      _notebook.copyWith(
-        chapters: chapters,
-        pages: [
-          for (final page in _notebook.pages)
-            targets.contains(page.id) && page.automaticBlank
-                ? page.copyWith(automaticBlank: false)
-                : page,
-        ],
-      ),
-    );
+    _apply(label, _notebook.copyWith(chapters: validated));
   }
 
   bool recoverPdfChapters(Notebook source, List<NoteChapter> chapters) {
     if (!identical(source, _notebook) ||
-        !_notebookComplete ||
+        !notebookComplete ||
         hasTransaction ||
         source.chapters.isNotEmpty ||
         source.chaptersCleared ||
@@ -1048,7 +1013,27 @@ class EditorController extends ChangeNotifier {
     );
   }
 
+  void setPdfNotesHidden(
+    bool hidden, {
+    bool wholePdf = false,
+    Set<int>? pages,
+  }) {
+    if (page.background.kind != BackgroundKind.pdf) return;
+    _changePaperDisplay(
+      label: hidden ? '隐藏 PDF 原笔记' : '显示 PDF 原笔记',
+      wholeDocument: wholePdf,
+      update: (bg) {
+        if (bg.pdfNotesHidden == hidden) return bg;
+        if (hidden && pages != null && !pages.contains(bg.sourcePage)) {
+          return bg;
+        }
+        return bg.copyWith(pdfNotesHidden: hidden);
+      },
+    );
+  }
+
   void _changePaperDisplay({
+    String? label,
     required bool wholeDocument,
     required PageBackground Function(PageBackground) update,
   }) {
@@ -1071,7 +1056,10 @@ class EditorController extends ChangeNotifier {
       changed = true;
     }
     if (changed) {
-      _apply(all ? '翻转所有页' : '翻转本页', _notebook.copyWith(pages: pages));
+      _apply(
+        label ?? (all ? '翻转所有页' : '翻转本页'),
+        _notebook.copyWith(pages: pages),
+      );
     }
   }
 
@@ -1222,7 +1210,9 @@ class EditorController extends ChangeNotifier {
     String label = '添加对象',
   }) {
     if (objects.isEmpty) return;
-    final index = _notebook.pages.indexWhere((p) => p.id == pageId);
+    final index = page.id == pageId
+        ? _pageIndex
+        : _notebook.pages.indexWhere((p) => p.id == pageId);
     if (index < 0) throw ArgumentError.value(pageId, 'pageId', '页面不存在');
     final target = _notebook.pages[index];
     final current = index == _pageIndex;
@@ -1233,23 +1223,42 @@ class EditorController extends ChangeNotifier {
     if (objects.any((o) => existing(o.id) || !added.add(o.id))) {
       throw ArgumentError('重复对象 ID');
     }
-    final pages = List<NotePage>.of(_notebook.pages);
-    pages[index] = target.copyWith(objects: [...target.objects, ...objects]);
     _apply(
       label,
-      _notebook.copyWith(pages: pages),
+      _notebook.withPage(index, target.appendObjects(objects)),
       appendedToCurrentPage: current ? objects : null,
-      selectionByPage: select
-          ? {pageId: objects.map((o) => o.id).toSet()}
-          : null,
+      selectionByPage: select ? {pageId: added} : null,
     );
   }
 
-  NoteObject addInk(List<InkPoint> points, BrushPreset preset) {
-    final ink = InkCompaction.compact(
-      createInkStroke(points, preset.copyWith(inkVersion: currentInkVersion)),
-    );
-    addObject(ink, label: '书写');
+  NoteObject _stroke(List<InkPoint> points, BrushPreset preset) =>
+      InkCompaction.compact(
+        createInkStroke(points, preset.copyWith(inkVersion: currentInkVersion)),
+      );
+
+  NoteObject addInk(
+    List<InkPoint> points,
+    BrushPreset preset, {
+    String? pageId,
+    NoteObject? shape,
+  }) {
+    final target = pageId ?? page.id;
+    final ink = _stroke(points, preset);
+    addObjectsToPage(target, [ink], label: '书写');
+    if (shape != null) {
+      // Undo regularization separately so the original trace is recoverable.
+      final index = pageLayout.indexOf(target);
+      final paper = _notebook.pages[index];
+      final objects = paper.objects.toList();
+      objects[objects.length - 1] = shape.copyWith(opacity: preset.opacity);
+      _apply(
+        '规整图形',
+        _notebook.withPage(
+          index,
+          paper.copyWith(objects: objects, automaticBlank: false),
+        ),
+      );
+    }
     return ink;
   }
 
@@ -1265,21 +1274,12 @@ class EditorController extends ChangeNotifier {
       if (entry.key < 0 || entry.key >= pages.length) {
         throw RangeError.index(entry.key, pages);
       }
-      final strokes = entry.value
-          .where((points) => points.isNotEmpty)
-          .map(
-            (points) => InkCompaction.compact(
-              createInkStroke(
-                points,
-                preset.copyWith(inkVersion: currentInkVersion),
-              ),
-            ),
-          )
-          .toList();
+      final strokes = [
+        for (final points in entry.value)
+          if (points.isNotEmpty) _stroke(points, preset),
+      ];
       if (strokes.isNotEmpty) {
-        pages[entry.key] = pages[entry.key].copyWith(
-          objects: [...pages[entry.key].objects, ...strokes],
-        );
+        pages[entry.key] = pages[entry.key].appendObjects(strokes);
       }
     }
     if (listEquals(pages, _notebook.pages)) return;
@@ -1296,20 +1296,19 @@ class EditorController extends ChangeNotifier {
     String label = '编辑对象',
     bool allowLocked = false,
   }) {
-    final records = _selectedRecords(_notebook, _selectionByPage, page.id);
-    final recordsByView =
-        <String, ({int pageIndex, NoteObject object, NoteObject view})>{};
-    for (final record in records) {
+    if (replacements.isEmpty) return;
+    final recordsByView = <String, _Selected>{};
+    for (final record in selectionView._records) {
       recordsByView.putIfAbsent(record.view.id, () => record);
     }
     final objectsByPage = <int, Map<String, NoteObject>>{};
-    final layout = ContinuousPageLayout(_notebook.pages);
+    late final layout = pageLayout;
     // Replacements all read the same immutable notebook. Index linked views
     // once on demand, rather than scanning every page for each selected view.
     late final linkedObjects = () {
       final result = <String, List<(int, NoteObject)>>{};
       for (var i = 0; i < _notebook.pages.length; i++) {
-        for (final object in _notebook.pages[i].objects) {
+        for (final object in _notebook.pages[i].relations.members) {
           if (object.crossPageId case final link?) {
             (result[link] ??= []).add((i, object));
           }
@@ -1338,24 +1337,28 @@ class EditorController extends ChangeNotifier {
       );
       final old = pageObjects[actualId];
       if (old == null ||
-          (!_notebookComplete &&
-              _openingProtectedObjects.containsKey(old.id)) ||
+          (!notebookComplete && _openingProtectedObjects.containsKey(old.id)) ||
           identical(old, replacement) ||
           (old.locked && !allowLocked)) {
         continue;
       }
-      final local = replacement.copyWith(
-        id: actualId,
-        // A single-page edit owns this page's view, not hidden linked views
-        // created earlier on the continuous canvas. Undo retains the link.
-        crossPageId: _notebook.scratchpadMode ? null : replacement.crossPageId,
-        position:
-            replacement.position -
-            layout.offsetOf(index) +
-            (record == null && address != null
-                ? address.origin
-                : layout.offsetOf(_pageIndex)),
-      );
+      final local =
+          index == _pageIndex && address == null && !_notebook.scratchpadMode
+          ? replacement
+          : replacement.copyWith(
+              id: actualId,
+              // A single-page edit owns this page's view, not hidden linked views
+              // created earlier on the continuous canvas. Undo retains the link.
+              crossPageId: _notebook.scratchpadMode
+                  ? null
+                  : replacement.crossPageId,
+              position:
+                  replacement.position -
+                  layout.offsetOf(index) +
+                  (record == null && address != null
+                      ? address.origin
+                      : layout.offsetOf(_pageIndex)),
+            );
       geometryChanged =
           geometryChanged ||
           old.position != local.position ||
@@ -1371,9 +1374,7 @@ class EditorController extends ChangeNotifier {
             (byPage[i] ??= {})[linked.id] = local.copyWith(
               id: linked.id,
               position:
-                  local.position +
-                  layout.offsetOf(index) -
-                  layout.offsetOf(i),
+                  local.position + layout.offsetOf(index) - layout.offsetOf(i),
             );
           }
         }
@@ -1381,7 +1382,7 @@ class EditorController extends ChangeNotifier {
     }
     if (byPage.isEmpty) return;
     if (geometryChanged &&
-        (_selectionByPage.values.where((ids) => ids.isNotEmpty).length > 1 ||
+        (_selectionByPage.length > 1 ||
             byPage.values.any(
               (updates) => updates.values.any((o) => o.crossPageId != null),
             ))) {
@@ -1412,31 +1413,8 @@ class EditorController extends ChangeNotifier {
     Map<int, Map<String, NoteObject>> updates,
     String label,
   ) {
-    final layout = ContinuousPageLayout(_notebook.pages);
-    final lists = [
-      for (final p in _notebook.pages) List<NoteObject>.of(p.objects),
-    ];
-    final reservedIds = <Set<String>>[];
-    final linkedViews = <Map<String, NoteObject>>[];
-    final linkedOriginals = <String, List<(int, NoteObject)>>{};
-    for (var i = 0; i < _notebook.pages.length; i++) {
-      final ids = <String>{};
-      final views = <String, NoteObject>{};
-      for (final object in _notebook.pages[i].objects) {
-        ids.add(object.id);
-        if (object.crossPageId case final link?) {
-          views.putIfAbsent(link, () => object);
-          (linkedOriginals[link] ??= []).add((i, object));
-        }
-      }
-      reservedIds.add(ids);
-      linkedViews.add(views);
-    }
-    final selection = {
-      for (final e in _selectionByPage.entries) e.key: Set<String>.of(e.value),
-    };
     final seen = <String>{};
-    final changed = <({int index, NoteObject old, NoteObject next})>[];
+    final changed = <_Selected>[];
     for (final entry in updates.entries) {
       for (final old in _notebook.pages[entry.key].objects) {
         final next = entry.value[old.id];
@@ -1444,105 +1422,61 @@ class EditorController extends ChangeNotifier {
             (old.crossPageId != null && !seen.add(old.crossPageId!))) {
           continue;
         }
-        changed.add((index: entry.key, old: old, next: next));
+        changed.add((pageIndex: entry.key, object: old, view: next));
       }
     }
-    final removedIds = <int, Set<String>>{};
-    final removedLinks = <String>{};
-    for (final record in changed) {
-      (removedIds[record.index] ??= {}).add(record.old.id);
-      if (record.old.crossPageId case final link?) removedLinks.add(link);
-    }
-    for (var i = 0; i < lists.length; i++) {
-      lists[i].removeWhere((object) {
-        final remove =
-            (removedIds[i]?.contains(object.id) ?? false) ||
-            removedLinks.contains(object.crossPageId);
-        if (remove) selection[_notebook.pages[i].id]?.remove(object.id);
-        return remove;
-      });
-    }
-    final placedIds = [
-      for (final objects in lists) objects.map((o) => o.id).toSet(),
-    ];
-    for (final record in changed) {
-      final global = record.next.copyWith(
-        position: record.next.position + layout.offsetOf(record.index),
-      );
-      final targets = layout.visiblePages(objectBounds(global), margin: 0);
-      if (targets.isEmpty) {
-        final originals = record.old.crossPageId == null
-            ? [(record.index, record.old)]
-            : linkedOriginals[record.old.crossPageId]!;
-        for (final (i, original) in originals) {
-          lists[i].add(original);
-          placedIds[i].add(original.id);
-          (selection[_notebook.pages[i].id] ??= {}).add(original.id);
-        }
-        continue;
-      }
-      final link = record.old.crossPageId ?? newId('cross');
-      for (final i in targets) {
-        final prior = linkedViews[i][link];
-        var id = i == record.index ? record.old.id : prior?.id ?? newId('obj');
-        final reusableId = i == record.index ? record.old.id : prior?.id;
-        while ((reservedIds[i].contains(id) && id != reusableId) ||
-            placedIds[i].contains(id)) {
-          id = newId('obj');
-        }
-        reservedIds[i].add(id);
-        placedIds[i].add(id);
-        lists[i].add(
-          global.copyWith(
-            id: id,
-            crossPageId: targets.length > 1 || record.old.crossPageId != null
-                ? link
-                : null,
-            position: global.position - layout.offsetOf(i),
-          ),
-        );
-        (selection[_notebook.pages[i].id] ??= {}).add(id);
-      }
-    }
-    for (var i = 0; i < lists.length; i++) {
-      final byId = {for (final o in lists[i]) o.id: o};
-      lists[i] = [
-        for (final original in _notebook.pages[i].objects)
-          if (byId.containsKey(original.id)) byId.remove(original.id)!,
-        ...byId.values,
-      ];
-    }
+    final source = _PageProjection(pageLayout, changed);
+    final frame = source.project(
+      _selectionByPage,
+      (r) => r.view.copyWith(
+        position: r.view.position + source.layout.offsetOf(r.pageIndex),
+      ),
+    );
     _apply(
       label,
-      _notebook.copyWith(
-        pages: [
-          for (var i = 0; i < lists.length; i++)
-            listEquals(lists[i], _notebook.pages[i].objects)
-                ? _notebook.pages[i]
-                : _notebook.pages[i].copyWith(objects: lists[i]),
-        ],
-      ),
-      selectionByPage: selection,
+      _notebook.copyWith(pages: frame.pages),
+      selectionByPage: frame.selection,
     );
   }
 
-  NoteObject? objectAt(
-    Offset point, {
-    double tolerance = 6,
+  /// The current paper already owns a live grid. Other papers need just
+  /// one extent per immutable object list, including any ink outside the sheet.
+  Iterable<NoteObject> _candidates(
+    NotePage paper,
+    Rect region, {
+    bool topFirst = false,
+  }) {
+    final objects = paper.objects;
+    if (objects.isEmpty) return const [];
+    final ordered = topFirst ? objects.reversed : objects;
+    if (!identical(paper, page)) {
+      return paper.contentBounds.overlaps(region) ? ordered : const [];
+    }
+    final ids = _index.query(region);
+    return ids.isEmpty ? const [] : ordered.where((o) => ids.contains(o.id));
+  }
+
+  NoteObject? _hit(
+    NotePage paper,
+    Offset point,
+    double tolerance, {
     bool includeLocked = true,
   }) {
-    final ids = _index.query(
-      Rect.fromCircle(center: point, radius: tolerance + 0.01),
-    );
-    for (final object in page.objects.reversed) {
-      if (ids.contains(object.id) &&
-          (includeLocked || !object.locked) &&
+    final region = Rect.fromCircle(center: point, radius: tolerance + .01);
+    for (final object in _candidates(paper, region, topFirst: true)) {
+      if ((includeLocked || !object.locked) &&
           hitTestObject(object, point, tolerance: tolerance)) {
         return object;
       }
     }
     return null;
   }
+
+  NoteObject? objectAt(
+    Offset point, {
+    double tolerance = 6,
+    bool includeLocked = true,
+  }) => _hit(page, point, tolerance, includeLocked: includeLocked);
 
   void selectAt(Offset point, {bool additive = false, double tolerance = 6}) {
     final object = objectAt(point, tolerance: tolerance);
@@ -1553,128 +1487,121 @@ class EditorController extends ChangeNotifier {
   // ID selection still expand linked fragments and groups.
   void _selectPointHit(String? pageId, String? id, {required bool additive}) {
     _selectionRevision++;
-    if (!additive) _selectionByPage.clear();
+    if (!additive) _selectionByPage = const {};
     if (pageId != null && id != null) {
-      (_selectionByPage[pageId] ??= {}).add(id);
+      _selectionByPage = Map.unmodifiable({
+        ..._selectionByPage,
+        pageId: Set<String>.unmodifiable({...selectionForPage(pageId), id}),
+      });
     }
     _notify();
-  }
-
-  void selectLasso(List<Offset> polygon, {bool additive = false}) {
-    final ids = _index.query(boundsOfPoints(polygon).inflate(0.01));
-    _selectLassoByPage({
-      page.id: page.objects.where(
-        (object) =>
-            ids.contains(object.id) && objectIntersectsLasso(object, polygon),
-      ),
-    }, additive: additive);
-  }
-
-  void _selectLassoByPage(
-    Map<String, Iterable<NoteObject>> hits, {
-    bool additive = false,
-    Set<String>? allowedPageIds,
-  }) {
-    var total = 0, locked = 0;
-    final requested = <String, Set<String>>{};
-    for (final entry in hits.entries) {
-      if ((_notebook.scratchpadMode && entry.key != page.id) ||
-          (allowedPageIds != null && !allowedPageIds.contains(entry.key))) {
-        continue;
-      }
-      final ids = requested[entry.key] = <String>{};
-      for (final object in entry.value) {
-        ids.add(object.id);
-        total++;
-        if (object.locked) locked++;
-      }
-    }
-    _selectByPage(
-      requested,
-      additive: additive,
-      allowedPageIds: allowedPageIds,
-      includeLocked: locked * 2 > total,
-    );
   }
 
   int _selectionRevision = 0;
   int get selectionRevision => _selectionRevision;
 
-  void selectIds(Iterable<String> ids, {bool additive = false}) =>
-      _selectByPage({page.id: ids.toSet()}, additive: additive);
-
-  /// Restores a complete transient selection without modifying document data.
-  void restoreSelection(Map<String, Set<String>> value) {
-    _selectionRevision++;
-    final restored = {
-      for (final entry in value.entries) entry.key: Set<String>.of(entry.value),
-    };
-    _selectionByPage
-      ..clear()
-      ..addAll(restored);
-    _pruneSelection();
-    _notify();
+  void selectIds(Iterable<String> ids, {bool additive = false}) {
+    final wanted = ids.toSet();
+    _selectHits(
+      page.objects.where((o) => wanted.contains(o.id)).map((o) => (page.id, o)),
+      additive: additive,
+    );
   }
 
-  void _selectByPage(
-    Map<String, Set<String>> requested, {
-    bool additive = false,
-    Set<String>? allowedPageIds,
-    bool includeLocked = true,
-  }) {
-    if (_notebook.scratchpadMode) {
-      allowedPageIds = {page.id};
-    }
-    _selectionRevision++;
-    final groups = <String>{}, links = <String>{};
-    for (final p in _notebook.pages) {
-      if (allowedPageIds != null && !allowedPageIds.contains(p.id)) continue;
-      for (final o in p.objects) {
-        if (!includeLocked && o.locked) continue;
-        if (requested[p.id]?.contains(o.id) ?? false) {
-          if (o.groupId != null) groups.add(o.groupId!);
-          if (o.crossPageId != null) links.add(o.crossPageId!);
-        }
-      }
-    }
-    if (!additive) _selectionByPage.clear();
-    for (final p in _notebook.pages) {
-      if (allowedPageIds != null && !allowedPageIds.contains(p.id)) continue;
-      for (final o in p.objects) {
-        if (!includeLocked && o.locked) continue;
-        if ((requested[p.id]?.contains(o.id) ?? false) ||
-            (o.groupId != null && groups.contains(o.groupId)) ||
-            (o.crossPageId != null && links.contains(o.crossPageId))) {
-          (_selectionByPage[p.id] ??= {}).add(o.id);
-        }
-      }
-    }
-    _pruneSelection();
-    _notify();
-  }
+  void selectLasso(List<Offset> polygon, {bool additive = false}) =>
+      _lasso(polygon, additive: additive);
 
   void selectLassoAcrossPages(
     List<Offset> documentPolygon, {
     bool additive = false,
     Set<String>? allowedPageIds,
-  }) {
-    final layout = ContinuousPageLayout(_notebook.pages);
-    Iterable<NoteObject> hitsOnPage(int index) sync* {
-      final offset = layout.offsetOf(index);
-      final polygon = documentPolygon.map((point) => point - offset).toList();
-      yield* _notebook.pages[index].objects.where(
-        (object) => objectIntersectsLasso(object, polygon),
-      );
-    }
+  }) => _lasso(
+    documentPolygon,
+    layout: pageLayout,
+    additive: additive,
+    allowedPageIds: allowedPageIds,
+  );
 
-    _selectLassoByPage(
-      {
-        for (var i = 0; i < _notebook.pages.length; i++)
-          _notebook.pages[i].id: hitsOnPage(i),
-      },
+  bool _selectable(NotePage paper, Set<String>? allowed) =>
+      (!_notebook.scratchpadMode || paper.id == page.id) &&
+      (allowed == null || allowed.contains(paper.id));
+
+  void _lasso(
+    List<Offset> polygon, {
+    ContinuousPageLayout? layout,
+    required bool additive,
+    Set<String>? allowedPageIds,
+  }) {
+    final hits = <(String, NoteObject)>[];
+    var locked = 0;
+    if (polygon.length >= 3) {
+      final bounds = boundsOfPoints(polygon);
+      final pages = layout?.pages ?? [page];
+      for (final (i, paper) in pages.indexed) {
+        if (!_selectable(paper, allowedPageIds)) continue;
+        final offset = layout?.offsetOf(i) ?? Offset.zero;
+        final box = bounds.shift(-offset);
+        late final local = offset == Offset.zero
+            ? polygon
+            : polygon.map((p) => p - offset).toList();
+        for (final object in _candidates(paper, box.inflate(.01))) {
+          if (!objectIntersectsLasso(object, local, polygonBounds: box)) {
+            continue;
+          }
+          hits.add((paper.id, object));
+          if (object.locked) locked++;
+        }
+      }
+    }
+    _selectHits(
+      hits,
       additive: additive,
       allowedPageIds: allowedPageIds,
+      includeLocked: locked * 2 > hits.length,
     );
+  }
+
+  /// Restores a complete transient selection without modifying document data.
+  void restoreSelection(Map<String, Set<String>> value) {
+    _selectionRevision++;
+    _selectionByPage = _freezeSelection(value);
+    _pruneSelection();
+    _notify();
+  }
+
+  // Count direct hits before expanding any group. A linked replica outside
+  // the gesture must not change the locked-majority decision.
+  void _selectHits(
+    Iterable<(String, NoteObject)> hits, {
+    required bool additive,
+    Set<String>? allowedPageIds,
+    bool includeLocked = true,
+  }) {
+    _selectionRevision++;
+    final next = <String, Set<String>>{
+      if (additive)
+        for (final e in _selectionByPage.entries) e.key: Set.of(e.value),
+    };
+    final groups = <String>{}, links = <String>{};
+    for (final (id, object) in hits) {
+      if (!includeLocked && object.locked) continue;
+      (next[id] ??= {}).add(object.id);
+      if (object.groupId case final group?) groups.add(group);
+      if (object.crossPageId case final link?) links.add(link);
+    }
+    if (groups.isNotEmpty || links.isNotEmpty) {
+      for (final p in _notebook.pages) {
+        if (!_selectable(p, allowedPageIds)) continue;
+        for (final o in p.relations.members) {
+          if (!includeLocked && o.locked) continue;
+          if (groups.contains(o.groupId) || links.contains(o.crossPageId)) {
+            (next[p.id] ??= {}).add(o.id);
+          }
+        }
+      }
+    }
+    _selectionByPage = _freezeSelection(next);
+    _notify();
   }
 
   NoteObject? objectAtAcrossPages(
@@ -1695,19 +1622,12 @@ class EditorController extends ChangeNotifier {
     double tolerance = 6,
     Set<String>? allowedPageIds,
   }) {
-    final layout = ContinuousPageLayout(_notebook.pages);
+    final layout = pageLayout;
     for (var i = _notebook.pages.length - 1; i >= 0; i--) {
       final p = _notebook.pages[i];
       if (allowedPageIds != null && !allowedPageIds.contains(p.id)) continue;
-      for (final o in p.objects.reversed) {
-        if (hitTestObject(
-          o,
-          point - layout.offsetOf(i),
-          tolerance: tolerance,
-        )) {
-          return (pageId: p.id, object: o);
-        }
-      }
+      final object = _hit(p, point - layout.offsetOf(i), tolerance);
+      if (object != null) return (pageId: p.id, object: object);
     }
     return null;
   }
@@ -1726,16 +1646,18 @@ class EditorController extends ChangeNotifier {
     _selectPointHit(hit?.pageId, hit?.object.id, additive: additive);
   }
 
-  void selectAll() => selectIds(page.objects.map((o) => o.id));
+  void selectAll() =>
+      _selectHits(page.objects.map((o) => (page.id, o)), additive: false);
+
   void clearSelection() {
     _selectionRevision++;
     if (!hasSelection) return;
-    _selectionByPage.clear();
+    _selectionByPage = const {};
     _notify();
   }
 
   bool selectedHit(Offset point, {double tolerance = 6}) {
-    final objects = selectedObjects.where((object) => !object.locked);
+    final objects = selectionView.objects.where((object) => !object.locked);
     // The selection rectangle is itself the move target, including whitespace
     // between selected objects. Users should not have to hit thin ink precisely.
     return unionBounds(objects)?.inflate(tolerance).contains(point) ?? false;
@@ -1747,7 +1669,7 @@ class EditorController extends ChangeNotifier {
         .toList();
     clipboard.set(original);
     clipboard._acrossPages =
-        _selectionByPage.values.where((ids) => ids.isNotEmpty).length > 1 ||
+        _selectionByPage.length > 1 ||
         original.any((o) => o.crossPageId != null);
     _notify();
   }
@@ -1815,7 +1737,7 @@ class EditorController extends ChangeNotifier {
       offset: const Offset(16, 16),
       label: '克隆',
       acrossPages:
-          _selectionByPage.values.where((ids) => ids.isNotEmpty).length > 1 ||
+          _selectionByPage.length > 1 ||
           original.any((o) => o.crossPageId != null),
     );
   }
@@ -1830,7 +1752,7 @@ class EditorController extends ChangeNotifier {
       addObjects(copies, select: select, label: label);
       return;
     }
-    final layout = ContinuousPageLayout(_notebook.pages);
+    final layout = pageLayout;
     final lists = [
       for (final p in _notebook.pages) List<NoteObject>.of(p.objects),
     ];
@@ -1864,58 +1786,44 @@ class EditorController extends ChangeNotifier {
   }
 
   void deleteSelection({bool includeLocked = false}) {
-    final removed = selectedObjects
-        .where(
-          (o) =>
-              !_openingProtectedObjects.containsKey(o.id) &&
-              (includeLocked || !o.locked),
-        )
-        .toList();
-    if (removed.isEmpty) return;
-    final ids = _selectedRecords(_notebook, _selectionByPage, page.id)
-        .where(
-          (r) =>
-              !_openingProtectedObjects.containsKey(r.object.id) &&
-              (includeLocked || !r.object.locked),
-        )
-        .map(
-          (r) =>
-              (pageId: _notebook.pages[r.pageIndex].id, objectId: r.object.id),
-        )
-        .toSet();
-    final links = _notebook.scratchpadMode
-        ? <String>{}
-        : removed.map((o) => o.crossPageId).whereType<String>().toSet();
-    _apply(
-      '删除对象',
-      _notebook.copyWith(
-        pages: [
-          for (var i = 0; i < _notebook.pages.length; i++)
-            _notebook.pages[i].copyWith(
-              objects: _notebook.pages[i].objects
-                  .where(
-                    (o) =>
-                        (!includeLocked && o.locked) ||
-                        !(ids.contains((
-                              pageId: _notebook.pages[i].id,
-                              objectId: o.id,
-                            )) ||
-                            links.contains(o.crossPageId)),
-                  )
-                  .toList(),
-            ),
-        ],
-      ),
-    );
+    final ids = <int, Set<String>>{};
+    final links = <String>{};
+    for (final record in selectionView._records) {
+      final object = record.object;
+      if (_openingProtectedObjects.containsKey(object.id) ||
+          (!includeLocked && object.locked)) {
+        continue;
+      }
+      (ids[record.pageIndex] ??= {}).add(object.id);
+      if (!_notebook.scratchpadMode && object.crossPageId != null) {
+        links.add(object.crossPageId!);
+      }
+    }
+    if (ids.isEmpty) return;
+    final pages = _notebook.pages.toList();
+    for (var i = 0; i < pages.length; i++) {
+      final local = ids[i];
+      if (local == null && links.isEmpty) continue;
+      final page = pages[i];
+      bool remove(NoteObject object) =>
+          (includeLocked || !object.locked) &&
+          (local?.contains(object.id) == true ||
+              links.contains(object.crossPageId));
+      if (page.objects.any(remove)) {
+        pages[i] = page.copyWith(
+          objects: page.objects.where((o) => !remove(o)).toList(),
+        );
+      }
+    }
+    _apply('删除对象', _notebook.copyWith(pages: pages));
   }
 
-  // Source-page carriers keep gesture coordinates/selection stable until release.
-  Map<int, Set<String>> _crossPageCarriers = {};
-  Map<int, Set<String>> _crossPageTargets = {};
+  // A transaction projects every preview from its immutable starting state.
+  _PageProjection? _projection;
 
   /// Redistributes complete immutable objects; page clipping hides only the gap.
   /// No point sampling, brush reconstruction or pixel scan is involved.
-  void moveSelectionAcrossPages(Offset delta, {double gap = 24}) =>
+  void moveSelectionAcrossPages(Offset delta, {double? gap}) =>
       transformSelectionAcrossPages(delta: delta, gap: gap);
 
   /// Absolute transform from the gesture snapshot, including new page coverage.
@@ -1927,242 +1835,67 @@ class EditorController extends ChangeNotifier {
     double axisRotation = 0,
     double rotation = 0,
     Offset? pivot,
-    double gap = 24,
-  }) {
+    double? gap,
+  }) => _projectSelection(
+    _SelectionTransform(delta, scale, scaleX, scaleY, axisRotation, rotation),
+    pivot,
+    gap,
+  );
+
+  void _projectSelection(
+    _SelectionTransform transform,
+    Offset? pivot,
+    double? gap,
+  ) {
     final before = _transaction;
-    if (before == null ||
-        !delta.dx.isFinite ||
-        !delta.dy.isFinite ||
-        !scale.isFinite ||
-        !scaleX.isFinite ||
-        scaleX <= 0 ||
-        !scaleY.isFinite ||
-        scaleY <= 0 ||
-        !axisRotation.isFinite ||
-        scale <= 0 ||
-        !rotation.isFinite) {
-      return;
-    }
-    if (delta == Offset.zero &&
-        scale == 1 &&
-        scaleX == 1 &&
-        scaleY == 1 &&
-        rotation == 0) {
-      _crossPageCarriers = {};
-      _crossPageTargets = {};
+    if (before == null || !transform.valid) return;
+    if (transform.isIdentity) {
       if (!identical(_notebook, before.notebook)) {
         _restore(before);
         _notify();
       }
       return;
     }
-    final sourceIndex = before.notebook.pages.indexWhere(
-      (p) => p.id == before.pageId,
-    );
-    final layout = ContinuousPageLayout(before.notebook.pages, gap: gap);
-    final records = _selectedRecords(
-      before.notebook,
+    // Existing canvas callers pass the resolved numeric gap. Keep automatic
+    // Markdown joins when that value already describes the notebook layout.
+    final configuredGap = before.notebook.pageGap;
+    final requestedGap = gap == null || gap == (configuredGap ?? 24)
+        ? configuredGap
+        : gap;
+    var source = _projection;
+    if (source == null || source.layout.pageGap != requestedGap) {
+      final moving = transactionSelection._records
+          .where((r) => !r.object.locked)
+          .toList();
+      if (moving.isEmpty) return;
+      source = _projection = _PageProjection(
+        requestedGap == _notebook.pageGap &&
+                identical(before.notebook.pages, _notebook.pages)
+            ? pageLayout
+            : ContinuousPageLayout(before.notebook.pages, gap: requestedGap),
+        moving,
+      );
+    }
+    final focus = source.layout.offsetOf(_pageIndex);
+    final origin = pivot ?? source.center;
+    final frame = source.project(
       before.selection,
-      before.pageId,
-    ).where((r) => !r.object.locked).toList();
-    final selected = records.map((r) => r.view).toList();
-    if (selected.isEmpty) return;
-    final origin = pivot ?? unionBounds(selected)!.center;
-    final translationOnly =
-        scale == 1 && scaleX == 1 && scaleY == 1 && rotation == 0;
-    final links = selected
-        .map((o) => o.crossPageId)
-        .whereType<String>()
-        .toSet();
-    // Reserve even temporarily removed source objects: later records may need
-    // their original IDs as gesture carriers or when rolling back off paper.
-    final reservedIds = [
-      for (final p in layout.pages) p.objects.map((o) => o.id).toSet(),
-    ];
-    final idCounts = <String, int>{};
-    final linkedViews = <Map<String, NoteObject>>[];
-    final linkedOriginals = <String, List<(int, NoteObject)>>{};
-    for (var pageIndex = 0; pageIndex < layout.pages.length; pageIndex++) {
-      final page = layout.pages[pageIndex];
-      final views = <String, NoteObject>{};
-      for (final object in page.objects) {
-        idCounts.update(object.id, (count) => count + 1, ifAbsent: () => 1);
-        if (object.crossPageId case final link?) {
-          views.putIfAbsent(link, () => object);
-          linkedOriginals.putIfAbsent(link, () => []).add((pageIndex, object));
-        }
-      }
-      linkedViews.add(views);
-    }
-    final objects = [
-      for (var i = 0; i < layout.pages.length; i++)
-        layout.pages[i].objects
-            .where(
-              (o) =>
-                  !(before.selection[layout.pages[i].id]?.contains(o.id) ==
-                          true &&
-                      !o.locked) &&
-                  !(o.crossPageId != null && links.contains(o.crossPageId)),
-            )
-            .toList(),
-    ];
-    _crossPageCarriers = {};
-    _crossPageTargets = {};
-    final placedIds = [
-      for (final page in objects) page.map((o) => o.id).toSet(),
-    ];
-    for (final record in records) {
-      final object = record.view;
-      final owner = record.pageIndex;
-      Offset position;
-      if (translationOnly) {
-        position = object.position + delta;
-      } else {
-        final localCenter = rotateOffset(object.center - origin, -axisRotation);
-        final center =
-            origin +
-            rotateOffset(
-              Offset(
-                localCenter.dx * scale * scaleX,
-                localCenter.dy * scale * scaleY,
-              ),
-              axisRotation + rotation,
-            ) +
-            delta;
-        position = center - Offset(object.width / 2, object.height / 2);
-      }
-      final global = object.copyWith(
-        id: record.object.id,
-        position: position + layout.offsetOf(sourceIndex),
-        scaleX:
-            object.scaleX.sign *
-            (object.scaleX.abs() * scale * scaleX).clamp(0.01, 100),
-        scaleY:
-            object.scaleY.sign *
-            (object.scaleY.abs() * scale * scaleY).clamp(0.01, 100),
-        rotation: object.rotation + rotation,
-      );
-      final targets = layout.visiblePages(objectBounds(global), margin: 0);
-      // Do not lose content when the whole object is released outside paper.
-      if (targets.isEmpty) {
-        // The gesture snapshot already identifies the originals. Scanning all
-        // page objects for every off-paper stroke makes a large rotation O(n²).
-        final originals = object.crossPageId == null
-            ? [(owner, record.object)]
-            : linkedOriginals[object.crossPageId]!;
-        for (final (i, original) in originals) {
-          objects[i].add(original);
-          placedIds[i].add(original.id);
-          _crossPageTargets.putIfAbsent(i, () => {}).add(original.id);
-        }
-        continue;
-      }
-      final link =
-          object.crossPageId ??
-          (idCounts[record.object.id]! > 1 ? newId('cross') : record.object.id);
-      for (final i in targets) {
-        final previous = linkedViews[i][link];
-        var id = i == owner
-            ? record.object.id
-            : previous != null
-            ? previous.id
-            : link.contains('@')
-            ? newId('obj')
-            : '$link@${layout.pages[i].id}';
-        final reusableId = i == owner ? record.object.id : previous?.id;
-        while ((reservedIds[i].contains(id) && id != reusableId) ||
-            placedIds[i].contains(id)) {
-          id = newId('object');
-        }
-        reservedIds[i].add(id);
-        placedIds[i].add(id);
-        objects[i].add(
-          global.copyWith(
-            id: id,
-            crossPageId: link,
-            position: global.position - layout.offsetOf(i),
-          ),
-        );
-        _crossPageTargets.putIfAbsent(i, () => {}).add(id);
-      }
-      if (!targets.contains(owner)) {
-        placedIds[owner].add(record.object.id);
-        objects[owner].add(
-          global.copyWith(position: global.position - layout.offsetOf(owner)),
-        );
-        _crossPageCarriers.putIfAbsent(owner, () => {}).add(record.object.id);
-      }
-    }
-    // Existing views stay in their exact paint-order slots. Only genuinely
-    // new page views are appended; dragging must never bring content forward.
-    for (var i = 0; i < objects.length; i++) {
-      final byId = {for (final object in objects[i]) object.id: object};
-      final ordered = <NoteObject>[];
-      for (final original in layout.pages[i].objects) {
-        final replacement = byId.remove(original.id);
-        if (replacement != null) ordered.add(replacement);
-      }
-      ordered.addAll(byId.values);
-      objects[i] = ordered;
-    }
-    _apply(
-      '跨页移动',
+      (r) => transform.apply(r.view, origin, id: r.object.id, offset: focus),
+      preview: true,
+    );
+    // Each drag frame projects the same papers, not the previous frame's
+    // temporary blank tail. Treating it as a page reorder breaks linked ink.
+    final previous = page;
+    _notebook = _extendPages(
       before.notebook.copyWith(
-        pages: [
-          for (var i = 0; i < layout.pages.length; i++)
-            listEquals(layout.pages[i].objects, objects[i])
-                ? layout.pages[i]
-                : layout.pages[i].copyWith(objects: objects[i]),
-        ],
+        pages: frame.pages,
+        updatedAt: DateTime.now().toUtc(),
       ),
-      selectionByPage: before.selection,
+      previous: before.notebook,
     );
-  }
-
-  /// Remove off-paper gesture carriers before recording the single undo step.
-  void finishCrossPageMove() {
-    if (_crossPageTargets.isEmpty || _transaction == null) return;
-    final pages = List<NotePage>.of(_notebook.pages);
-    for (final entry in _crossPageCarriers.entries) {
-      pages[entry.key] = pages[entry.key].copyWith(
-        objects: pages[entry.key].objects
-            .where((o) => !entry.value.contains(o.id))
-            .toList(),
-      );
-    }
-    _apply(
-      '跨页移动',
-      _notebook.copyWith(pages: pages),
-      selectionByPage: {
-        for (final p in pages)
-          if (p.objects.any(
-            (o) =>
-                o.locked &&
-                (_transaction!.selection[p.id]?.contains(o.id) ?? false),
-          ))
-            p.id: {
-              for (final o in p.objects)
-                if (o.locked &&
-                    (_transaction!.selection[p.id]?.contains(o.id) ?? false))
-                  o.id,
-              ...?_crossPageTargets[pages.indexOf(p)],
-            },
-        for (final entry in _crossPageTargets.entries)
-          pages[entry.key].id: {
-            ...entry.value,
-            for (final o in pages[entry.key].objects)
-              if (o.locked &&
-                  (_transaction!.selection[pages[entry.key].id]?.contains(
-                        o.id,
-                      ) ??
-                      false))
-                o.id,
-          },
-      },
-      notify: false,
-    );
-    _crossPageCarriers = {};
-    _crossPageTargets = {};
+    _selectionByPage = _freezeSelection(frame.selection);
+    _updatePageIndex(previous);
+    _notify();
   }
 
   void transformSelection({
@@ -2174,71 +1907,38 @@ class EditorController extends ChangeNotifier {
     double rotation = 0,
     Offset? pivot,
     bool fromTransactionStart = false,
+    double? pageGap,
   }) {
-    if (!scale.isFinite ||
-        !scaleX.isFinite ||
-        scaleX <= 0 ||
-        !scaleY.isFinite ||
-        scaleY <= 0 ||
-        !axisRotation.isFinite ||
-        scale <= 0 ||
-        !rotation.isFinite ||
-        !delta.dx.isFinite ||
-        !delta.dy.isFinite) {
+    final transform = _SelectionTransform(
+      delta,
+      scale,
+      scaleX,
+      scaleY,
+      axisRotation,
+      rotation,
+    );
+    if (!transform.valid) return;
+    if (pageGap != null) {
+      _projectSelection(transform, pivot, pageGap);
       return;
     }
-    final baseline = fromTransactionStart
-        ? transactionObjects
-        : selectedObjects;
+    final baseline =
+        (fromTransactionStart ? transactionSelection : selectionView).objects;
     final moving = baseline.where((o) => !o.locked).toList();
     if (moving.isEmpty) return;
     if (!_notebook.scratchpadMode &&
-        (_selectionByPage.values.where((ids) => ids.isNotEmpty).length > 1 ||
+        (_selectionByPage.length > 1 ||
             moving.any((o) => o.crossPageId != null))) {
       final ownsTransaction = _transaction == null;
       if (ownsTransaction) beginTransaction('跨页变换');
-      transformSelectionAcrossPages(
-        delta: delta,
-        scale: scale,
-        scaleX: scaleX,
-        scaleY: scaleY,
-        axisRotation: axisRotation,
-        rotation: rotation,
-        pivot: pivot,
-      );
+      _projectSelection(transform, pivot, null);
       if (ownsTransaction) commitTransaction();
       return;
     }
     final origin = pivot ?? unionBounds(moving)!.center;
-    updateObjects(
-      moving.map((o) {
-        if (scale == 1 && scaleX == 1 && scaleY == 1 && rotation == 0) {
-          return o.copyWith(position: o.position + delta);
-        }
-        final localCenter = rotateOffset(o.center - origin, -axisRotation);
-        final center =
-            origin +
-            rotateOffset(
-              Offset(
-                localCenter.dx * scale * scaleX,
-                localCenter.dy * scale * scaleY,
-              ),
-              axisRotation + rotation,
-            ) +
-            delta;
-        return o.copyWith(
-          position: center - Offset(o.width / 2, o.height / 2),
-          scaleX:
-              o.scaleX.sign *
-              (o.scaleX.abs() * scale * scaleX).clamp(0.01, 100),
-          scaleY:
-              o.scaleY.sign *
-              (o.scaleY.abs() * scale * scaleY).clamp(0.01, 100),
-          rotation: o.rotation + rotation,
-        );
-      }).toList(),
-      label: '变换对象',
-    );
+    updateObjects([
+      for (final object in moving) transform.apply(object, origin),
+    ], label: '变换对象');
   }
 
   void setSelectionLocked(bool locked) => updateObjects(
@@ -2286,7 +1986,8 @@ class EditorController extends ChangeNotifier {
         pages: [
           for (final p in _notebook.pages)
             (() {
-              final selected = selectionForPage(p.id);
+              final selected = _selectionByPage[p.id];
+              if (selected == null || selected.isEmpty) return p;
               final moving = p.objects
                   .where((o) => selected.contains(o.id) && !o.locked)
                   .toList();
@@ -2308,7 +2009,7 @@ class EditorController extends ChangeNotifier {
 
   List<List<NoteObject>> _selectionUnits() {
     final units = <String, List<NoteObject>>{};
-    for (final object in selectedObjects) {
+    for (final object in selectionView.objects) {
       final key = object.groupId == null
           ? 'object:${object.id}'
           : 'group:${object.groupId}';
@@ -2350,15 +2051,15 @@ class EditorController extends ChangeNotifier {
       for (final unit in units) (objects: unit, bounds: unionBounds(unit)!),
     ];
     moving.sort(
-      (a, b) => (horizontal ? a.bounds.left : a.bounds.top)
-          .compareTo(horizontal ? b.bounds.left : b.bounds.top),
+      (a, b) => (horizontal ? a.bounds.left : a.bounds.top).compareTo(
+        horizontal ? b.bounds.left : b.bounds.top,
+      ),
     );
     final first = moving.first.bounds, last = moving.last.bounds;
     final total = moving.fold<double>(
       0,
       (sum, unit) =>
-          sum +
-          (horizontal ? unit.bounds.width : unit.bounds.height),
+          sum + (horizontal ? unit.bounds.width : unit.bounds.height),
     );
     final span = horizontal ? last.right - first.left : last.bottom - first.top;
     final gap = (span - total) / (moving.length - 1);
@@ -2389,114 +2090,56 @@ class EditorController extends ChangeNotifier {
     );
   }
 
-  /// An eraser edits logical geometry once, then rebuilds clipped page views.
-  /// Split fragments get independent identities, so later moves cannot revive
-  /// an erased segment from a stale neighbouring-page view.
-  void _syncCrossPageErase(
-    List<NotePage> pages,
-    int edited,
-    List<NoteObject> before,
-    List<NoteObject> after,
-  ) {
-    if (_notebook.scratchpadMode) {
-      final originals = {for (final object in before) object.id: object};
-      pages[edited] = pages[edited].copyWith(
-        objects: [
-          for (final object in after)
-            object.crossPageId != null &&
-                    !identical(originals[object.id], object)
-                ? object.copyWith(crossPageId: null)
-                : object,
-        ],
-      );
-      return;
-    }
-    pages[edited] = pages[edited].copyWith(objects: after);
-    final linked = before.where((o) => o.crossPageId != null);
-    if (linked.isEmpty) return;
-    final nextById = {
-      for (final o in after)
-        if (o.crossPageId != null) o.id: o,
-    };
-    final links = {
-      for (final o in linked)
-        if (!identical(nextById[o.id], o)) o.crossPageId!,
-    };
-    if (links.isEmpty) return;
-    final layout = ContinuousPageLayout(pages);
-    final fragments = after
-        .where((o) => links.contains(o.crossPageId))
-        .toList();
-    final lists = [
-      for (final page in pages)
-        page.objects.where((o) => !links.contains(o.crossPageId)).toList(),
-    ];
-    for (final fragment in fragments) {
-      final global = fragment.copyWith(
-        position: fragment.position + layout.offsetOf(edited),
-      );
-      final targets = layout.visiblePages(objectBounds(global), margin: 0);
-      final link = newId('cross');
-      for (final i in targets) {
-        lists[i].add(
-          global.copyWith(
-            id: i == edited ? fragment.id : '$link@${pages[i].id}',
-            crossPageId: targets.length > 1 ? link : null,
-            position: global.position - layout.offsetOf(i),
-          ),
-        );
-      }
-    }
-    for (var i = 0; i < pages.length; i++) {
-      if (!listEquals(pages[i].objects, lists[i])) {
-        pages[i] = pages[i].copyWith(objects: lists[i]);
-      }
-    }
-  }
-
   bool erase(
     List<Offset> path, {
     double radius = 8,
     bool wholeStroke = false,
     String label = '擦除笔迹',
-  }) {
-    final result = eraseInkObjects(
-      page.objects,
-      path,
-      radius: radius,
-      wholeStroke: wholeStroke,
-      index: _index,
-    );
-    if (result.changed) {
-      final pages = List<NotePage>.of(_notebook.pages);
-      _syncCrossPageErase(pages, _pageIndex, page.objects, result.objects);
-      _apply(label, _notebook.copyWith(pages: pages));
-    }
-    return result.changed;
-  }
+  }) => _eraseInkPaths(
+    {
+      _pageIndex: [path],
+    },
+    radius,
+    wholeStroke,
+    label,
+  );
 
-  bool eraseScribble(List<Offset> path) {
-    if (!hasScribbleInkContact([
-      ScribbleContactPage(
-        clip: Offset.zero & page.size,
-        fragments: [path],
-        objects: page.objects,
-        index: _index,
-      ),
-    ])) {
-      return false;
+  bool eraseAcrossPages(
+    Map<int, List<List<Offset>>> paths, {
+    double radius = 8,
+    bool wholeStroke = false,
+  }) => _eraseInkPaths(paths, radius, wholeStroke, '擦除笔迹');
+
+  bool _eraseInkPaths(
+    Map<int, List<List<Offset>>> paths,
+    double radius,
+    bool wholeStroke,
+    String label,
+  ) => _erasePages(paths, label, (paper, parts, index) {
+    var objects = paper.objects;
+    for (final path in parts) {
+      final result = eraseInkObjects(
+        objects,
+        path,
+        radius: radius,
+        wholeStroke: wholeStroke,
+        index: index,
+      );
+      if (result.changed) {
+        objects = result.objects;
+        // Split fragments are not in the original grid.
+        index = null;
+      }
     }
-    final result = eraseScribbleInk(page.objects, path, index: _index);
-    if (result.changed) {
-      final pages = List<NotePage>.of(_notebook.pages);
-      _syncCrossPageErase(pages, _pageIndex, page.objects, result.objects);
-      _apply('智能涂划删除', _notebook.copyWith(pages: pages));
-    }
-    return result.changed;
-  }
+    return objects;
+  });
+
+  bool eraseScribble(List<Offset> path) => eraseScribbleAcrossPages({
+    _pageIndex: [path],
+  });
 
   bool eraseScribbleAcrossPages(Map<int, List<List<Offset>>> paths) {
-    if (!hasScribbleInkContact([
+    final contacts = [
       for (final entry in paths.entries)
         if (entry.key >= 0 && entry.key < _notebook.pages.length)
           ScribbleContactPage(
@@ -2505,80 +2148,111 @@ class EditorController extends ChangeNotifier {
             objects: _notebook.pages[entry.key].objects,
             index: entry.key == _pageIndex ? _index : null,
           ),
-    ])) {
-      return false;
-    }
-    final pages = List<NotePage>.of(_notebook.pages);
-    var changed = false;
-    for (final entry in paths.entries) {
-      if (entry.key < 0 || entry.key >= pages.length) continue;
-      var objects = pages[entry.key].objects;
-      final index =
-          entry.key == _pageIndex && !objects.any((o) => o.crossPageId != null)
-          ? _index
-          : null;
+    ];
+    if (!hasScribbleInkContact(contacts)) return false;
+    return _erasePages(paths, '智能涂划删除', (paper, parts, index) {
       final result = erasePageScribbleInk(
-        objects,
-        entry.value,
-        pages[entry.key].size,
+        paper.objects,
+        parts,
+        paper.size,
         index: index,
       );
-      if (result.aborted) return false;
-      if (result.changed) {
-        objects = result.objects;
-        changed = true;
-      }
-      if (!identical(objects, pages[entry.key].objects)) {
-        _syncCrossPageErase(
-          pages,
-          entry.key,
-          pages[entry.key].objects,
-          objects,
-        );
-      }
-    }
-    if (changed) _apply('智能涂划删除', _notebook.copyWith(pages: pages));
-    return changed;
+      return result.aborted ? null : result.objects;
+    });
   }
 
-  bool eraseAcrossPages(
-    Map<int, List<List<Offset>>> paths, {
-    double radius = 8,
-    bool wholeStroke = false,
-  }) {
-    final pages = List<NotePage>.of(_notebook.pages);
-    var changed = false;
+  /// Stage the whole gesture, including linked views, before publishing it.
+  /// A miss returns the original list; an aborted region discards all edits.
+  bool _erasePages(
+    Map<int, List<List<Offset>>> paths,
+    String label,
+    List<NoteObject>? Function(NotePage, List<List<Offset>>, SpatialIndex?)
+    erasePage,
+  ) {
+    List<NotePage>? changed;
     for (final entry in paths.entries) {
-      if (entry.key < 0 || entry.key >= pages.length) continue;
-      var objects = pages[entry.key].objects;
-      // A previous entry may have rewritten this page's linked fragments.
-      // Only query the live index for the exact page it currently describes.
-      SpatialIndex? index = identical(pages[entry.key], page) ? _index : null;
-      for (final path in entry.value) {
-        final result = eraseInkObjects(
-          objects,
-          path,
-          radius: radius,
-          wholeStroke: wholeStroke,
-          index: index,
-        );
-        if (result.changed) {
-          objects = result.objects;
-          // New fragments are not indexed until the atomic apply below.
-          index = null;
-          changed = true;
-        }
-      }
-      if (!identical(objects, pages[entry.key].objects)) {
-        _syncCrossPageErase(
-          pages,
-          entry.key,
-          pages[entry.key].objects,
-          objects,
+      final i = entry.key;
+      if (i < 0 || i >= _notebook.pages.length) continue;
+      final paper = (changed ?? _notebook.pages)[i];
+      // An earlier fragment may already have replaced this paper.
+      final next = erasePage(
+        paper,
+        entry.value,
+        identical(paper, page) ? _index : null,
+      );
+      if (next == null) return false;
+      if (identical(next, paper.objects)) continue;
+      _replaceErased(changed ??= _notebook.pages.toList(), i, next);
+    }
+    if (changed == null) return false;
+    _apply(label, _notebook.copyWith(pages: changed));
+    return true;
+  }
+
+  void _replaceErased(
+    List<NotePage> pages,
+    int edited,
+    List<NoteObject> after,
+  ) {
+    final paper = pages[edited];
+    final linked = {
+      for (final o in paper.relations.members)
+        if (o.crossPageId != null) o.id: o,
+    };
+    if (_notebook.scratchpadMode && linked.isNotEmpty) {
+      pages[edited] = paper.copyWith(
+        objects: [
+          for (final o in after)
+            o.crossPageId != null && !identical(o, linked[o.id])
+                ? o.copyWith(crossPageId: null)
+                : o,
+        ],
+      );
+      return;
+    }
+    for (final o in after) {
+      if (linked.isEmpty) break;
+      if (identical(linked[o.id], o)) linked.remove(o.id);
+    }
+    if (linked.isEmpty) {
+      pages[edited] = paper.copyWith(objects: after);
+      return;
+    }
+    final links = linked.values.map((o) => o.crossPageId!).toSet();
+
+    // Replace complete logical strokes. Give each surviving fragment its own
+    // link so moving one cannot resurrect the erased segment from another view.
+    late final layout = pageLayout;
+    final additions = <int, List<NoteObject>>{};
+    for (final fragment in after.where((o) => links.contains(o.crossPageId))) {
+      final global = fragment.copyWith(
+        position: fragment.position + layout.offsetOf(edited),
+      );
+      final targets = layout.visiblePages(objectBounds(global), margin: 0);
+      final link = newId('cross');
+      for (final i in targets) {
+        (additions[i] ??= []).add(
+          global.copyWith(
+            id: i == edited ? fragment.id : '$link@${pages[i].id}',
+            crossPageId: targets.length > 1 ? link : null,
+            position: global.position - layout.offsetOf(i),
+          ),
         );
       }
     }
-    if (changed) _apply('擦除笔迹', _notebook.copyWith(pages: pages));
-    return changed;
+    for (final (i, p) in pages.indexed) {
+      if (i != edited &&
+          !additions.containsKey(i) &&
+          !p.relations.members.any((o) => links.contains(o.crossPageId))) {
+        continue;
+      }
+      pages[i] = p.copyWith(
+        objects: [
+          for (final o in i == edited ? after : p.objects)
+            if (!links.contains(o.crossPageId)) o,
+          ...?additions[i],
+        ],
+      );
+    }
   }
 }

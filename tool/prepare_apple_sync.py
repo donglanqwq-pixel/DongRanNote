@@ -52,6 +52,11 @@ REQUIRED_EXPORTS = (
     'gs_batch_download_run', 'gs_batch_open', 'gs_batch_submit_dispatched',
     'gs_batch_inbound_source', 'gs_batch_metadata_sequence',
     'gs_batch_content_hold_replace', 'gs_batch_content_hold_get',
+    'gs_object_exchange_begin', 'gs_center_send_listed_object_frame_apple',
+    'gs_object_turn_bind', 'gs_object_turn_read', 'gs_object_turn_reply',
+    'gs_object_turn_close', 'gs_object_baseline_open', 'gs_object_baseline_load',
+    'gs_object_baseline_commit', 'gs_object_baseline_close',
+    'gs_object_baseline_free_json', 'gs_object_baseline_error',
     'gs_batch_content_holds_page',
 )
 
@@ -61,6 +66,15 @@ HINT_EXPORT_SOURCES = (
     ('gs_center_discovery_receive_target', 'gs_discovery.h', 'center_abi.cpp'),
     ('gs_batch_dispatch_signal_nearby', 'gs_dispatch.h', 'batch_dispatch_runtime_abi.cpp'),
     ('gs_batch_dispatch_signal_directory', 'gs_dispatch.h', 'batch_dispatch_runtime_abi.cpp'),
+)
+
+OBJECT_EXPORT_SOURCES = (
+    ('gs_object_exchange_begin', 'gs_batch.h', 'batch_abi.cpp'),
+    ('gs_center_send_listed_object_frame_apple', 'gs_batch_network.h', 'apple_batch_send_abi.cpp'),
+    *((f'gs_object_turn_{name}', 'gs_object_turn.h', 'object_turn_abi.cpp')
+      for name in ('bind', 'read', 'reply', 'close')),
+    *((f'gs_object_baseline_{name}', 'gs_object_baseline.h', 'object_baseline_abi.cpp')
+      for name in ('open', 'load', 'commit')),
 )
 
 
@@ -96,17 +110,17 @@ def validate_bundle(bundle):
             'src/apple_listener_abi.cpp', 'src/engine_owner_abi.cpp',
             'src/identity/relay_sign_input.h',
         ))
-        for _, header, implementation in HINT_EXPORT_SOURCES:
+        for _, header, implementation in HINT_EXPORT_SOURCES + OBJECT_EXPORT_SOURCES:
             required.add(f'{CORE}/include/globalsend/{header}')
             required.add(f'{CORE}/src/{implementation}')
         missing = required - names
         if missing:
             raise ValueError(f'Incomplete Apple SDK: {sorted(missing)}')
         header = archive.read(f'{CORE}/include/globalsend/gs.h')
-        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x00010086\)',
+        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x0001008a\)',
                          header, re.IGNORECASE):
-            raise ValueError('Expected Apple SDK ABI 1.134')
-        for symbol, header_name, implementation_name in HINT_EXPORT_SOURCES:
+            raise ValueError('Expected Apple SDK ABI 1.138')
+        for symbol, header_name, implementation_name in HINT_EXPORT_SOURCES + OBJECT_EXPORT_SOURCES:
             declaration = archive.read(f'{CORE}/include/globalsend/{header_name}').decode('utf-8')
             implementation = archive.read(f'{CORE}/src/{implementation_name}').decode('utf-8')
             if not re.search(r'GS_API\s+gs_status\s+' + symbol + r'\s*\(', declaration):
@@ -114,6 +128,21 @@ def validate_bundle(bundle):
             if not re.search(r'\bgs_status\s+' + symbol + r'\s*\([^;{}]*\)\s*noexcept\s*\{',
                              implementation):
                 raise ValueError(f'Apple SDK is missing implementation: {symbol}')
+        # An exported fallback returning NOT_SUPPORTED is insufficient. Require
+        # the official Apple branch to enable and link the object exchange path.
+        cmake = archive.read(f'{CORE}/CMakeLists.txt').decode('utf-8')
+        for unit in ('object_baseline_abi.cpp', 'object_turn_abi.cpp'):
+            if f'src/{unit}' not in cmake:
+                raise ValueError(f'Apple SDK is missing object source: {unit}')
+        apple_objects = re.search(
+            r'if\(APPLE AND GLOBALSEND_ENABLE_CENTER AND GLOBALSEND_ENABLE_LINK_ACTIONS\)'
+            r'(?P<body>.*?)\n  endif\(\)', cmake, re.DOTALL)
+        if (apple_objects is None or any(fragment not in apple_objects['body'] for fragment in (
+                'GLOBALSEND_APPLE_DIRECTORY_BATCH=1',
+                'GS_HAS_FOLDER_MANIFEST=1 GS_OBJECT_ONLY=1',
+                'src/transfer/folder_manifest_channel.cpp',
+                'target_link_libraries(globalsend_sdk PRIVATE gs_sync)'))):
+            raise ValueError('Apple SDK object exchange production link configuration is missing')
         if archive.testzip() is not None:
             raise ValueError('Corrupt Apple SDK source')
 
@@ -341,11 +370,11 @@ def main():
     output = PROJECT / 'build/apple-sync'
     if args.update_bundle is not None:
         destination = update_bundle(args.update_bundle, args.dependency_bundle)
-        print(f'Updated bundled Apple SDK ABI 1.134: {destination}')
+        print(f'Updated bundled Apple SDK ABI 1.138: {destination}')
         return
     if args.check_bundle:
         validate_bundle(PROJECT / BUNDLED_SOURCE)
-        print('Bundled Apple SDK ABI 1.134 source and HTTPS dependencies verified')
+        print('Bundled Apple SDK ABI 1.138 source and HTTPS dependencies verified')
         return
     if args.xcode:
         output.mkdir(parents=True, exist_ok=True)

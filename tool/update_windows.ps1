@@ -109,6 +109,30 @@ try {
                 $link.Save()
                 $updatedShortcuts += $name
             }
+            # Only installed copies own associations. Keep existing defaults
+            # and Explorer's UserChoice, including choices for other readers.
+            $classes = 'HKEY_CURRENT_USER\Software\Classes'
+            $types = @{
+                '.dlnote' = @('DongRanNote.Notebook', '冬冉 Note 笔记')
+                '.dlbackup' = @('DongRanNote.Backup', '冬冉 Note 完整备份')
+            }
+            foreach ($extension in $types.Keys) {
+                $id, $label = $types[$extension]
+                [Microsoft.Win32.Registry]::SetValue("$classes\$id", '', $label)
+                [Microsoft.Win32.Registry]::SetValue("$classes\$id\DefaultIcon", '', ('"{0}",-101' -f $executable))
+                [Microsoft.Win32.Registry]::SetValue("$classes\$id\shell\open\command", '', ('"{0}" "%1"' -f $executable))
+                [Microsoft.Win32.Registry]::SetValue("$classes\$extension\OpenWithProgids", $id, [byte[]]@(), [Microsoft.Win32.RegistryValueKind]::None)
+                if (-not [Microsoft.Win32.Registry]::GetValue("HKEY_CLASSES_ROOT\$extension", '', $null)) {
+                    [Microsoft.Win32.Registry]::SetValue("$classes\$extension", '', $id)
+                }
+            }
+            if (-not ('DongRanNote.Shell' -as [type])) {
+                Add-Type -Namespace DongRanNote -Name Shell -MemberDefinition @'
+                [System.Runtime.InteropServices.DllImport("shell32.dll")]
+                public static extern void SHChangeNotify(int action, uint flags, IntPtr a, IntPtr b);
+'@
+            }
+            [DongRanNote.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
             $reportPath = Join-Path $root 'artifacts/reports/verification/windows-programs-deployment.json'
             [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($reportPath)) | Out-Null
             [ordered]@{
@@ -116,6 +140,7 @@ try {
                 executable = $executable; deployedTo = $install; sourceArchive = $archive
                 version = $package.version; fileEntries = $plan.Count; changedFiles = $changed
                 updatedShortcutIcons = $updatedShortcuts
+                registeredFileTypes = @($types.Keys)
                 normalCloseRequestedPids = $closed; forcedClose = $false; launched = $false
                 managedFilesVerified = $true; existingDataDirectoryChanged = $false; computerUseUsed = $false
             } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $reportPath -Encoding utf8

@@ -52,6 +52,34 @@ void main() {
     },
   );
 
+  testWidgets(
+    'the 65th edit survives a timed checkpoint and keeps its dirty deadline',
+    (tester) async {
+      final firstWrite = Completer<void>();
+      final writes = <String>[];
+      final queue = NotebookAutosave(
+        save: (note) async {
+          writes.add(note.title);
+          if (writes.length == 1) await firstWrite.future;
+        },
+        onErrorChanged: (_) {},
+      );
+      for (var i = 1; i <= 64; i++) {
+        queue.schedule(base.copyWith(title: '$i'));
+      }
+      await tester.pump(Duration.zero);
+      expect(writes, ['64']);
+      queue.schedule(base.copyWith(title: '65'));
+      firstWrite.complete();
+      await tester.pump();
+      expect(writes, ['64']);
+      expect(queue.hasPendingChanges, isTrue);
+      await tester.pump(const Duration(minutes: 2));
+      expect(writes, ['64', '65']);
+      expect(queue.hasPendingChanges, isFalse);
+    },
+  );
+
   test(
     'a hundred edits keep one in-flight state and only the latest pending',
     () async {

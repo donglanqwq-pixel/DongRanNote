@@ -1,10 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/appearance_dialog.dart';
@@ -16,6 +10,8 @@ import 'package:lightweight_notes/ui/utility_section.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Future<void> _capture(
@@ -23,43 +19,23 @@ Future<void> _capture(
   GlobalKey key,
   String name,
 ) => tester.runAsync(() async {
-  final raster =
-      await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-          .toImage();
-  try {
-    final rgba = await raster.toByteData(format: ui.ImageByteFormat.rawRgba);
-    final pixels = img.Image.fromBytes(
-      width: raster.width,
-      height: raster.height,
-      bytes: rgba!.buffer,
-      numChannels: 4,
-      order: img.ChannelOrder.rgba,
-    );
-    final file = File('artifacts/reports/verification/ui-unification-20261125/$name.jpg');
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(img.encodeJpg(pixels, quality: 82));
-  } finally {
-    raster.dispose();
-  }
+  await saveTestFrame(
+    key,
+    'artifacts/reports/verification/ui-unification-20261125/$name.jpg',
+    jpegQuality: 82,
+    rawRgba: true,
+  );
 });
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'sans-serif',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.genericSans, FixtureFont.lucide]);
   });
 
   testWidgets(
     'editor error exit cancels a held retry and keeps complete text',
     (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(1100, 820);
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1100, 820));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('错误反馈');
       await tester.pumpWidget(
@@ -108,9 +84,7 @@ void main() {
   testWidgets('closing settings cancels an already held theme command', (
     tester,
   ) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1100, 820);
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1100, 820));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final note = await repo.createNotebook('抽屉交互');
     await tester.pumpWidget(
@@ -199,9 +173,7 @@ void main() {
       testWidgets(
         'dialog body and actions remain independently reachable $brightness $size',
         (tester) async {
-          tester.view.devicePixelRatio = 1;
-          tester.view.physicalSize = size;
-          addTearDown(tester.view.reset);
+          tester.useView(size);
           final narrow = size.width < 400;
           final boundary = GlobalKey();
           var activated = 0;

@@ -1,10 +1,6 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -16,32 +12,18 @@ import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/toolbar_popover.dart';
 
 import 'text_font_menu_visual_test.dart' show loadMenuFonts;
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/export_preview.dart';
 
 Future<void> shot(WidgetTester tester, GlobalKey key, String name) async {
   await tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final bytes = (await image.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      ))!;
-      final raster = img.Image.fromBytes(
-        width: image.width,
-        height: image.height,
-        bytes: bytes.buffer,
-        numChannels: 4,
-        order: img.ChannelOrder.rgba,
-      );
-      final outputFile = File(
-        'artifacts/reports/verification/toolbar-command-dispatch-20261125/$name.jpg',
-      );
-      await outputFile.parent.create(recursive: true);
-      await outputFile.writeAsBytes(img.encodeJpg(raster, quality: 88));
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/toolbar-command-dispatch-20261125/$name.jpg',
+      jpegQuality: 88,
+      rawRgba: true,
+    );
   });
 }
 
@@ -50,9 +32,7 @@ void main() {
     testWidgets(
       'selected rectangle cannot intercept export panel title hit test height=$height',
       (tester) async {
-        tester.view.physicalSize = Size(1280, height);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(Size(1280, height));
         await loadMenuFonts(tester);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.createNotebook('导出标题层级');
@@ -200,9 +180,7 @@ void main() {
   testWidgets(
     'real editor shapes dispatch before exit and ink palette applies live',
     (tester) async {
-      tester.view.physicalSize = const Size(1180, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1180, 900));
       await loadMenuFonts(tester);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.createNotebook('即时工具栏命令');
@@ -330,9 +308,7 @@ void main() {
     testWidgets(
       'fallback connected=$connected dispatch pushes dialog without popping it',
       (tester) async {
-        tester.view.physicalSize = const Size(800, 700);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(800, 700));
         await loadMenuFonts(tester);
         final capture = GlobalKey();
         var calls = 0;

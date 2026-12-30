@@ -11,6 +11,7 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -20,14 +21,13 @@ void main() {
       (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        tester.view.physicalSize = phone
-            ? const Size(390, 844)
-            : const Size(1194, 834);
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.platformDispatcher.textScaleFactorTestValue = phone ? 1.5 : 1;
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(
+          phone
+              ? const Size(390, 844)
+              : const Size(1194, 834),
+          padding: const FakeViewPadding(top: 24, bottom: 20),
+          textScale: phone ? 1.5 : 1,
+        );
         final calls = <MethodCall>[];
         final messenger = tester.binding.defaultBinaryMessenger;
         messenger.setMockMethodCallHandler(NativeDragRegistry.channel, (
@@ -45,17 +45,7 @@ void main() {
             null,
           ),
         );
-        await tester.runAsync(() async {
-          for (final entry in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              entry.key,
-            )..addFont(loadFontFixture(entry.value))).load();
-          }
-        });
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final folder = await repo.createFolder('目标文件夹');
         for (var i = 0; i < 28; i++) {

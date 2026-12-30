@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
@@ -114,10 +115,7 @@ void main() {
   testWidgets(
     'editor keeps touch and pencil assignments independently across reopen',
     (tester) async {
-      tester.view.physicalSize = const Size(1100, 850);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1100, 850));
       final store = MemoryKeyValueStore();
       final repo = await LibraryRepository.open(store: store);
       await repo.createNotebook('双输入');

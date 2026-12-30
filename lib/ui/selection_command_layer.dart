@@ -46,6 +46,8 @@ class SelectionCommandLayerState extends State<SelectionCommandLayer>
   final _fading = <ToolbarPopoverSession, double>{};
   final _panelConstraints = <ToolbarPopoverSession, BoxConstraints>{};
   GlobalKey? get activeAnchor => _active?.anchor;
+  ToolbarPopoverSession? get liveEdit =>
+      _active?.editing == true ? _active : null;
   GlobalKey? get highlightedAnchor => _switchFrom == null ? activeAnchor : null;
   late final _switch =
       AnimationController(

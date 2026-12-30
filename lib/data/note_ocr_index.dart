@@ -127,42 +127,40 @@ class NoteOcrIndex {
     required bool Function() shouldContinue,
     String? committedKey,
     String? committedVersion,
+  }) {
+    if (!hasSource(page, hasPdfText: hasPdfText)) return Future.value();
+    return readPage(
+      () async => page,
+      hasPdfText: hasPdfText,
+      shouldContinue: shouldContinue,
+      committedKey: committedKey,
+      committedVersion: committedVersion,
+    );
+  }
+
+  /// A verified committed result needs no ink decoding. The page root names
+  /// the geometry; the entry records the versions of its source assets.
+  Future<NoteOcrText?> readPage(
+    Future<NotePage?> Function() load, {
+    required bool hasPdfText,
+    required bool Function() shouldContinue,
+    String? committedKey,
+    String? committedVersion,
   }) async {
-    final objects = page.objects.where(_recognizable).toList();
-    final sourceBackground = _includeBackground(page, hasPdfText);
-    if (objects.isEmpty && !sourceBackground) return null;
     final epoch = repository.restoreEpoch;
-    final assetIds = <String>{
-      if (sourceBackground && page.background.assetId != null)
-        page.background.assetId!,
-      for (final object in objects)
-        if (object.assetId != null) object.assetId!,
-    }.toList()..sort();
-    final assets = {
-      for (final id in assetIds) id: repository.asset(id)?.sha256,
-    };
-    bool current() =>
-        shouldContinue() &&
-        repository.restoreEpoch == epoch &&
-        assets.entries.every(
-          (e) => repository.asset(e.key)?.sha256 == e.value,
-        );
-    if (!current()) return null;
+    bool active() => shouldContinue() && repository.restoreEpoch == epoch;
+    bool unchanged(Map<String, String?> assets) =>
+        assets.entries.every((e) => repository.asset(e.key)?.sha256 == e.value);
+    if (!active()) return null;
     final capabilities = await (_capabilities ??= system.capabilities());
-    if (!current() || !capabilities.available) return null;
+    if (!active() || !capabilities.available) return null;
     final signature = jsonEncode([
-      1,
+      2,
       epoch,
       capabilities.languages,
       capabilities.maxImageDimension,
       hasPdfText,
-      assets,
     ]);
-    final memo = _memo[repository] ??= Queue<_MemoEntry>();
-    final prior = memo
-        .where((e) => identical(e.page.target, page) && e.version == signature)
-        .firstOrNull;
-    if (prior != null) return prior.text;
     final store = repository.store;
     final cache = store is PageBlockStore ? store.derivedCache : null;
     final version = committedVersion == null
@@ -172,19 +170,34 @@ class NoteOcrIndex {
     if (cache != null && key != null && version != null) {
       try {
         final bytes = await cache.get(key, version);
-        if (!current()) return null;
+        if (!active()) return null;
         if (bytes != null) {
-          final text = NoteOcrText.fromJson(
-            jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
-          );
-          _remember(memo, page, signature, text);
-          return text;
+          final row = decodeJsonMap(bytes);
+          final assets = (row['assets'] as Map).cast<String, String?>();
+          if (unchanged(assets)) return NoteOcrText.fromJson(row);
         }
       } catch (_) {
-        // A missing or damaged derived entry is rebuilt from the source page.
+        // A damaged entry is rebuilt from the authoritative page.
       }
     }
-    if (!current()) return null;
+    if (!active()) return null;
+    final page = await load();
+    if (page == null || !active()) return null;
+    final assets = {
+      for (final id in page.assetIds) id: repository.asset(id)?.sha256,
+    };
+    bool current() => active() && unchanged(assets);
+    final memo = _memo[repository] ??= Queue<_MemoEntry>();
+    final memoVersion = '$signature:${jsonEncode(assets)}';
+    for (final entry in memo) {
+      if (identical(entry.page.target, page) && entry.version == memoVersion) {
+        return entry.text;
+      }
+    }
+
+    final objects = page.objects.where(_recognizable).toList();
+    final sourceBackground = _includeBackground(page, hasPdfText);
+    if (objects.isEmpty && !sourceBackground) return null;
     final limit = math.min(2048, capabilities.maxImageDimension);
     final scale = math.min(2.0, limit / math.max(page.width, page.height));
     final rasterPage = page.copyWith(
@@ -209,12 +222,10 @@ class NoteOcrIndex {
     final recognized = await system.recognize(bytes);
     if (!current() || recognized == null) return null;
     final text = NoteOcrText.fromResult(recognized, page.size);
-    _remember(memo, page, signature, text);
+    _remember(memo, page, memoVersion, text);
     if (cache != null && key != null && version != null) {
       try {
-        final encoded = Uint8List.fromList(
-          utf8.encode(jsonEncode(text.toJson())),
-        );
+        final encoded = encodeJson({'assets': assets, ...text.toJson()});
         if (encoded.length <= derivedCacheMaxEntryBytes && current()) {
           await cache.put(key, version, encoded);
         }

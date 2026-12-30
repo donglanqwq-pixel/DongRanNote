@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -18,9 +19,7 @@ void main() {
     testWidgets(
       'choice shows five rows and reopens at the latest value ${brightness.name}',
       (tester) async {
-        tester.view.physicalSize = const Size(1000, 800);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1000, 800));
         var value = 8;
         await tester.pumpWidget(
           MaterialApp(
@@ -138,9 +137,7 @@ void main() {
   testWidgets(
     'wrapped large choices preserve text, insets, and selected visibility in a short viewport',
     (tester) async {
-      tester.view.physicalSize = const Size(280, 600);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(280, 600));
       await tester.pumpWidget(
         MaterialApp(
           theme: buildNoteTheme(Brightness.dark),

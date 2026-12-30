@@ -1,13 +1,11 @@
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 
 import 'package:lightweight_notes/core/models.dart';
 
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
@@ -219,18 +217,7 @@ void main() {
       testWidgets('menu actual render $theme $size large text midpoint and end', (
         tester,
       ) async {
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final boundary = GlobalKey();
         final repo = await open(
           tester,
@@ -240,17 +227,10 @@ void main() {
           boundary: boundary,
         );
         Future<void> capture(String stage) => tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/donglan/menu-motion-$theme-${size.width.toInt()}-$stage.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(data!.buffer.asUint8List());
-          image.dispose();
         });
         await tester.ensureVisible(find.byTooltip('更多工具'));
         await tester.tap(find.byTooltip('更多工具'));

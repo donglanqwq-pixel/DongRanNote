@@ -1,11 +1,10 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -252,10 +251,7 @@ void main() {
   testWidgets('short narrow viewport scrolls HSL and flushes on dismissal', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(320, 420);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(320, 420));
     final store = MemoryKeyValueStore();
     final repo = await open(tester, store);
     final lightness = find.byKey(const ValueKey('theme-L'));
@@ -278,22 +274,8 @@ void main() {
   for (final width in [320.0, 1100.0]) {
     for (final brightness in Brightness.values) {
       testWidgets('theme render $width $brightness large text', (tester) async {
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
-        tester.view.physicalSize = Size(width, 850);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.runAsync(loadTestFonts);
+        tester.useView(Size(width, 850));
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final boundary = GlobalKey();
         await tester.pumpWidget(
@@ -343,17 +325,10 @@ void main() {
           expect(box.size.width, greaterThanOrEqualTo(44));
         }
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/theme-hsl/${brightness.name}-${width.toInt()}-1.6.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(data!.buffer.asUint8List());
-          image.dispose();
         });
         final lightness = find.byKey(const ValueKey('theme-L'));
         await tester.ensureVisible(lightness);

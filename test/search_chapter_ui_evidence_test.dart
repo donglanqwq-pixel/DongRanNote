@@ -1,7 +1,5 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -16,6 +14,8 @@ import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_search_results.dart';
 import 'package:lightweight_notes/ui/search_highlight.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/host_pdfium.dart';
 
@@ -110,10 +110,7 @@ void registerSearchChapterTests({
             ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
           .load();
     }
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
 
   if (existingPdfWidth == null) {
@@ -178,12 +175,11 @@ void registerSearchChapterTests({
     testWidgets(
       'clipped text remains searchable and anchors without fake glyphs',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          const Size(390, 844),
+          padding: const FakeViewPadding(top: 24, bottom: 20),
+          textScale: 1.6,
+        );
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': 'light'});
         final object = NoteObject(
@@ -223,19 +219,10 @@ void registerSearchChapterTests({
           );
           await tester.pumpAndSettle();
           await tester.runAsync(() async {
-            final frame =
-                await (boundary.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = (await frame.toByteData(
-              format: ui.ImageByteFormat.png,
-            ))!.buffer.asUint8List();
-            final file = File(
+            await saveTestFrame(
+              boundary,
               '$evidenceRoot/clipped-text-390x844-light-$stage.png',
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(bytes);
-            frame.dispose();
           });
         }
 
@@ -298,14 +285,13 @@ void registerSearchChapterTests({
     testWidgets('existing PDF recovers chapters through UI ${size.width.toInt()}', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-      tester.platformDispatcher.textScaleFactorTestValue = size.width < 500
-          ? 1.6
-          : 1;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.useView(
+        size,
+        padding: const FakeViewPadding(top: 24, bottom: 20),
+        textScale: size.width < 500
+            ? 1.6
+            : 1,
+      );
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': 'light'});
       final document = pdf_core.PdfDocument();
@@ -436,19 +422,10 @@ void registerSearchChapterTests({
       }
       await tester.pumpAndSettle();
       await tester.runAsync(() async {
-        final frame =
-            await (boundary.currentContext!.findRenderObject()
-                    as RenderRepaintBoundary)
-                .toImage();
-        final bytes = (await frame.toByteData(format: ui.ImageByteFormat.png))!
-            .buffer
-            .asUint8List();
-        final file = File(
+        await saveTestFrame(
+          boundary,
           '$evidenceRoot/existing-pdf-${size.width.toInt()}-chapters.png',
         );
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(bytes);
-        frame.dispose();
       });
       await tap(find.byTooltip('收起 Chapter one'));
       expect(
@@ -487,12 +464,11 @@ void registerSearchChapterTests({
     testWidgets('library search, exact highlight and chapters $tag', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-      tester.platformDispatcher.textScaleFactorTestValue = variant.$3;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.useView(
+        size,
+        padding: const FakeViewPadding(top: 24, bottom: 20),
+        textScale: variant.$3,
+      );
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': dark ? 'dark' : 'light'});
       await repo.saveNotebook(fixture());
@@ -511,15 +487,7 @@ void registerSearchChapterTests({
         );
         await tester.pumpAndSettle();
         await tester.runAsync(() async {
-          final frame =
-              await (boundary.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await frame.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          await File('$evidenceRoot/$tag-$stage.png').writeAsBytes(bytes);
-          frame.dispose();
+          await saveTestFrame(boundary, '$evidenceRoot/$tag-$stage.png');
         });
       }
 

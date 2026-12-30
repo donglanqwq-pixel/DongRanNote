@@ -1,11 +1,9 @@
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
@@ -34,18 +32,7 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final store = MemoryKeyValueStore();
         final repo = await LibraryRepository.open(store: store);
         // Imported values can exceed the default 2–60 slider range.
@@ -165,17 +152,10 @@ void main() {
         await tester.longPress(penButton);
         await tester.pumpAndSettle();
         Future<void> capture(String suffix) => tester.runAsync(() async {
-          final im =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final b = await im.toByteData(format: ui.ImageByteFormat.png);
-          final f = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/donglan/inline-properties-$dock-${width.toInt()}-$theme-$scale$suffix.png',
           );
-          await f.parent.create(recursive: true);
-          await f.writeAsBytes(b!.buffer.asUint8List());
-          im.dispose();
         });
         await capture('');
         await tester.ensureVisible(

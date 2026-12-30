@@ -1,10 +1,10 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -71,15 +71,8 @@ void main() {
       testWidgets('fixed corner touch wins scroll $width dark=$dark', (
         tester,
       ) async {
-        tester.view.physicalSize = const Size(390, 1000);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-        });
+        tester.useView(const Size(390, 1000));
+        await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
         final pixels = img.Image(width: 480, height: 320);
         for (var y = 0; y < pixels.height; y++) {
           for (var x = 0; x < pixels.width; x++) {
@@ -167,21 +160,11 @@ void main() {
         expect(tester.getRect(body).contains(image.topLeft), isTrue);
         expect(tester.getRect(body).contains(image.bottomRight), isTrue);
         Future<void> shot(String stage) => tester.runAsync(() async {
-          final frame =
-              await (capture.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final png = (await frame.toByteData(format: ui.ImageByteFormat.png))!
-              .buffer
-              .asUint8List();
-          final file = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/crop-touch-20261117/$width-$dark-$stage.jpg',
+            jpegQuality: 84,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            img.encodeJpg(img.decodePng(png)!, quality: 84),
-          );
-          frame.dispose();
         });
         expect(image.top - 22, greaterThanOrEqualTo(44));
         expect(image.bottom + 22, lessThanOrEqualTo(966));

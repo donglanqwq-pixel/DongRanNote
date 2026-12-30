@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/core/models.dart';
@@ -17,9 +16,7 @@ import 'support/font_fixtures.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    await (FontLoader(
-      'sans-serif',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
+    await loadTestFonts([FixtureFont.genericSans]);
   });
   test('Markdown keeps the source and hierarchy across archive, renders math only on demand', () async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
@@ -176,14 +173,17 @@ $$
       );
       final first = imported.pages.first;
       final cache = media.markdown.formulas;
-      expect(cache.pack().length, 384);
+      expect(cache.pack().length, 480);
+      expect(cache.pictureCount, 0);
       await media.preparePage(first);
       final pinned = media.markdown.cached(first)!;
       for (final page in imported.pages.skip(1)) {
         await media.preparePage(page, pin: false);
       }
       expect(cache.recordings, 480);
-      expect(cache.pack().length, 384);
+      expect(cache.pictureCount, 384);
+      expect(cache.layoutWeight, lessThanOrEqualTo(24000));
+      expect(cache.layouts, 0, reason: 'painting must not evict upcoming layouts');
       expect(media.markdown.cached(first), same(pinned));
       final layouts = cache.layouts;
       await media.loadMarkdown(first);
@@ -192,4 +192,32 @@ $$
       expect(cache.recordings, 480);
     },
   );
+
+  test('cold long math paragraph stops at the page and resumes without reflow', () async {
+    final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+    addTearDown(repo.close);
+    final library = MediaService(repo);
+    final viewer = MediaService(repo);
+    final cold = MediaService(repo);
+    addTearDown(viewer.dispose);
+    addTearDown(cold.dispose);
+    final body = List.generate(540, (i) =>
+      '第$i题：' r'$x_{' '$i' r'}=\frac{1}{n}$' ' **结果**。').join('  \n');
+    final paper = await library.importDroppedPaper(utf8.encode(body), 'math.md');
+    final pages = paper.pages;
+    expect(pages.length, greaterThan(8));
+    viewer.markdown.reuseSource(library.markdown, pages.first.background);
+    library.dispose();
+    await viewer.markdown.load(pages.first, () => throw StateError('read twice'));
+    await cold.loadMarkdown(pages.first);
+    expect(cold.markdown.formulas.layouts, lessThan(50));
+    for (final i in [0, 2, 1, for (var i = 3; i < pages.length; i++) i, 0]) {
+      final reference = (await viewer.loadMarkdown(pages[i])).search;
+      final actual = (await cold.loadMarkdown(pages[i])).search;
+      expect(actual.text, reference.text);
+      expect(actual.characterBounds, reference.characterBounds);
+    }
+    expect(viewer.markdown.formulas.layouts, 0);
+    expect(cold.markdown.formulas.layouts, 540);
+  });
 }

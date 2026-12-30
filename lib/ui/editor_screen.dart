@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
     show compute, kIsWeb, defaultTargetPlatform, listEquals;
 import 'package:flutter/gestures.dart';
@@ -15,7 +14,6 @@ import 'package:image_picker/image_picker.dart';
 import '../core/editor_controller.dart';
 import '../core/feature_defaults.dart';
 import '../core/geometry.dart';
-import '../core/ink.dart' show selectionBoundsOf;
 import '../core/interaction.dart';
 import '../core/models.dart';
 import '../core/reusable_content.dart';
@@ -25,9 +23,11 @@ import '../core/viewport.dart';
 import '../data/export_service.dart';
 import 'notebook_export.dart';
 import '../data/library_repository.dart';
+import '../data/draft_save.dart';
 import '../data/notebook_autosave.dart';
 import '../data/notebook_editor_guard.dart';
 import '../data/media_service.dart';
+import '../data/pdf_notes.dart';
 import '../data/note_search.dart';
 import 'note_search_results.dart';
 import 'chapter_outline.dart';
@@ -41,7 +41,6 @@ import '../platform/native_drag_source.dart';
 import '../platform/browser_note_drag.dart';
 import '../platform/close_guard.dart';
 import '../platform/pencil_bridge.dart';
-import '../platform/browser_fullscreen.dart';
 import 'app_theme.dart';
 import 'common.dart';
 import 'editor_clipboard_access.dart';
@@ -57,6 +56,7 @@ import 'selection_arrange_menu.dart';
 import 'brush_presets_dialog.dart';
 import 'brush_popover.dart';
 import 'crop_dialog.dart';
+import 'paper_import.dart';
 import 'editor_dialogs.dart';
 import 'tool_properties.dart';
 import 'library_controls.dart';
@@ -76,6 +76,8 @@ import 'tool_switch_notice.dart';
 import 'library_screen.dart' show LibraryScreen, PageThumbnail;
 import 'note_windows.dart';
 import 'note_canvas.dart';
+import 'markdown_reading.dart';
+import 'page_gap_control.dart';
 import 'settings_screen.dart';
 import 'note_screenshot.dart';
 
@@ -86,6 +88,8 @@ bool _samePencilCapabilities(PencilCapabilities a, PencilCapabilities b) =>
     a.doubleTap == b.doubleTap &&
     a.preferredAction == b.preferredAction &&
     a.reason == b.reason;
+
+enum _PdfNotesAction { togglePage, hideAll, showAll, extract }
 
 class _UtilityAction extends StatelessWidget {
   const _UtilityAction({
@@ -236,8 +240,71 @@ class EditorScreen extends StatefulWidget {
   State<EditorScreen> createState() => _EditorScreenState();
 }
 
-class _EditorScreenState extends State<EditorScreen>
-    with WidgetsBindingObserver {
+class _TextDrafts extends DraftSave {
+  _TextDrafts(this.repo, this.noteId, this.epoch)
+    : super(const Duration(milliseconds: 250));
+
+  final LibraryRepository repo;
+  final String noteId;
+  final int epoch;
+  final values = <(String, String?), TextDialogDraft>{};
+  bool loaded = false;
+
+  Future<void> load(Notebook Function() current) async {
+    if (loaded) return;
+    final saved = await repo.readNotebookTextDrafts(noteId);
+    if (loaded || repo.restoreEpoch != epoch) return;
+    final notebook = current();
+    final pages = repo.catalogEntry(noteId)?.pageIds ?? const [];
+    for (final entry in saved?['drafts'] as List? ?? const []) {
+      try {
+        final item = Map<String, dynamic>.from(entry as Map);
+        final pageId = item['pageId'] as String;
+        final objectId = item['objectId'] as String?;
+        if (!pages.contains(pageId)) continue;
+        // Hydration may not have read all pages yet. Validate objects on pages
+        // already available; a missing target can never become a new object.
+        final loadedPage = notebook.pages.where((p) => p.id == pageId);
+        if (objectId != null &&
+            loadedPage.isNotEmpty &&
+            !loadedPage.first.objects.any(
+              (o) => o.id == objectId && o.type == ObjectType.text,
+            )) {
+          continue;
+        }
+        values[(pageId, objectId)] = TextDialogDraft.fromJson(
+          Map<String, dynamic>.from(item['draft'] as Map),
+        )..onChanged = changed;
+      } on FormatException {
+        continue;
+      } on TypeError {
+        continue;
+      }
+    }
+    loaded = true;
+  }
+
+  @override
+  Future<void> saveSnapshot() async {
+    final drafts = [
+      for (final entry in values.entries)
+        if (!entry.value.discarded &&
+            (entry.key.$2 != null || entry.value.value.text.isNotEmpty))
+          {
+            'pageId': entry.key.$1,
+            'objectId': entry.key.$2,
+            'draft': entry.value.toJson(),
+          },
+    ];
+    await repo.saveNotebookTextDrafts(
+      noteId,
+      drafts.isEmpty ? null : {'drafts': drafts},
+      expectedRestoreEpoch: epoch,
+    );
+  }
+}
+
+class _EditorScreenState extends State<EditorScreen> {
   // This template never classifies input. Each editor gets its own mutable
   // inference session, sharing only the parsed, read-only forest parameters.
   static ScribbleEraseRecognizer? _recognizerModel;
@@ -267,14 +334,10 @@ class _EditorScreenState extends State<EditorScreen>
       MediaService(widget.repository, reuseSourcePdf: true);
   final viewport = ViewportController();
   late final InteractionCoordinator coordinator;
-  late (InputTool, InputTool) _displayedTools;
 
-  void _syncDisplayedTools() {
-    final tools = (coordinator.pencilTool, coordinator.fingerTool);
-    if (_displayedTools != tools) {
-      _dismissCommandPopover();
-      setState(() => _displayedTools = tools);
-    }
+  void _toolsChanged() {
+    _dismissCommandPopover();
+    setState(() {});
   }
 
   final canvasKey = GlobalKey<NoteCanvasState>();
@@ -290,8 +353,7 @@ class _EditorScreenState extends State<EditorScreen>
       _workspace!.host!.focusedView == _workspace.viewId;
   bool get _activePane =>
       _workspace == null || _workspace.active == widget.notebook.id;
-  late final _toolbarGeometry =
-      _workspace?.geometry ?? FloatingToolbarGeometry();
+  late final _EditorWindow _window;
   Timer? _toolSwitchTimer;
   Timer? _entryBackTimer;
   bool _entryBackInitialized = false;
@@ -300,12 +362,10 @@ class _EditorScreenState extends State<EditorScreen>
   Object? _entryBackObstacles;
   InputTool? _toolSwitchTool;
   int _toolSwitchGeneration = 0;
-  late final pencil = _workspace?.pencil ?? PencilBridge();
-  StreamSubscription<void>? doubleTapSubscription;
-  final nativeFiles = NativeFiles();
+  PencilBridge get pencil => _window.pencil;
   late final _clipboardAccess = EditorClipboardAccess(
-    read: nativeFiles.readClipboard,
-    readRevision: nativeFiles.clipboardRevision,
+    read: _window.nativeFiles.readClipboard,
+    readRevision: _window.nativeFiles.clipboardRevision,
     publish: publishClipboardSelection,
     web: kIsWeb,
     nativePublish: !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
@@ -314,11 +374,6 @@ class _EditorScreenState extends State<EditorScreen>
   bool _pastePending = false;
   int _pasteGeneration = 0;
   Future<void>? _copyPending;
-  late final BrowserFullscreen _browserFullscreen;
-  ExternalDropReceiver? _dropReceiver;
-  late final BrowserNoteDragImplementation _selectionDrag;
-  Offset? _browserDragOrigin;
-  String? _browserDragObject;
   int? _selectionDragPointer;
   static const _shareObjectHold = Duration(seconds: 2);
   String? _dropPageId;
@@ -327,23 +382,24 @@ class _EditorScreenState extends State<EditorScreen>
 
   ScribbleEraseRecognizer? recognizer;
   bool _loadingRecognizer = false;
-  BrushPreset brush = const BrushPreset();
-  final _settingsVisibility = ValueNotifier(false);
+  BrushPreset get brush => _window.brush;
+
+  void _reportToolFailure() {
+    if (mounted) showNotice(context, '工具属性未保存，请重试');
+  }
+
   bool _settingsBusy = false;
-  bool _busyValue = false, pagesVisible = false;
-  final _canLeave = ValueNotifier(false);
-  bool _leaving = false;
-  AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
-  bool get _lifecycleActive => _lifecycleState == AppLifecycleState.resumed;
+  bool _busyValue = false;
+  bool get _lifecycleActive =>
+      _window.lifecycleState == AppLifecycleState.resumed;
   bool get _lifecycleVisible =>
-      _lifecycleActive || _lifecycleState == AppLifecycleState.inactive;
-  VoidCallback? _dismissImageProperties;
-  Future<void>? _imageProperties;
-  Object? _imagePropertiesTicket;
-  bool get _settingsVisible => _settingsVisibility.value;
+      _lifecycleActive || _window.lifecycleState == AppLifecycleState.inactive;
+  ToolbarPopoverSession? get _liveEdit =>
+      _selectionCommands.currentState?.liveEdit;
+  bool get _settingsVisible => _window.settingsVisibility.value;
   set _settingsVisible(bool value) {
-    if (value != _settingsVisibility.value) _invalidateDrop();
-    _settingsVisibility.value = value;
+    if (value != _window.settingsVisibility.value) _invalidateDrop();
+    _window.settingsVisibility.value = value;
   }
 
   bool get busy => _busyValue || _publishingLibrary;
@@ -352,8 +408,6 @@ class _EditorScreenState extends State<EditorScreen>
     _busyValue = value;
   }
 
-  bool toolbarVisible = true;
-  late final _workspaceScroll = _workspace?.scroll ?? ScrollController();
   final _navigationScroll = ScrollController();
   final _liftedPage = ValueNotifier<String?>(null);
   final _departingNavigationPages = <String, NotePage>{};
@@ -383,14 +437,11 @@ class _EditorScreenState extends State<EditorScreen>
       final source = editor.notebook;
       bool active() =>
           mounted &&
-          !_leaving &&
-          _workspace?._closing != true &&
+          !_window.closing.value &&
           repo.restoreEpoch == _restoreEpoch &&
           identical(editor.notebook, source);
       final chapters = await media.recoverPdfChapters(source, active: active);
-      if (!active() ||
-          _libraryApplying != null ||
-          coordinator.hasActiveTransaction) {
+      if (!active() || _libraryApplying != null || _inputInFlight) {
         return;
       }
       _checkedOutline =
@@ -405,16 +456,16 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   PaperStyleScope _paperScope = PaperStyleScope.currentPage;
-  bool _utilityVisibleValue = false;
-  bool get _utilityVisible => _utilityVisibleValue;
+  int? _readingFont;
+  bool get _utilityVisible => _window.utilityVisible;
   set _utilityVisible(bool value) {
-    if (value != _utilityVisibleValue) _invalidateDrop();
+    if (value != _window.utilityVisible) _invalidateDrop();
     if (!value) {
       _jumpRequest++;
       _clearPageSelection();
     }
     if (value) _workspaceWarm.value = true;
-    _utilityVisibleValue = value;
+    _window.utilityVisible = value;
   }
 
   Timer? _panelWarmup;
@@ -423,29 +474,24 @@ class _EditorScreenState extends State<EditorScreen>
   final _paperWarm = ValueNotifier(false);
   Widget? _workspaceBody;
   SettingsScreen? _settingsBody;
-  Object? _workspaceBodyInputs;
 
-  bool _toolsOpeningValue = false, _toolsActionPending = false;
-  bool get _toolsOpening => _toolsOpeningValue;
+  bool get _toolsOpening => _window.toolsOpening;
   set _toolsOpening(bool value) {
-    if (value != _toolsOpeningValue) {
+    if (value != _window.toolsOpening) {
       _invalidateDrop();
       if (!value) _dismissCommandPopover();
     }
-    _toolsOpeningValue = value;
+    _window.toolsOpening = value;
   }
 
   bool get _dropBlocked =>
-      !_lifecycleVisible || _toolsOpening || _editorBusyOrCovered;
-
-  bool get _editorOverlayBlocksInk => !_lifecycleActive || _editorBusyOrCovered;
+      !_lifecycleVisible ||
+      _readingFont != null ||
+      _toolsOpening ||
+      _editorBusyOrCovered;
 
   bool get _editorBusyOrCovered =>
-      busy ||
-      _settingsVisible ||
-      _utilityVisible ||
-      _settingsBusy ||
-      _toolsActionPending;
+      busy || _settingsVisible || _utilityVisible || _settingsBusy;
 
   void _invalidateDrop() {
     _dropGeneration++;
@@ -455,9 +501,8 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   double progress = 0;
-  Object? saveError;
+  Object? get saveError => _autosave.error;
   String? _openingError;
-  String? _appliedFingerPreference;
   late final int _restoreEpoch;
   late final NotebookAutosave _autosave;
   VoidCallback? _removeLibraryEditor;
@@ -470,74 +515,56 @@ class _EditorScreenState extends State<EditorScreen>
   Timer? _openingWaitTimer;
   Completer<void>? _openingWait;
   Map<String, NotePage>? _openingPages;
-  final _heldOpeningPointers = <int>{};
-  final _openingClock = GestureBinding.instance.samplingClock.stopwatch()
-    ..start();
-  Duration _openingLastInput = Duration.zero;
-  int _openingInputGeneration = 0;
-  bool _openingDirty = false, _openingRequested = false;
-  final _partialOpeningSnapshots = Expando<bool>('partial-opening-snapshot');
+  bool _openingRequested = false;
+  bool get _openingDirty =>
+      !editor.notebookComplete && _autosave.hasPendingChanges;
   String? _rememberedPageId;
   bool _positionPending = false;
-  late final void Function() _removeCloseGuard;
   LibraryRepository get repo => widget.repository;
-  late final Map<String, dynamic> _liveToolSettings =
-      _workspace?.liveTools ?? {};
-  Map<String, dynamic> get settings => {...repo.settings, ..._liveToolSettings};
+  Map<String, dynamic> get settings => _window.draft.overlay(repo.settings);
 
   @override
   void initState() {
     super.initState();
     _workspace = context.findAncestorStateOfType<_EditorWorkspaceState>();
+    _window =
+        _workspace?.window ??
+        _EditorWindow(
+          repo,
+          current: () => mounted ? this : null,
+          editors: () => [this],
+          viewId:
+              context.findAncestorWidgetOfExactType<View>()?.view.viewId ?? 0,
+          onCapabilities: () {
+            if (mounted) setState(() {});
+          },
+        );
     _restoreEpoch = repo.restoreEpoch;
     final saveRepository = repo;
     _autosave = NotebookAutosave(
-      save: (note) async {
-        if (_partialOpeningSnapshots[note] ?? false) {
-          await _ensureNotebookComplete();
-          note = editor.materializeOpeningSnapshot(note);
-        }
-        await saveRepository.saveNotebook(
-          note,
-          expectedRestoreEpoch: _restoreEpoch,
-        );
-      },
-      onErrorChanged: (error) {
-        if (mounted && saveError != error) {
-          setState(() => saveError = error);
-        }
-      },
+      save: (note) => saveRepository.saveNotebook(
+        note,
+        expectedRestoreEpoch: _restoreEpoch,
+      ),
+      onErrorChanged: (_) => _refreshControls(),
     );
-    _removeCloseGuard = appCloseGuards.add(
-      _saveForClose,
-      hasPendingChanges: () =>
-          busy ||
-          _copyPending != null ||
-          _brushSaveTimer != null ||
-          _brushSaveFuture != null ||
-          _pendingBrushSettings != null ||
-          _brushSaveFailed ||
-          _textDraftRevision != _savedTextDraftRevision ||
-          saveError != null ||
-          _openingDirty ||
-          _autosave.hasPendingChanges ||
-          NoteCanvasState.hasPendingEditorInput(editor) ||
-          editor.hasTransaction ||
-          coordinator.hasActiveTransaction,
-    );
-    WidgetsBinding.instance.addObserver(this);
-    _browserFullscreen = createBrowserFullscreen()
-      ..addListener(_browserFullscreenChanged);
     editor = EditorController(
       widget.notebook,
       automaticBlankPages: 2,
       notebookComplete: widget.opening?.complete ?? true,
       onChanged: (note) {
-        if (!editor.notebookComplete) {
-          _partialOpeningSnapshots[note] = true;
-          _openingDirty = true;
+        final complete = editor.captureOpeningEdit();
+        if (complete == null) {
+          _autosave.schedule(note);
+        } else {
+          _autosave.schedule(
+            note,
+            prepare: () async {
+              await _ensureNotebookComplete();
+              return complete();
+            },
+          );
         }
-        _autosave.schedule(note);
       },
     );
     final opening = widget.opening;
@@ -552,51 +579,21 @@ class _EditorScreenState extends State<EditorScreen>
       }
     }
     _rememberedPageId = editor.page.id;
-    if (settings['currentBrush'] case final Map saved) {
-      try {
-        brush = BrushPreset.fromJson(Map<String, dynamic>.from(saved));
-      } catch (_) {}
-    }
-    _recentBrushColors.addAll(
-      (settings['recentBrushColors'] as List? ?? [])
-          .whereType<int>()
-          .toSet()
-          .take(8),
-    );
     coordinator = InteractionCoordinator(
-      pencilTool: InputTool.values.firstWhere(
-        (tool) =>
-            tool.name == settings['pencilTool'] && tool != InputTool.disabled,
-        orElse: () => InputTool.pen,
-      ),
+      temporaryEraser: _window.eraser,
       viewport: viewport,
       onAction: (action) => canvasKey.currentState?.handleAction(action),
       isSelectedHit: (p) =>
           canvasKey.currentState?.selectedHit(p) ?? editor.selectedHit(p),
     );
-    // Contact ownership changes on every down/up, but the shell only draws
-    // tool selection. Ink has its own repaint notifier on the live overlay.
-    _displayedTools = (coordinator.pencilTool, coordinator.fingerTool);
-    coordinator.addListener(_syncDisplayedTools);
-    coordinator.temporaryEraser.onDoubleTapSwitch = (tool) =>
-        unawaited(_showPencilToolSwitch(tool));
     // A warm model is part of the initial canvas, without scheduling a second
     // shell build. Later preference changes publish through setState below.
     if (featureEnabled(settings, 'smartErase')) {
       recognizer = _recognizerModel?.newSession();
     }
     _applySettings();
-    repo.preferences.addListener(_applySettings);
-    if (_workspace == null) {
-      final previousCapabilities = pencil.capabilities;
-      pencil.initialize().then((capabilities) {
-        if (mounted &&
-            !_samePencilCapabilities(previousCapabilities, capabilities)) {
-          setState(() {});
-        }
-      });
-    }
-    editor.addListener(_dropPageChanged);
+    repo.preferences.addListener(_preferencesChanged);
+    editor.addListener(_documentChanged);
     _removeLibraryEditor = NotebookEditorGuard.forRepository(repo)
         .register(editor.notebook.id, _withLibraryUpdate);
     if (widget.initialSearchHit case final hit?
@@ -607,43 +604,6 @@ class _EditorScreenState extends State<EditorScreen>
         }
       });
     }
-    _dropReceiver = ExternalDropReceiver(
-      viewId: _workspace?.viewId ?? 0,
-      pdf: true,
-      accept: (point) => (_workspace?.current ?? this)._acceptDrop(point),
-      onBegin: (point) => (_workspace?.current ?? this)._beginDrop(point),
-      onDrop: (values, rejectedItems) =>
-          (_workspace?.current ?? this)._receiveDrop(values, rejectedItems),
-      onError: (message) {
-        if (mounted) showNotice(context, message);
-      },
-    );
-    _selectionDrag = BrowserNoteDragImplementation(
-      sourceAt: _browserSelectionDragAt,
-      targetAt: (id, point, commit) {
-        final origin = _browserDragOrigin;
-        if (origin == null || _browserDragObject != id) return false;
-        return _placeDraggedSelection(id, origin, point, commit);
-      },
-      onEnd: () {
-        _browserDragOrigin = null;
-        _browserDragObject = null;
-      },
-    );
-    doubleTapSubscription = pencil.doubleTaps.listen((_) {
-      if (_activePane && settings['pencilDoubleTap'] != false) {
-        final canvas = canvasKey.currentState;
-        if (canvas == null) {
-          coordinator.pencilDoubleTap();
-        } else {
-          canvas.handlePencilDoubleTap();
-        }
-      }
-    });
-    GestureBinding.instance.pointerRouter.addGlobalRoute(_openingPointer);
-    HardwareKeyboard.instance.addHandler(_openingKey);
-    FocusManager.instance.addEarlyKeyEventHandler(_escape);
-    FocusManager.instance.addLateKeyEventHandler(_unfocusedKey);
     if (!editor.notebookComplete) {
       _hydrationTimer = Timer(
         const Duration(milliseconds: 500),
@@ -678,6 +638,7 @@ class _EditorScreenState extends State<EditorScreen>
 
   void _schedulePanelWarmup() {
     if (_panelWarmup != null ||
+        _window.held.isNotEmpty ||
         !_lifecycleActive ||
         (_settingsWarm.value && _workspaceWarm.value && _paperWarm.value)) {
       return;
@@ -707,45 +668,13 @@ class _EditorScreenState extends State<EditorScreen>
     });
   }
 
-  void _openingPointer(PointerEvent event) {
-    if (_workspace?.host != null && event.viewId != _workspace!.viewId) return;
-    // Browsing or moving a mouse without a pressed button must not keep
-    // cancelling neighbour-page reads. Wheel/trackpad navigation needs
-    // those pages, too. Only contacts that can edit own this barrier.
-    switch (event) {
-      case PointerDownEvent():
-        _heldOpeningPointers.add(event.pointer);
-      case PointerUpEvent() || PointerCancelEvent() || PointerRemovedEvent():
-        if (!_heldOpeningPointers.remove(event.pointer)) return;
-        if (_positionPending && _heldOpeningPointers.isEmpty) {
-          _schedulePositionSave();
-        }
-      case PointerMoveEvent():
-        if (!_heldOpeningPointers.contains(event.pointer)) return;
-      default:
-        return;
-    }
-    _openingInputGeneration++;
-    _openingLastInput = _openingClock.elapsed;
-  }
-
-  bool _openingKey(KeyEvent event) {
-    if (!_activeWindow) return false;
-    _openingInputGeneration++;
-    _openingLastInput = _openingClock.elapsed;
-    return false;
-  }
-
   bool get _openingCanRead =>
       mounted &&
-      _heldOpeningPointers.isEmpty &&
+      _window.held.isEmpty &&
       (_lifecycleActive || _openingRequested) &&
       !editor.hasTransaction &&
-      !coordinator.hasActiveTransaction &&
-      !NoteCanvasState.hasPendingEditorInput(editor) &&
-      (_openingRequested ||
-          _openingClock.elapsed - _openingLastInput >=
-              const Duration(milliseconds: 400));
+      !_inputInFlight &&
+      (_openingRequested || _window.quiet);
 
   void _startHydration() {
     _hydrationTimer = null;
@@ -797,12 +726,12 @@ class _EditorScreenState extends State<EditorScreen>
           await _pauseOpening(const Duration(milliseconds: 50));
           continue;
         }
-        final generation = _openingInputGeneration;
+        final generation = _window.inputGeneration;
         final page = await repo.readOpeningPage(
           opening,
           id,
           shouldContinue: () =>
-              _openingCanRead && generation == _openingInputGeneration,
+              _openingCanRead && generation == _window.inputGeneration,
         );
         if (!mounted) return;
         if (page != null) pages[id] = page;
@@ -821,9 +750,6 @@ class _EditorScreenState extends State<EditorScreen>
     if (!mounted) return;
     editor.completeOpening(full);
     _openingPages = null;
-    if (_openingDirty) {
-      _openingDirty = false;
-    }
     if (_openingError != null) {
       setState(() => _openingError = null);
     }
@@ -854,7 +780,29 @@ class _EditorScreenState extends State<EditorScreen>
     return wait.future;
   }
 
-  void _dropPageChanged() {
+  // NoteCanvas listens to every edit. The window depends on history edges,
+  // paper and open controls, not the contents of every new stroke.
+  Object? _builtControls;
+  Object get _controlInputs => (
+    editor.canUndo,
+    editor.canRedo,
+    editor.page.background,
+    editor.notebook.scratchpadMode,
+    editor.pageIndex,
+    editor.notebookComplete,
+    editor.hasSelection || _utilityVisible || _window.commandSession != null
+        ? editor.revision
+        : null,
+    _searchHit,
+    saveError,
+  );
+
+  void _refreshControls() {
+    if (mounted && _builtControls != _controlInputs) setState(() {});
+  }
+
+  void _documentChanged() {
+    _refreshControls();
     if (_rememberedPageId != editor.page.id) {
       _rememberedPageId = editor.page.id;
       _schedulePositionSave();
@@ -868,9 +816,9 @@ class _EditorScreenState extends State<EditorScreen>
   void _schedulePositionSave() {
     _positionTimer?.cancel();
     _positionPending = true;
-    if (_heldOpeningPointers.isNotEmpty) return;
+    if (_window.held.isNotEmpty) return;
     _positionTimer = Timer(const Duration(milliseconds: 500), () {
-      if (_heldOpeningPointers.isEmpty) _rememberPosition();
+      if (_window.held.isEmpty) _rememberPosition();
     });
   }
 
@@ -886,8 +834,14 @@ class _EditorScreenState extends State<EditorScreen>
     );
   }
 
-  void _browserFullscreenChanged() {
-    if (mounted) setState(() {});
+  void _doubleTap() {
+    if (_readingFont != null || settings['pencilDoubleTap'] == false) return;
+    final canvas = canvasKey.currentState;
+    if (canvas == null) {
+      coordinator.pencilDoubleTap();
+    } else {
+      canvas.handlePencilDoubleTap();
+    }
   }
 
   Future<void> _showPencilToolSwitch(InputTool tool) async {
@@ -962,7 +916,7 @@ class _EditorScreenState extends State<EditorScreen>
 
   BrowserNoteDragSource? _browserSelectionDragAt(Offset origin) {
     if (!_acceptDrop(origin)) return null;
-    final object = editor.selectedObjects.singleOrNull;
+    final object = editor.selectionView.objects.singleOrNull;
     final frame = canvasKey.currentState?.externalSelectionBounds(origin);
     if (object == null || frame == null) return null;
     final file = _selectionDragFile(object);
@@ -972,8 +926,7 @@ class _EditorScreenState extends State<EditorScreen>
       object.id,
       const Offset(18, 18),
       () {
-        _browserDragOrigin = origin;
-        _browserDragObject = object.id;
+        _window.drag = (pane: this, id: object.id, origin: origin);
         final pointer = _selectionDragPointer;
         if (pointer != null) GestureBinding.instance.cancelPointer(pointer);
         _cancel();
@@ -991,7 +944,7 @@ class _EditorScreenState extends State<EditorScreen>
     bool commit,
   ) {
     if (!mounted || point == null || !_acceptDrop(point)) return false;
-    final object = editor.selectedObjects.singleOrNull;
+    final object = editor.selectionView.objects.singleOrNull;
     if (object == null || object.id != id || object.locked) return false;
     if (!commit) return true;
     _cancel();
@@ -1009,7 +962,7 @@ class _EditorScreenState extends State<EditorScreen>
       );
     }
     if (!NativeDragRegistry.supported) return canvas;
-    final object = editor.selectedObjects.singleOrNull;
+    final object = editor.selectionView.objects.singleOrNull;
     if (object == null) return canvas;
     final file = _selectionDragFile(object);
     final text = object.type == ObjectType.text ? object.text : null;
@@ -1033,7 +986,6 @@ class _EditorScreenState extends State<EditorScreen>
 
   bool _beginDrop(Offset global) {
     if (NoteCanvasState.hasPendingEditorInput(editor)) return false;
-    if (!_acceptDrop(global)) return false;
     final state = canvasKey.currentState;
     final box = state?.context.findRenderObject();
     if (state == null || box is! RenderBox) return false;
@@ -1165,48 +1117,36 @@ class _EditorScreenState extends State<EditorScreen>
     }
   }
 
+  void _preferencesChanged() => setState(_applySettings);
+
   void _applySettings() {
     unawaited(_loadRecognizer());
     // The settings drawer edits the same persisted preset as the pen panel.
     // Do not replace an in-flight local brush edit with its previous snapshot.
-    if (settings['currentBrush'] case final Map saved
-        when _pendingBrushSettings == null &&
-            _brushSaveFuture == null &&
+    final values = settings;
+    if (values['currentBrush'] case final Map saved
+        when _activePane &&
+            !_window.draft.hasPending &&
             !(_settingsVisible && _settingsBusy)) {
       final current = BrushPreset.fromJson(Map<String, dynamic>.from(saved));
-      brush = brush.copyWith(
+      _window.brush = brush.copyWith(
         pressureEnabled: current.pressureEnabled,
         speedEnabled: current.speedEnabled,
         tiltEnabled: current.tiltEnabled,
       );
     }
-    final finger = InputTool.values.firstWhere(
-      (v) => v.name == settings['fingerTool'],
-      orElse: () => InputTool.lasso,
-    );
-    final fingerPreferenceChanged = _appliedFingerPreference != finger.name;
-    _appliedFingerPreference = finger.name;
-    for (final c in [coordinator]) {
-      if (fingerPreferenceChanged && c.fingerTool != finger) {
-        c.selectFingerTool(finger);
-      }
-      c.twoFingerUndoEnabled = settings['twoFingerUndo'] != false;
-      c.threeFingerRedoEnabled = settings['threeFingerRedo'] != false;
-      c.temporaryEraser.enabled = settings['pencilDoubleTap'] != false;
-    }
-    for (final v in [viewport]) {
-      v.snap.enabled = settings['angleSnap'] != false;
-      v.snap.step = (settings['snapStep'] as num? ?? 15) * math.pi / 180;
-    }
+    if (_activePane) _applyFingerPreference(values);
+    coordinator.twoFingerUndoEnabled = values['twoFingerUndo'] != false;
+    coordinator.threeFingerRedoEnabled = values['threeFingerRedo'] != false;
+    coordinator.temporaryEraser.enabled = values['pencilDoubleTap'] != false;
+    viewport.snap.enabled = values['angleSnap'] != false;
+    viewport.snap.step = (values['snapStep'] as num? ?? 15) * math.pi / 180;
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    _lifecycleState = state;
+  void _lifecycleChanged(AppLifecycleState state) {
     if (_lifecycleActive) {
       _schedulePanelWarmup();
     } else {
-      _heldOpeningPointers.clear();
       _panelWarmup?.cancel();
       _panelWarmup = null;
     }
@@ -1215,36 +1155,14 @@ class _EditorScreenState extends State<EditorScreen>
     if (!_lifecycleVisible) _invalidateDrop();
     if (state != AppLifecycleState.resumed) {
       _hidePencilToolSwitch();
-      final repository = repo;
-      unawaited(
-        _withPencilInput(() async {
-          if (!_lifecycleActive) {
-            await _endImageProperties();
-            if (!mounted || _lifecycleActive) return;
-            _cancelCanvasInput();
-          }
-          await _flushBrushSettings();
-          await _persistTextDraftsQuietly();
-          if (_openingDirty) {
-            try {
-              await _ensureNotebookComplete();
-            } catch (_) {
-              // The editor retains the partial edits and the read error.
-              return;
-            }
-          }
-          await _autosave.settle();
-          await repository.flush();
-        }),
-      );
+      unawaited(_saveInBackground());
     }
   }
 
-  Future<void> _endImageProperties() async {
-    final dismiss = _dismissImageProperties;
-    if (dismiss == null) return;
-    dismiss();
-    await _imageProperties;
+  Future<void> _finishLiveEdit() async {
+    final session = _liveEdit;
+    session?.close();
+    await session?.result;
   }
 
   void _cancel() {
@@ -1253,7 +1171,7 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   void _cancelCanvasInput() {
-    _dismissImageProperties?.call();
+    _liveEdit?.close();
     canvasKey.currentState?.cancel();
   }
 
@@ -1267,46 +1185,26 @@ class _EditorScreenState extends State<EditorScreen>
     _workspaceWarm.dispose();
     _paperWarm.dispose();
     _hydrationTimer?.cancel();
-    _finishPropertyExit(false);
+    if (_activePane) _finishPropertyExit(false);
     _positionTimer?.cancel();
     _openingWaitTimer?.cancel();
     _openingWait?.complete();
     _openingPages = null;
-    GestureBinding.instance.pointerRouter.removeGlobalRoute(_openingPointer);
-    HardwareKeyboard.instance.removeHandler(_openingKey);
-    FocusManager.instance.removeEarlyKeyEventHandler(_escape);
-    FocusManager.instance.removeLateKeyEventHandler(_unfocusedKey);
     _editorFocus.dispose();
     _pasteGeneration++;
     _toolSwitchGeneration++;
     _toolSwitchTimer?.cancel();
-    _settingsVisibility.dispose();
-    _canLeave.dispose();
-    if (_workspace == null) _workspaceScroll.dispose();
     _navigationDeletionTimer?.cancel();
     _navigationScroll.dispose();
     _liftedPage.dispose();
-    if (_workspace == null) _toolbarGeometry.dispose();
-    _brushSaveTimer?.cancel();
-    _textDraftTimer?.cancel();
-    unawaited(_persistTextDraftsQuietly());
-    _commitRecentBrushColor();
-    unawaited(_flushBrushSettings());
+    unawaited(_textDrafts.flush());
+    if (_activePane) unawaited(_finishToolEdit());
     unawaited(_autosave.settle());
-    _removeCloseGuard();
-    WidgetsBinding.instance.removeObserver(this);
-    repo.preferences.removeListener(_applySettings);
-    doubleTapSubscription?.cancel();
-    editor.removeListener(_dropPageChanged);
+    repo.preferences.removeListener(_preferencesChanged);
+    editor.removeListener(_documentChanged);
     _dropGeneration++;
-    _dropReceiver?.dispose();
-    _selectionDrag.dispose();
-    if (_workspace == null) pencil.dispose();
-    nativeFiles.dispose();
-    _browserFullscreen
-      ..removeListener(_browserFullscreenChanged)
-      ..dispose();
-    coordinator.removeListener(_syncDisplayedTools);
+    if (_window.drag?.pane == this) _window.drag = null;
+    if (_workspace == null) _window.dispose();
     coordinator.dispose();
     viewport.dispose();
     editor.dispose();
@@ -1314,109 +1212,98 @@ class _EditorScreenState extends State<EditorScreen>
     super.dispose();
   }
 
-  Future<void> _saveForClose() async {
-    if (_libraryApplying case final applying?) await applying;
-    if (busy) throw StateError('正在导入或导出，请等待完成后再关闭。');
+  bool get _inputInFlight =>
+      coordinator.hasActiveTransaction ||
+      NoteCanvasState.hasPendingEditorInput(editor);
+
+  bool get _hasPendingChanges =>
+      busy ||
+      _copyPending != null ||
+      _textDrafts.hasPending ||
+      _autosave.hasPendingChanges ||
+      editor.hasTransaction ||
+      _inputInFlight;
+
+  Future<void> _settleDocumentInput() async {
     await NoteCanvasState.settleEditorInput(editor);
-    await _endImageProperties();
+    await _finishLiveEdit();
     _cancel();
-    // Host close can await writes; beforeunload also sees this work below.
-    try {
-      await _copyPending;
-    } catch (_) {
-      // A failed system copy is already reported and is not a save error.
-    }
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (_brushSaveFailed) throw StateError('工具属性未保存，请重试后关闭。');
-    await _flushTextDrafts();
-    if (_openingDirty) await _ensureNotebookComplete();
+  }
+
+  Future<void> _drainDocumentWrites() async {
+    if (!await _textDrafts.flush()) throw StateError('文字草稿未保存，请重试后退出');
     await _autosave.flush();
     await repo.flushOrThrow(notebookId: editor.notebook.id);
-    if (saveError != null) {
-      throw StateError('仍有未保存修改，请重试保存后再关闭。');
+  }
+
+  Future<void> _saveInBackground() async {
+    try {
+      await _withPencilInput(() async {
+        if (_lifecycleActive) return;
+        await _finishLiveEdit();
+        if (!mounted || _lifecycleActive) return;
+        _cancel();
+        if (_activePane) await _finishToolEdit();
+        await _drainDocumentWrites();
+      });
+    } catch (_) {
+      // The autosave/draft retains its failure and the editor remains open.
     }
   }
 
-  void _adoptTools(_EditorScreenState source) {
-    brush = source.brush;
-    _recentBrushColors
-      ..clear()
-      ..addAll(source._recentBrushColors);
-    toolbarVisible = source.toolbarVisible;
-    _toolsOpening = source._toolsOpening;
-    if (coordinator.pencilTool != source.coordinator.pencilTool) {
-      coordinator.selectPencilTool(source.coordinator.pencilTool);
+  Future<void> _saveForClose() async {
+    if (_libraryApplying case final applying?) await applying;
+    if (busy) throw StateError('正在导入或导出，请等待完成后再关闭。');
+    await _settleDocumentInput();
+    // Let the platform finish recording the internal copy before disposing it.
+    try {
+      await _copyPending;
+    } catch (_) {
+      // Copy reports its own failure and does not determine save success.
     }
-    if (coordinator.fingerTool != source.coordinator.fingerTool) {
-      coordinator.selectFingerTool(source.coordinator.fingerTool);
-    }
+    final toolsSaved = !_activePane || await _finishToolEdit();
+    await _drainDocumentWrites();
+    if (!toolsSaved) throw StateError('工具属性未保存，请重试后关闭。');
+  }
+
+  void _applyFingerPreference(Map<String, dynamic> values) {
+    final tool = InputTool.values.firstWhere(
+      (tool) => tool.name == values['fingerTool'],
+      orElse: () => InputTool.lasso,
+    );
+    if (coordinator.fingerTool != tool) coordinator.selectFingerTool(tool);
   }
 
   void _beforeInput() {
     _workspace?.focusPane(this);
-    _dismissImageProperties?.call();
+    _liveEdit?.close();
   }
 
   Future<void> leave() async {
-    if (_leaving || _workspace?._closing == true) return;
-    _leaving = true;
-    _workspace?.setClosing(true);
-    try {
-      await _withPencilInput(_saveAndLeave);
-    } finally {
-      _leaving = false;
-      _workspace?.setClosing(false);
-    }
-  }
-
-  Future<void> _saveAndLeave() async {
-    _hidePencilToolSwitch();
     if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-    _cancel();
-    // Keep a completed internal copy usable after changing notebooks; a native
-    // metadata request must not be disposed halfway through recording it.
-    try {
-      await _copyPending;
-    } catch (_) {
-      // Copy reports its own failure and never determines note-save success.
-    }
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    try {
-      await _flushTextDrafts();
-    } catch (_) {
-      if (mounted) showNotice(context, '文字草稿未保存，请重试后退出');
-      return;
-    }
-    if (_openingDirty && !await _completeForCommand()) return;
-    await _autosave.settle();
-    // Editor writes above are awaited; unrelated reads do not block return.
-    if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-    if (saveError != null || _brushSaveFailed) {
-      showNotice(context, '仍有未保存修改，请重试保存后再退出。');
-      return;
-    }
-    try {
-      await _workspace?.saveOthers(this);
-    } catch (error) {
-      if (mounted) showNotice(context, '无法退出：$error');
-      return;
-    }
-    if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-    _canLeave.value = true;
-    _rememberPosition();
-    await _closeEditorView();
+    await _window.close(
+      () async {
+        _hidePencilToolSwitch();
+        await _window.save();
+        if (mounted && ModalRoute.isCurrentOf(context) != false) {
+          await _closeEditorView();
+        }
+      },
+      (_) {
+        if (mounted) showNotice(context, '仍有未保存修改，请重试保存后再退出。');
+      },
+    );
   }
 
   Future<void> _closeEditorView() async {
+    _window.canLeave.value = true;
     final workspace = _workspace;
     if (workspace == null || workspace.host == null || workspace.viewId == 0) {
       Navigator.pop(context);
       return;
     }
     if (!await workspace.host!.close(workspace.viewId) && mounted) {
-      _canLeave.value = false;
+      _window.canLeave.value = false;
       showNotice(context, '拖放结束后再关闭笔记');
     }
   }
@@ -1424,18 +1311,20 @@ class _EditorScreenState extends State<EditorScreen>
   Future<void> openSettings() => _withPencilInput(() async {
     if (!mounted) return;
     _cancel();
-    await _flushBrushSettings();
-    if (!mounted || _brushSaveFailed) return;
+    if (!await _finishToolEdit() || !mounted) return;
     // The drawer reads persisted tool settings, but not persisted notebook
     // content. Backup/restore keep their own latest-content barrier below.
-    setState(() {
-      _toolsOpening = false;
-      _utilityVisible = false;
-      _dismissCommandPopover();
-      _propertyTool = null;
-      _settingsWarm.value = true;
-      _settingsVisible = true;
-    });
+    _dismissCommandPopover();
+    if (_toolsOpening || _utilityVisible || _window.propertyTool != null) {
+      setState(() {
+        _toolsOpening = false;
+        _utilityVisible = false;
+        _window.propertyTool = null;
+      });
+    }
+    // A drawer-only transition does not change the underlying canvas.
+    _settingsWarm.value = true;
+    _settingsVisible = true;
   });
 
   void _checkLibraryIdle() {
@@ -1443,17 +1332,15 @@ class _EditorScreenState extends State<EditorScreen>
         busy ||
         _settingsVisible ||
         _settingsBusy ||
-        _dismissImageProperties != null ||
-        _leaving ||
+        _liveEdit != null ||
+        _window.closing.value ||
         ModalRoute.isCurrentOf(context) == false ||
-        _toolsActionPending ||
         _activeEditorCommands > 0 ||
-        _propertyTool != null ||
-        _commandSession != null ||
-        _heldOpeningPointers.isNotEmpty ||
-        NoteCanvasState.hasPendingEditorInput(editor) ||
+        _window.propertyTool != null ||
+        _window.commandSession != null ||
+        _window.held.isNotEmpty ||
         editor.hasTransaction ||
-        coordinator.hasActiveTransaction) {
+        _inputInFlight) {
       throw const NotebookEditorBusyException();
     }
   }
@@ -1477,8 +1364,7 @@ class _EditorScreenState extends State<EditorScreen>
     try {
       await _ensureNotebookComplete();
       _checkLibraryIdle();
-      await _autosave.flush();
-      await repository.flushOrThrow(notebookId: editor.notebook.id);
+      await _drainDocumentWrites();
       if (!mounted || repository.restoreEpoch != _restoreEpoch) {
         throw const NotebookEditorBusyException();
       }
@@ -1494,8 +1380,7 @@ class _EditorScreenState extends State<EditorScreen>
             _checkLibraryIdle();
             if (repository.restoreEpoch != _restoreEpoch ||
                 editor.committedRevision != revision ||
-                _autosave.hasPendingChanges ||
-                _openingDirty) {
+                _autosave.hasPendingChanges) {
               throw const NotebookEditorBusyException();
             }
             _setPublishingLibrary(true);
@@ -1503,7 +1388,6 @@ class _EditorScreenState extends State<EditorScreen>
       await apply();
       if (!mounted || !_publishingLibrary) return;
       if (repo.restoreEpoch != _restoreEpoch) {
-        _canLeave.value = true;
         await _closeEditorView();
         return;
       }
@@ -1513,7 +1397,6 @@ class _EditorScreenState extends State<EditorScreen>
           await _workspace!.removePane(before.id);
           return;
         }
-        _canLeave.value = true;
         await _closeEditorView();
         return;
       }
@@ -1563,57 +1446,44 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   Future<void> _prepareLibraryOperation() => _withPencilInput(() async {
-    await _workspace?.saveOthers(this);
-    // Settings has already marked itself busy, blocking new pointer/keyboard
-    // edits. Cancel any live preview before draining the latest committed one.
     if (!mounted) throw StateError('编辑器已关闭。');
-    _cancel();
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (_brushSaveFailed) throw StateError('工具属性未保存，请重试。');
     await _ensureNotebookComplete();
-    await _autosave.flush();
+    await _window.save();
     await repo.flushOrThrow();
   });
 
   Future<void> _closeSettings() async {
     if (!mounted) return;
     if (_settingsBusy && repo.restoreEpoch == _restoreEpoch) return;
-    setState(() {
-      _settingsVisible = false;
-      _settingsBusy = false;
-    });
+    _settingsVisible = false;
+    if (_settingsBusy) setState(() => _settingsBusy = false);
     if (!mounted || repo.restoreEpoch == _restoreEpoch) return;
     _cancel();
-    _canLeave.value = true;
+    _window.canLeave.value = true;
     await WidgetsBinding.instance.endOfFrame;
     if (mounted) await _closeEditorView();
   }
 
-  void setPencil(InputTool tool) => _afterPencilInput(() {
-    if (_propertyTool != null && _propertyTool != tool) {
-      _commitRecentBrushColor();
-      setState(() => _propertyTool = null);
-      unawaited(_flushBrushSettings());
-    }
-    final pencilTool = coordinator.temporaryEraser;
-    if (pencilTool.tool == tool &&
-        !pencilTool.isTemporary &&
-        !pencilTool.hasPendingDoubleTap) {
-      return;
-    }
-    _applyProperties({'pencilTool': tool.name});
-  });
+  void setPencil(InputTool tool) => unawaited(_selectTool(tool, pencil: true));
 
-  Future<void> setFinger(InputTool tool) => _withPencilInput(() async {
-    if (_propertyTool != null && _propertyTool != tool) {
-      _commitRecentBrushColor();
-      setState(() => _propertyTool = null);
-    }
-    _applyProperties({'fingerTool': tool.name});
-  });
+  Future<void> setFinger(InputTool tool) => _selectTool(tool, pencil: false);
 
-  late final _brushAnchor = _workspace?.brushAnchor ?? GlobalKey();
+  Future<void> _selectTool(InputTool tool, {required bool pencil}) =>
+      _withPencilInput(() {
+        if (_window.propertyTool != null && _window.propertyTool != tool) {
+          unawaited(_finishToolEdit());
+          setState(() => _window.propertyTool = null);
+        }
+        final current = coordinator.temporaryEraser;
+        if (pencil &&
+            current.tool == tool &&
+            !current.isTemporary &&
+            !current.hasPendingDoubleTap) {
+          return;
+        }
+        _applyProperties({(pencil ? 'pencilTool' : 'fingerTool'): tool.name});
+      });
+
   final _selectionSurfaceKey = GlobalKey();
   final _selectionCommands = GlobalKey<SelectionCommandLayerState>();
   Rect? _selectionExitAnchor;
@@ -1621,10 +1491,8 @@ class _EditorScreenState extends State<EditorScreen>
   int _selectionExitRevision = 0;
   final _arrangeSource = GlobalKey();
   final _strokeColorSource = GlobalKey();
-  late final _commandAnchors =
-      _workspace?.commandAnchors ?? <String, GlobalKey>{};
   GlobalKey _commandKey(String name) =>
-      _commandAnchors.putIfAbsent(name, GlobalKey.new);
+      _window.commandAnchors.putIfAbsent(name, GlobalKey.new);
   Rect? _bounds(GlobalKey? key) {
     final box = key?.currentContext?.findRenderObject();
     return box is RenderBox && box.attached && box.hasSize
@@ -1635,7 +1503,7 @@ class _EditorScreenState extends State<EditorScreen>
         : null;
   }
 
-  Rect? _commandAnchor(String name) => _bounds(_commandAnchors[name]);
+  Rect? _commandAnchor(String name) => _bounds(_window.commandAnchors[name]);
   final _toolbarHostContextKey = GlobalKey();
   BuildContext get _popoverContext =>
       _toolbarHostContextKey.currentContext ?? context;
@@ -1644,22 +1512,22 @@ class _EditorScreenState extends State<EditorScreen>
 
   bool _toggleSelectionPopover(String source) {
     final host = _selectionCommands.currentState;
-    if (host?.activeAnchor != _commandAnchors[source]) return false;
+    if (host?.activeAnchor != _window.commandAnchors[source]) return false;
     return host?.dismiss() ?? false;
   }
 
   bool _selectionStillTargets(NoteObject object, int revision) {
     if (!mounted || editor.selectionRevision != revision) return false;
-    final selected = editor.selectedObjects.singleOrNull;
+    final selected = editor.selectionView.objects.singleOrNull;
     return selected?.id == object.id && selected?.locked == false;
   }
 
-  ToolbarPopoverSession? _commandSession;
-  int _commandGeneration = 0;
   GlobalKey? _resolvePopoverAnchor(Rect rect) {
     final toolbar = _popoverToolbar;
     if (toolbar == null || !toolbar.contains(rect.center)) return null;
-    for (final key in [..._commandAnchors.values, ..._toolAnchors.values]) {
+    for (final key in _window.commandAnchors.values.followedBy(
+      _window.toolAnchors.values,
+    )) {
       final bounds = _bounds(key);
       if (bounds != null && (bounds.center - rect.center).distance < 1) {
         return key;
@@ -1672,255 +1540,152 @@ class _EditorScreenState extends State<EditorScreen>
     GlobalKey anchor,
     WidgetBuilder builder,
   ) async {
-    if (_commandSession?.anchor == anchor) {
-      final old = _commandSession!;
+    if (_window.commandSession?.anchor == anchor) {
+      final old = _window.commandSession!;
       old.close();
       return old.result;
     }
-    final generation = ++_commandGeneration;
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (!mounted || _brushSaveFailed || generation != _commandGeneration) {
+    final generation = ++_window.commandGeneration;
+    if (!await _finishToolEdit() ||
+        !mounted ||
+        generation != _window.commandGeneration) {
       return null;
     }
-    _commandSession?.close();
+    _window.commandSession?.close();
     late final ToolbarPopoverSession session;
     session = ToolbarPopoverSession(
       anchor: anchor,
       builder: builder,
       onClose: () {
-        if (mounted && identical(_commandSession, session)) {
-          setState(() => _commandSession = null);
+        if (mounted && identical(_window.commandSession, session)) {
+          setState(() => _window.commandSession = null);
         }
       },
     );
     setState(() {
-      _propertyTool = null;
-      _commandSession = session;
+      _window.propertyTool = null;
+      _window.commandSession = session;
     });
     return session.result;
   }
 
   void _dismissCommandPopover() {
-    _commandGeneration++;
-    _commandSession?.close();
+    _window.commandGeneration++;
+    _window.commandSession?.close();
   }
 
   Axis get _popoverAxis =>
       settings['toolbarDock'] == 'left' || settings['toolbarDock'] == 'right'
       ? Axis.vertical
       : Axis.horizontal;
-  bool _inkOutsideGlass(Rect ink) {
-    if (_editorOverlayBlocksInk ||
-        saveError != null ||
-        _openingError != null ||
-        _brushSaveFailed ||
-        _propertyTool != null ||
-        _commandSession != null ||
-        _toolSwitchTool != null ||
-        editor.hasSelection ||
-        ModalRoute.of(context)?.isCurrent != true) {
-      return false;
-    }
-    final bar = _popoverToolbar;
-    final entryBack = _bounds(_entryBackSurfaceKey);
-    if (entryBack != null &&
-        entryBack.inflate(3 * NoteGlassSurface.blurSigma).overlaps(ink)) {
-      return false;
-    }
-    // A Gaussian backdrop samples to approximately three standard deviations.
-    return bar != null &&
-        !bar.inflate(3 * NoteGlassSurface.blurSigma).overlaps(ink);
-  }
 
-  Rect? get _popoverToolbar => _bounds(_toolbarGeometry.surfaceKey);
-  late final _toolAnchors = {
-    for (final tool in [
-      InputTool.pen,
-      InputTool.eraser,
-      InputTool.lasso,
-      InputTool.move,
-    ])
-      tool:
-          _workspace?.toolAnchors.putIfAbsent(tool, GlobalKey.new) ??
-          GlobalKey(),
-  };
-  bool _brushSaveFailed = false;
-  InputTool? _propertyTool;
-  Completer<bool>? _propertyExit;
-  BrushPreset? _propertyInitialBrush;
-  Future<void>? _brushSaveFuture;
-  Timer? _brushSaveTimer;
-  Map<String, dynamic>? _pendingBrushSettings;
-  final List<int> _recentBrushColors = [];
-
-  void _commitRecentBrushColor() {
-    if (_propertyTool != InputTool.pen ||
-        _propertyInitialBrush?.color == brush.color) {
-      return;
+  Rect? get _popoverToolbar => _bounds(_window.geometry.surfaceKey);
+  Future<bool> _finishToolEdit() {
+    if (_window.propertyTool == InputTool.pen &&
+        _window.propertyInitialBrush?.color != brush.color) {
+      _window.propertyInitialBrush = brush;
+      _window.rememberColor();
     }
-    _recentBrushColors.remove(brush.color);
-    _recentBrushColors.insert(0, brush.color);
-    if (_recentBrushColors.length > 8) {
-      _recentBrushColors.removeRange(8, _recentBrushColors.length);
-    }
-    _propertyInitialBrush = brush;
-    _pendingBrushSettings = {
-      ...?_pendingBrushSettings,
-      'recentBrushColors': List<int>.of(_recentBrushColors),
-    };
-  }
-
-  Future<void> _saveCurrentBrush() async {
-    _pendingBrushSettings = {
-      ...?_pendingBrushSettings,
-      'currentBrush': brush.toJson(),
-    };
-    _brushSaveTimer?.cancel();
-    _brushSaveTimer = Timer(const Duration(milliseconds: 180), () {
-      _brushSaveTimer = null;
-      unawaited(_flushBrushSettings());
-    });
-  }
-
-  Future<void> _flushBrushSettings() async {
-    _brushSaveTimer?.cancel();
-    _brushSaveTimer = null;
-    if (_brushSaveFuture != null) await _brushSaveFuture;
-    if (_pendingBrushSettings == null) return;
-    final future = _drainBrushSettings();
-    _brushSaveFuture = future;
-    try {
-      await future;
-    } finally {
-      if (identical(_brushSaveFuture, future)) _brushSaveFuture = null;
-    }
-  }
-
-  Future<void> _drainBrushSettings() async {
-    while (_pendingBrushSettings != null) {
-      final next = _pendingBrushSettings!;
-      _pendingBrushSettings = null;
-      try {
-        await repo.saveSettings(next);
-        for (final entry in next.entries) {
-          if (_liveToolSettings[entry.key] == entry.value) {
-            _liveToolSettings.remove(entry.key);
-          }
-        }
-        _brushSaveFailed = false;
-      } catch (_) {
-        _pendingBrushSettings = {...next, ...?_pendingBrushSettings};
-        _brushSaveFailed = true;
-        if (mounted) showNotice(context, '工具属性未保存，请重试');
-        break;
-      }
-    }
+    return _window.draft.flush();
   }
 
   Future<void> _closeProperties() async {
-    if (_commandSession != null) {
+    if (_window.commandSession != null) {
       _dismissCommandPopover();
       return;
     }
-    if (_propertyTool == null) return;
-    final tool = _propertyTool;
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (!mounted || _brushSaveFailed || _propertyTool != tool) return;
-    setState(() => _propertyTool = null);
+    if (_window.propertyTool == null) return;
+    final tool = _window.propertyTool;
+    if (!await _finishToolEdit() || !mounted || _window.propertyTool != tool) {
+      return;
+    }
+    setState(() => _window.propertyTool = null);
   }
 
   void _finishPropertyExit(bool closed) {
-    final pending = _propertyExit;
-    _propertyExit = null;
+    final pending = _window.propertyExit;
+    _window.propertyExit = null;
     if (pending != null && !pending.isCompleted) pending.complete(closed);
   }
 
   Future<bool> _closePropertiesForCommand() async {
-    if (_propertyExit != null) return false;
-    if (_propertyTool == null) return true;
+    if (_window.propertyExit != null) return false;
+    if (_window.propertyTool == null) return true;
     final exit = Completer<bool>();
-    _propertyExit = exit;
+    _window.propertyExit = exit;
     await _closeProperties();
-    if (!mounted || _propertyTool != null) _finishPropertyExit(false);
+    if (!mounted || _window.propertyTool != null) _finishPropertyExit(false);
     final closed = await exit.future;
-    return closed && mounted && !_settingsVisible && toolbarVisible;
+    return closed && mounted && !_settingsVisible && _window.toolbarVisible;
   }
 
   Future<void> _toggleProperties(InputTool tool) => _withPencilInput(() async {
-    if (_propertyTool == tool) {
+    if (_window.propertyTool == tool) {
       await _closeProperties();
       return;
     }
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (!mounted || _brushSaveFailed) return;
+    if (!await _finishToolEdit() || !mounted) return;
     Tooltip.dismissAllToolTips();
     _cancel();
     _finishPropertyExit(false);
     setState(() {
       _dismissCommandPopover();
-      _propertyTool = tool;
-      if (_propertyTool == InputTool.pen) _propertyInitialBrush = brush;
+      _window.propertyTool = tool;
+      if (_window.propertyTool == InputTool.pen) {
+        _window.propertyInitialBrush = brush;
+      }
       _utilityVisible = false;
-      toolbarVisible = true;
+      _window.toolbarVisible = true;
     });
   });
 
-  void _applyProperties(Map<String, dynamic> patch) => _afterPencilInput(() {
+  void _applyProperties(Map<String, dynamic> patch) {
     _cancel();
-    setState(() {
-      _liveToolSettings.addAll(patch);
-      if (patch['fingerTool'] != null) {
-        coordinator.selectFingerTool(
-          InputTool.values.byName(patch['fingerTool']),
-        );
-      }
-      if (patch['pencilTool'] != null) {
-        coordinator.selectPencilTool(
-          InputTool.values.byName(patch['pencilTool']),
-        );
-      }
-    });
-    for (final other in _workspace?.editors ?? const <_EditorScreenState>[]) {
-      if (other != this) other.setState(() => other._adoptTools(this));
+    _window.draft.edit(patch);
+    if (patch['fingerTool'] != null) {
+      _applyFingerPreference(settings);
+      _dismissCommandPopover();
     }
-    _pendingBrushSettings = {...?_pendingBrushSettings, ...patch};
-    _brushSaveTimer?.cancel();
-    _brushSaveTimer = Timer(const Duration(milliseconds: 180), () {
-      _brushSaveTimer = null;
-      unawaited(_flushBrushSettings());
-    });
-  });
+    if (patch['pencilTool'] != null) {
+      coordinator.selectPencilTool(
+        InputTool.values.byName(patch['pencilTool']),
+      );
+    } else {
+      setState(() {});
+    }
+  }
 
-  Future<void> changeBrush([BrushPreset? value]) => _withPencilInput(() async {
-    if (value == null) {
-      _toggleProperties(InputTool.pen);
-      return;
-    }
-    _cancel();
-    setState(() => brush = value);
+  void _updateBrush(BrushPreset value) {
+    setState(() => _window.brush = value);
     for (final other in _workspace?.editors ?? const <_EditorScreenState>[]) {
-      if (other != this) other.setState(() => other.brush = value);
+      if (other != this) other.setState(() {});
     }
-    await _saveCurrentBrush();
-  });
+  }
+
+  Future<void> changeBrush([BrushPreset? value]) {
+    if (value == null) return _toggleProperties(InputTool.pen);
+    return _withPencilInput(() {
+      _cancel();
+      _updateBrush(value);
+      _window.draft.edit({'currentBrush': value.toJson()});
+    });
+  }
 
   Future<void> changeEraser() async => _toggleProperties(InputTool.eraser);
-  Future<void> changeToolInput(InputTool tool) async => _toggleProperties(tool);
 
   Widget? _toolProperties() {
-    if (_commandSession != null) return _commandSession!.content();
-    final tool = _propertyTool;
+    if (_window.commandSession != null) {
+      return _window.commandSession!.content();
+    }
+    final tool = _window.propertyTool;
     if (tool == null) return null;
     if (tool == InputTool.pen) {
       return BrushProperties(
         key: const ValueKey('inline-pen-properties'),
         inline: true,
-        initial: _propertyInitialBrush ?? brush,
+        initial: _window.propertyInitialBrush ?? brush,
         current: brush,
-        recentColors: List.of(_recentBrushColors),
+        recentColors: List.of(_window.recentColors),
         presetsMenu: _brushPresetsMenu(),
         onChanged: (value) => changeBrush(value),
         onClose: _closeProperties,
@@ -1932,19 +1697,19 @@ class _EditorScreenState extends State<EditorScreen>
       settings: settings,
       pencil: coordinator.pencilTool,
       finger: coordinator.fingerTool,
-      onChanged: _applyProperties,
+      onChanged: (patch) => _afterPencilInput(() => _applyProperties(patch)),
       onClose: _closeProperties,
     );
   }
 
   Future<void> savePreset() async {
     if (!await _closePropertiesForCommand()) return;
-    if (!mounted || _brushSaveFailed) return;
+    if (!mounted || _window.draft.failed) return;
     final name = await requestText(
       _popoverContext,
       '保存常用笔刷',
       value: brushNames[brush.kind]!,
-      anchor: _bounds(_toolAnchors[InputTool.pen]),
+      anchor: _bounds(_window.toolAnchors[InputTool.pen]),
       axis: _popoverAxis,
       toolbar: _popoverToolbar,
     );
@@ -1965,11 +1730,11 @@ class _EditorScreenState extends State<EditorScreen>
   Future<void> managePresets() => _withPencilInput(() async {
     _cancel();
     if (!await _closePropertiesForCommand()) return;
-    if (!mounted || _brushSaveFailed) return;
+    if (!mounted || _window.draft.failed) return;
     final result = await showBrushPresetsDialog(
       _popoverContext,
       settings,
-      anchor: _bounds(_toolAnchors[InputTool.pen]),
+      anchor: _bounds(_window.toolAnchors[InputTool.pen]),
       axis: _popoverAxis,
       toolbar: _popoverToolbar,
     );
@@ -1978,106 +1743,14 @@ class _EditorScreenState extends State<EditorScreen>
     }
   });
 
-  final _textDrafts = <(String, String?), TextDialogDraft>{};
-  bool _textDraftsLoaded = false;
-  int _textDraftRevision = 0, _savedTextDraftRevision = 0;
-  Timer? _textDraftTimer;
-  Future<void>? _textDraftSave;
-
-  Future<void> _loadTextDrafts() async {
-    if (_textDraftsLoaded) return;
-    final saved = await repo.readNotebookTextDrafts(widget.notebook.id);
-    if (!mounted || _textDraftsLoaded || repo.restoreEpoch != _restoreEpoch) {
-      return;
-    }
-    final pages = repo.catalogEntry(widget.notebook.id)?.pageIds ?? const [];
-    for (final entry in saved?['drafts'] as List? ?? const []) {
-      try {
-        final item = Map<String, dynamic>.from(entry as Map);
-        final pageId = item['pageId'] as String;
-        final objectId = item['objectId'] as String?;
-        if (!pages.contains(pageId)) continue;
-        // Hydration may not have read all pages yet. Validate objects on pages
-        // already available; a missing target can never become a new object.
-        final loadedPage = editor.notebook.pages.where((p) => p.id == pageId);
-        if (objectId != null &&
-            loadedPage.isNotEmpty &&
-            !loadedPage.first.objects.any(
-              (o) => o.id == objectId && o.type == ObjectType.text,
-            )) {
-          continue;
-        }
-        _textDrafts[(pageId, objectId)] = TextDialogDraft.fromJson(
-          Map<String, dynamic>.from(item['draft'] as Map),
-        )..onChanged = _textDraftChanged;
-      } on FormatException {
-        continue;
-      } on TypeError {
-        continue;
-      }
-    }
-    _textDraftsLoaded = true;
-  }
-
-  void _textDraftChanged() {
-    _textDraftRevision++;
-    _textDraftTimer?.cancel();
-    _textDraftTimer = Timer(const Duration(milliseconds: 250), () {
-      _textDraftTimer = null;
-      unawaited(_persistTextDraftsQuietly());
-    });
-  }
-
-  Future<void> _persistTextDraftsQuietly() async {
-    try {
-      await _flushTextDrafts();
-    } catch (_) {
-      // Keep the revision pending. Explicit exit retries and reports failure.
-    }
-  }
-
-  Future<void> _flushTextDrafts() async {
-    _textDraftTimer?.cancel();
-    _textDraftTimer = null;
-    final pending = _textDraftSave;
-    if (pending != null) await pending;
-    if (_textDraftRevision == _savedTextDraftRevision) return;
-    final saving = _writeTextDrafts();
-    _textDraftSave = saving;
-    try {
-      await saving;
-    } finally {
-      if (identical(_textDraftSave, saving)) _textDraftSave = null;
-    }
-  }
-
-  Future<void> _writeTextDrafts() async {
-    while (_textDraftRevision != _savedTextDraftRevision) {
-      final revision = _textDraftRevision;
-      final drafts = [
-        for (final entry in _textDrafts.entries)
-          if (!entry.value.discarded &&
-              (entry.key.$2 != null || entry.value.value.text.isNotEmpty))
-            {
-              'pageId': entry.key.$1,
-              'objectId': entry.key.$2,
-              'draft': entry.value.toJson(),
-            },
-      ];
-      await repo.saveNotebookTextDrafts(
-        widget.notebook.id,
-        drafts.isEmpty ? null : {'drafts': drafts},
-        expectedRestoreEpoch: _restoreEpoch,
-      );
-      _savedTextDraftRevision = revision;
-    }
-  }
+  late final _textDrafts = _TextDrafts(repo, widget.notebook.id, _restoreEpoch);
 
   Future<void> addText({NoteObject? existing}) => _withPencilInput(() async {
     if (existing != null && _toggleSelectionPopover('edit-text')) return;
     _cancel();
     if (existing == null &&
-        _commandSession?.anchor == _commandAnchors['insert-text']) {
+        _window.commandSession?.anchor ==
+            _window.commandAnchors['insert-text']) {
       _dismissCommandPopover();
       return;
     }
@@ -2087,23 +1760,23 @@ class _EditorScreenState extends State<EditorScreen>
     final revision = editor.selectionRevision;
     if (origin == null) return;
     final key = (editor.page.id, existing?.id);
-    final generation = _commandGeneration;
+    final generation = _window.commandGeneration;
     try {
-      await _loadTextDrafts();
+      await _textDrafts.load(() => editor.notebook);
     } catch (_) {
       if (mounted) showNotice(context, '无法读取文字草稿，请重试');
       return;
     }
     if (!mounted ||
-        !_textDraftsLoaded ||
+        !_textDrafts.loaded ||
         editor.page.id != key.$1 ||
-        generation != _commandGeneration) {
+        generation != _window.commandGeneration) {
       return;
     }
     if (!origin.mounted) return;
-    final draft = _textDrafts.putIfAbsent(
+    final draft = _textDrafts.values.putIfAbsent(
       key,
-      () => TextDialogDraft(existing)..onChanged = _textDraftChanged,
+      () => TextDialogDraft(existing)..onChanged = _textDrafts.changed,
     );
     final value = await showTextDialog(
       origin,
@@ -2117,11 +1790,11 @@ class _EditorScreenState extends State<EditorScreen>
     );
     if (draft.discarded ||
         (value == null && draft.value.text.isEmpty && existing == null)) {
-      _textDrafts.remove(key);
+      _textDrafts.values.remove(key);
     }
     if (value == null) {
-      _textDraftChanged();
-      await _persistTextDraftsQuietly();
+      _textDrafts.changed();
+      await _textDrafts.flush();
       return;
     }
     if (!mounted || editor.page.id != key.$1) return;
@@ -2132,9 +1805,9 @@ class _EditorScreenState extends State<EditorScreen>
     } else {
       return;
     }
-    _textDrafts.remove(key);
-    _textDraftChanged();
-    await _persistTextDraftsQuietly();
+    _textDrafts.values.remove(key);
+    _textDrafts.changed();
+    await _textDrafts.flush();
     if (!mounted) return;
     setPencil(InputTool.move);
   });
@@ -2169,22 +1842,8 @@ class _EditorScreenState extends State<EditorScreen>
     setPencil(InputTool.move);
   });
 
-  Future<void> insertImage(
-    Uint8List bytes,
-    String name, {
-    NoteObject? replace,
-  }) => _withPencilInput(() async {
-    if (!mounted) return;
-    _cancel();
-    await _insertImages(
-      [(bytes: bytes, name: name)],
-      editor.page.id,
-      replace: replace,
-    );
-  });
-
   Future<void> _insertImages(
-    List<({Uint8List bytes, String name})> files,
+    List<IncomingFile> files,
     String pageId, {
     NoteObject? replace,
     String source = 'media',
@@ -2232,11 +1891,7 @@ class _EditorScreenState extends State<EditorScreen>
       if (!mounted) return;
       checkTarget();
       if (crop == null) continue;
-      final object = await media.importImage(
-        prepared.bytes,
-        prepared.filename,
-        crop: crop,
-      );
+      final object = await media.importPreparedImage(prepared, crop: crop);
       if (!mounted) return;
       checkTarget();
       objects.add(object);
@@ -2285,25 +1940,17 @@ class _EditorScreenState extends State<EditorScreen>
         _cancel();
         final pageId = editor.page.id;
         await guarded(context, () async {
-          final images = <({Uint8List bytes, String name})>[];
+          final List<IncomingFile> images;
           if (photos) {
             final files = await ImagePicker().pickMultiImage();
-            for (final file in files) {
-              images.add((bytes: await file.readAsBytes(), name: file.name));
-            }
+            images = [
+              for (final file in files)
+                IncomingFile(bytes: await file.readAsBytes(), name: file.name),
+            ];
           } else {
-            final picked = await FilePicker.platform.pickFiles(
-              type: FileType.custom,
-              allowedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
-              withData: true,
-              allowMultiple: true,
-            );
-            if (picked == null) return;
-            for (final file in picked.files) {
-              if (file.bytes == null) throw const FormatException('无法读取所选文件');
-              images.add((bytes: file.bytes!, name: file.name));
-            }
+            images = await pickNoteFiles('image');
           }
+          if (images.isEmpty) return;
           await _insertImages(
             images,
             pageId,
@@ -2395,8 +2042,7 @@ class _EditorScreenState extends State<EditorScreen>
         editor.clipboard.revision == clipboardRevision &&
         _pasteGeneration == generation &&
         !editor.hasTransaction &&
-        !coordinator.hasActiveTransaction &&
-        !coordinator.isPencilDown;
+        !_inputInFlight;
     // Start the browser permission request in this gesture, before any await.
     final pending = _clipboardAccess.latest(editor.clipboard);
     setState(() => _pastePending = true);
@@ -2422,10 +2068,7 @@ class _EditorScreenState extends State<EditorScreen>
         } else if (choice.content.image case final image?) {
           final prepared = await prepareImageImport(image.bytes, image.name);
           if (!valid()) return;
-          final object = await media.importImage(
-            prepared.bytes,
-            prepared.filename,
-          );
+          final object = await media.importPreparedImage(prepared);
           if (!valid()) return;
           _dismissCommandPopover();
           editor.addObjectsToPage(
@@ -2480,79 +2123,36 @@ class _EditorScreenState extends State<EditorScreen>
         _cancel();
         if (!await _completeForCommand() || !mounted || !valid()) return;
         await guarded(context, () async {
-          final picked = await FilePicker.platform.pickFiles(
-            type: FileType.custom,
-            allowedExtensions: type == 'pdf'
-                ? ['pdf']
-                : ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
-            withData: true,
-            allowMultiple: true,
-          );
-          if (picked == null || !valid()) return;
+          final files = await pickNoteFiles(type);
+          if (files.isEmpty || !valid()) return;
           setState(() => busy = true);
           try {
-            for (final file in picked.files) {
-              if (file.bytes == null) throw const FormatException('无法读取所选文件');
-            }
-            final pages = <NotePage>[];
-            final chapters = <NoteChapter>[];
-            final outlineWarnings = <String>[];
-            for (final f in picked.files) {
-              if (type == 'pdf') {
-                final imported = await media.importPdfDocument(
-                  f.bytes!,
-                  f.name,
-                );
-                pages.addAll(imported.pages);
-                chapters.addAll(imported.chapters);
-                if (imported.outlineWarning case final warning?) {
-                  outlineWarnings.add('${f.name}：$warning');
-                }
-                if (!mounted || !valid()) return;
-              } else {
-                if (!mounted || !valid()) return;
-                final prepared = await prepareImageImport(f.bytes!, f.name);
-                if (!mounted || !valid()) return;
+            final paper = await importPaperFiles(
+              media,
+              files,
+              images: type == 'image',
+              valid: valid,
+              crop: (bytes) async {
                 setState(() => busy = false);
                 final crop = await showCropDialog(
                   _popoverContext,
-                  prepared.bytes,
+                  bytes,
                   anchor: _commandAnchor(source),
                   axis: _popoverAxis,
                   toolbar: _popoverToolbar,
                 );
-                if (!mounted || !valid()) return;
-                setState(() => busy = true);
-                if (crop == null) continue;
-                final object = await media.importImage(
-                  prepared.bytes,
-                  prepared.filename,
-                  crop: crop,
-                );
-                if (!mounted || !valid()) return;
-                pages.add(
-                  NotePage(
-                    id: newId('page'),
-                    width: object.width,
-                    height: object.height,
-                    background: PageBackground(
-                      kind: BackgroundKind.image,
-                      assetId: object.assetId,
-                      crop: crop,
-                    ),
-                  ),
-                );
-              }
-            }
-            if (valid() && pages.isNotEmpty) {
-              editor.insertPages(
-                pages,
-                at: editor.pageIndex + 1,
-                chapters: chapters,
-              );
-              if (mounted && outlineWarnings.isNotEmpty) {
-                showNotice(context, outlineWarnings.join('\n'));
-              }
+                if (valid()) setState(() => busy = true);
+                return crop;
+              },
+            );
+            if (paper == null || !valid()) return;
+            editor.insertPages(
+              paper.pages,
+              at: editor.pageIndex + 1,
+              chapters: paper.chapters,
+            );
+            if (mounted && paper.outlineWarning != null) {
+              showNotice(context, paper.outlineWarning!);
             }
           } finally {
             if (mounted) setState(() => busy = false);
@@ -2582,7 +2182,7 @@ class _EditorScreenState extends State<EditorScreen>
       if (crop == null || !_selectionStillTargets(object, revision)) return;
       final image = await media.loadImage(object.assetId!);
       if (!_selectionStillTargets(object, revision)) return;
-      final current = editor.selectedObjects.single;
+      final current = editor.selectionView.objects.single;
       if (current.assetId != object.assetId) return;
       editor.updateObject(
         current.copyWith(
@@ -2598,81 +2198,46 @@ class _EditorScreenState extends State<EditorScreen>
     });
   }
 
-  Future<void> _openStrokeColorProperties() async {
+  Future<void> _openSelectionProperties([NoteObject? object]) async {
+    final source = object == null
+        ? _strokeColorSource
+        : _commandKey('object-properties');
     final host = _selectionCommands.currentState;
-    if (host?.activeAnchor == _strokeColorSource) {
+    if (host?.activeAnchor == source) {
       host?.dismiss();
       return;
     }
     final origin = _selectionPopoverContext;
-    final anchor = _bounds(_strokeColorSource);
+    final anchor = _bounds(source);
     if (origin == null || anchor == null) return;
-    _cancel();
-    // Reuse the existing live-property lifetime for input, save and teardown.
-    final ticket = _imagePropertiesTicket = Object();
-    final showing = showStrokeColorProperties(
-      origin,
-      editor,
-      anchor: anchor,
-      toolbar: _bounds(_selectionSurfaceKey),
-      registerDismiss: (dismiss) {
-        if (identical(ticket, _imagePropertiesTicket)) {
-          _dismissImageProperties = dismiss;
-        }
-      },
-    );
-    _imageProperties = showing;
-    try {
-      await showing;
-    } finally {
-      if (identical(ticket, _imagePropertiesTicket)) {
-        _imageProperties = null;
-        _imagePropertiesTicket = null;
-        _dismissImageProperties = null;
-      }
-    }
-  }
-
-  Future<void> _openSelectionProperties(NoteObject object) async {
-    if (_toggleSelectionPopover('object-properties')) return;
-    final origin = _selectionPopoverContext;
-    final anchor = _commandAnchor('object-properties');
-    if (origin == null || anchor == null) return;
-    if (object.type != ObjectType.image) {
+    final toolbar = _bounds(_selectionSurfaceKey);
+    if (object == null) {
+      _cancel();
+      await showStrokeColorProperties(
+        origin,
+        editor,
+        anchor: anchor,
+        toolbar: toolbar,
+      );
+    } else if (object.type == ObjectType.image) {
+      _invalidateDrop();
+      await showImageProperties(
+        origin,
+        editor,
+        object,
+        anchor: anchor,
+        toolbar: toolbar,
+      );
+    } else {
       final revision = editor.selectionRevision;
       final value = await showPropertiesDialog(
         origin,
         object,
         anchor: anchor,
-        toolbar: _bounds(_selectionSurfaceKey),
+        toolbar: toolbar,
       );
       if (value != null && _selectionStillTargets(object, revision)) {
         editor.updateObject(value);
-      }
-      return;
-    }
-    _invalidateDrop();
-    final ticket = _imagePropertiesTicket = Object();
-    final showing = showImageProperties(
-      origin,
-      editor,
-      object,
-      anchor: anchor,
-      toolbar: _bounds(_selectionSurfaceKey),
-      registerDismiss: (dismiss) {
-        if (identical(ticket, _imagePropertiesTicket)) {
-          _dismissImageProperties = dismiss;
-        }
-      },
-    );
-    _imageProperties = showing;
-    try {
-      await showing;
-    } finally {
-      if (identical(ticket, _imagePropertiesTicket)) {
-        _imageProperties = null;
-        _imagePropertiesTicket = null;
-        _dismissImageProperties = null;
       }
     }
   }
@@ -2731,16 +2296,14 @@ class _EditorScreenState extends State<EditorScreen>
         toolbar: _popoverToolbar,
         axis: _popoverAxis,
         prepare: (_) async {
-          await NoteCanvasState.settleEditorInput(editor);
+          await _settleDocumentInput();
           if (!mounted) return null;
           setState(() => busy = true);
           try {
-            await _autosave.flush();
+            await _drainDocumentWrites();
             if (!mounted || repo.restoreEpoch != _restoreEpoch) return null;
             final note = editor.notebook;
-            await repo.saveNotebook(note, expectedRestoreEpoch: _restoreEpoch);
-            await repo.flush();
-            final bytes = await repo.exportNative(note.id);
+            final bytes = await repo.exportNotebookSnapshot(note);
             if (!mounted || repo.restoreEpoch != _restoreEpoch) return null;
             return PreparedNoteFile(
               filename: '${note.title}.dlnote',
@@ -2764,7 +2327,7 @@ class _EditorScreenState extends State<EditorScreen>
       axis: _popoverAxis,
       toolbar: _popoverToolbar,
       settleInput: () async {
-        await NoteCanvasState.settleEditorInput(editor);
+        await _settleDocumentInput();
         if (!mounted || repo.restoreEpoch != _restoreEpoch) return null;
         return editor.notebook;
       },
@@ -2778,7 +2341,7 @@ class _EditorScreenState extends State<EditorScreen>
       context,
       title: '导出当前编辑',
       prepare: (_) async {
-        await NoteCanvasState.settleEditorInput(editor);
+        await _settleDocumentInput();
         if (!mounted || repo.restoreEpoch != _restoreEpoch) return null;
         final recovery = !editor.notebookComplete;
         final snapshot = recovery
@@ -2820,7 +2383,7 @@ class _EditorScreenState extends State<EditorScreen>
         if (selection && !editor.hasSelection) return;
         final source = editor.recoverableNotebook;
         final page = selection
-            ? captureMaterialPage(editor.selectedObjects)
+            ? captureMaterialPage(editor.selectionView.objects)
             : source.pages.firstWhere((p) => p.id == editor.page.id);
         final kind = selection ? NotebookKind.material : NotebookKind.template;
         final title = await requestText(
@@ -2878,9 +2441,9 @@ class _EditorScreenState extends State<EditorScreen>
         _reusableKind = content.kind;
         setState(() {
           _utilityVisible = false;
-          pagesVisible = false;
+          _window.pagesVisible = false;
           _dismissCommandPopover();
-          _propertyTool = null;
+          _window.propertyTool = null;
         });
         if (content.kind == NotebookKind.template) {
           editor.insertPages([
@@ -3096,7 +2659,7 @@ class _EditorScreenState extends State<EditorScreen>
     return _withPencilInput(() async {
       if (!mounted || !valid()) return;
       _cancel();
-      const structuralActions = {'new', 'duplicate', 'pdf', 'image'};
+      const structuralActions = {'new', 'duplicate'};
       if (structuralActions.contains(action) && !await _completeForCommand()) {
         return;
       }
@@ -3128,14 +2691,10 @@ class _EditorScreenState extends State<EditorScreen>
         case 'bookmark':
           editor.toggleBookmark();
         case 'pdf':
-          await append('pdf', source: 'pages');
-          if (!mounted || !valid()) return;
         case 'image':
-          await append('image', source: 'pages');
-          if (!mounted || !valid()) return;
+          await append(action, source: 'pages');
         case 'crop':
           await cropBackground();
-          if (!mounted || !valid()) return;
       }
     });
   }
@@ -3171,7 +2730,7 @@ class _EditorScreenState extends State<EditorScreen>
     }
   });
 
-  Future<void> _withPencilInput(Future<void> Function() command) async {
+  Future<void> _withPencilInput(FutureOr<void> Function() command) async {
     if (_publishingLibrary) await _libraryApplying;
     if (!mounted) return;
     _activeEditorCommands++;
@@ -3179,23 +2738,16 @@ class _EditorScreenState extends State<EditorScreen>
       if (NoteCanvasState.hasPendingEditorInput(editor)) {
         await NoteCanvasState.settleEditorInput(editor);
       }
-      if (mounted && repo.restoreEpoch == _restoreEpoch) await command();
+      if (!mounted || repo.restoreEpoch != _restoreEpoch) return;
+      final result = command();
+      if (result is Future<void>) await result;
     } finally {
       _activeEditorCommands--;
     }
   }
 
-  void _afterPencilInput(VoidCallback command) {
-    if (!_publishingLibrary && !NoteCanvasState.hasPendingEditorInput(editor)) {
-      command();
-      return;
-    }
-    unawaited(
-      _withPencilInput(() async {
-        command();
-      }),
-    );
-  }
+  void _afterPencilInput(VoidCallback command) =>
+      unawaited(_withPencilInput(command));
 
   void _afterOpeningSelection(VoidCallback command) {
     if (!editor.hasOpeningProtectedSelection) {
@@ -3216,8 +2768,19 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   bool _dismissEditorPanel() {
-    if (NoteCardMenuAnchorState.dismissActive(context)) return true;
-    if (_propertyTool != null || _commandSession != null) {
+    // A selected font starts reading immediately. Its outgoing menu is no
+    // longer interactive and must not swallow Escape during that transition.
+    if (NoteCardMenuAnchorState.dismissActive(
+      context,
+      includeClosing: _readingFont == null,
+    )) {
+      return true;
+    }
+    if (_readingFont != null) {
+      _exitReading();
+      return true;
+    }
+    if (_window.propertyTool != null || _window.commandSession != null) {
       unawaited(_closeProperties());
       return true;
     }
@@ -3247,7 +2810,7 @@ class _EditorScreenState extends State<EditorScreen>
   // Only the editor route itself claims the key; native/modal dialogs retain
   // their own keyboard handling.
   KeyEventResult _escape(KeyEvent event) {
-    if (!_activeWindow || !_activePane || _workspace?._closing == true) {
+    if (!_activeWindow || !_activePane || _window.closing.value) {
       return KeyEventResult.ignored;
     }
     if (!mounted ||
@@ -3259,11 +2822,12 @@ class _EditorScreenState extends State<EditorScreen>
     if (_workspace?.swap.isCompleted == false ||
         _settingsBusy ||
         busy ||
-        _leaving ||
         _dismissEditorPanel()) {
       return KeyEventResult.handled;
     }
-    if (editor.hasSelection || coordinator.isPencilDown) {
+    if (editor.hasSelection ||
+        coordinator.isPencilDown ||
+        NoteCanvasState.hasPendingEditorInput(editor)) {
       _afterPencilInput(() {
         _cancel();
         editor.clearSelection();
@@ -3287,7 +2851,10 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
-    if (!_activeWindow || !_activePane || _workspace?._closing == true) {
+    if (_readingFont != null ||
+        !_activeWindow ||
+        !_activePane ||
+        _window.closing.value) {
       return KeyEventResult.ignored;
     }
     if (event is! KeyDownEvent || ModalRoute.isCurrentOf(context) == false) {
@@ -3339,6 +2906,7 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   Future<void> _retrySave() => guarded<void>(context, () async {
+    await _settleDocumentInput();
     await _ensureNotebookComplete();
     _autosave.schedule(editor.notebook);
     await _autosave.settle();
@@ -3360,16 +2928,14 @@ class _EditorScreenState extends State<EditorScreen>
   }
 
   Future<void> _showTools() => _withPencilInput(() async {
-    if (_toolsActionPending || _settingsBusy) return;
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (!mounted || _brushSaveFailed) return;
+    if (_settingsBusy) return;
+    if (!await _finishToolEdit() || !mounted) return;
     _cancel();
     setState(() {
       _settingsVisible = false;
       _utilityVisible = false;
       _dismissCommandPopover();
-      _propertyTool = null;
+      _window.propertyTool = null;
       _toolsOpening = !_toolsOpening;
     });
   });
@@ -3381,39 +2947,42 @@ class _EditorScreenState extends State<EditorScreen>
   Widget _primaryToolbar() => ToolbarPopoverHost(
     resolveAnchor: _resolvePopoverAnchor,
     open: _openCommandPopover,
-    activeAnchor: _commandSession?.anchor,
+    activeAnchor: _window.commandSession?.anchor,
     dismiss: _dismissCommandPopover,
     child: Builder(
       key: _toolbarHostContextKey,
       builder: (context) {
         return FloatingToolbar(
-          key: _workspace?.toolbarKey,
-          geometry: _toolbarGeometry,
-          collapsed: !toolbarVisible,
+          key: _window.toolbarKey,
+          geometry: _window.geometry,
+          collapsed: !_window.toolbarVisible,
           properties: _toolProperties(),
           editingText:
-              _commandSession != null &&
-              _commandSession!.anchor == _commandAnchors['insert-text'],
+              _window.commandSession != null &&
+              _window.commandSession!.anchor ==
+                  _window.commandAnchors['insert-text'],
           propertyAnchorKey:
-              _commandSession?.anchor ?? _toolAnchors[_propertyTool],
+              _window.commandSession?.anchor ??
+              _window.toolAnchors[_window.propertyTool],
           propertiesMaxWidth: notePanelWidth(
             context,
-            _commandSession == null
+            _window.commandSession == null
                 ? (LibraryControls.phone(context) &&
-                          (_propertyTool == InputTool.lasso ||
-                              _propertyTool == InputTool.move)
+                          (_window.propertyTool == InputTool.lasso ||
+                              _window.propertyTool == InputTool.move)
                       ? 300
                       : 340)
                 : 680,
           ),
-          propertiesMaxHeight: _commandSession == null
-              ? (_propertyTool == InputTool.pen && _recentBrushColors.isNotEmpty
+          propertiesMaxHeight: _window.commandSession == null
+              ? (_window.propertyTool == InputTool.pen &&
+                        _window.recentColors.isNotEmpty
                     ? 596
                     : 520)
               : double.infinity,
           onDismissProperties: _closeProperties,
           onPropertiesDismissed: () => _finishPropertyExit(true),
-          onExpand: () => setState(() => toolbarVisible = true),
+          onExpand: () => setState(() => _window.toolbarVisible = true),
           secondaryChildren: _toolsOpening ? _secondaryTools() : const [],
           position: _toolbarPosition,
           dock: settings['toolbarDock'] as String? ?? 'top',
@@ -3457,8 +3026,8 @@ class _EditorScreenState extends State<EditorScreen>
               InputTool.move,
             ])
               InputToolButton(
-                key: _toolAnchors[tool],
-                propertiesActive: tool == _propertyTool,
+                key: _window.toolAnchors[tool],
+                propertiesActive: tool == _window.propertyTool,
                 icon: toolIcons[tool]!,
                 label: toolLabels[tool]!,
                 fingerSelected: coordinator.fingerTool == tool,
@@ -3473,7 +3042,7 @@ class _EditorScreenState extends State<EditorScreen>
                 onLongPress: () => _toggleProperties(tool),
               ),
             IconButton(
-              key: _brushAnchor,
+              key: _window.brushAnchor,
               tooltip: '调笔',
               onPressed: changeBrush,
               icon: Builder(
@@ -3526,8 +3095,7 @@ class _EditorScreenState extends State<EditorScreen>
                           }
                         }),
                 ),
-            if (_browserFullscreen.available)
-              BrowserFullscreenButton(controller: _browserFullscreen),
+            if (kIsWeb) const BrowserFullscreenButton(),
             ToolButton(
               compact: true,
               icon: LucideIcons.ellipsis,
@@ -3543,24 +3111,21 @@ class _EditorScreenState extends State<EditorScreen>
 
   Widget _selectionMenu() => LayoutBuilder(
     builder: (context, constraints) {
-      final objects = editor.selectedObjects;
-      final bounds = selectionBoundsOf(objects);
+      final objects = editor.selectionView.objects;
+      final bounds = editor.selectionBounds;
       final state = canvasKey.currentState;
       if (state == null) return const SizedBox.shrink();
       if (bounds != null) {
         _selectionExitObjects = objects;
         _selectionExitRevision = editor.selectionRevision;
-        final corners = [
-          bounds.topLeft,
-          bounds.topRight,
-          bounds.bottomLeft,
-          bounds.bottomRight,
-        ].map(state.pageToScreen).toList();
-        final left = corners.map((p) => p.dx).reduce(math.min);
-        final right = corners.map((p) => p.dx).reduce(math.max);
-        final top = corners.map((p) => p.dy).reduce(math.min);
-        final bottom = corners.map((p) => p.dy).reduce(math.max);
-        _selectionExitAnchor = Rect.fromLTRB(left, top, right, bottom);
+        _selectionExitAnchor = boundsOfPoints(
+          [
+            bounds.topLeft,
+            bounds.topRight,
+            bounds.bottomLeft,
+            bounds.bottomRight,
+          ].map(state.pageToScreen),
+        );
       }
       final anchor = _selectionExitAnchor;
       if (anchor == null) return const SizedBox.shrink();
@@ -3584,7 +3149,7 @@ class _EditorScreenState extends State<EditorScreen>
         delegate: SelectionToolbarLayout(
           anchor: anchor,
           safeInsets: MediaQuery.paddingOf(context),
-          geometry: _toolbarGeometry,
+          geometry: _window.geometry,
           overlay: () =>
               _overlayKey.currentContext?.findRenderObject() as RenderBox?,
         ),
@@ -3658,13 +3223,13 @@ class _EditorScreenState extends State<EditorScreen>
     required Widget child,
   }) => Positioned.fill(
     child: AnimatedBuilder(
-      animation: _toolbarGeometry.widgetChanges,
+      animation: _window.geometry.widgetChanges,
       child: child,
       builder: (context, child) => LayoutBuilder(
         builder: (context, constraints) {
           final overlay = _safeOverlayKey.currentContext?.findRenderObject();
           final bar = overlay is RenderBox
-              ? _toolbarGeometry.boundsIn(overlay)
+              ? _window.geometry.boundsIn(overlay)
               : null;
           var left = 12.0, right = 12.0, top = 12.0, bottom = 12.0;
           var alignment = Alignment.topCenter;
@@ -3715,8 +3280,8 @@ class _EditorScreenState extends State<EditorScreen>
       _openingError,
       _searchHit,
       _utilityVisible,
-      _propertyTool,
-      _commandSession,
+      _window.propertyTool,
+      _window.commandSession,
     );
     if (_entryBackVisible && _entryBackObstacles != obstacles) {
       _entryBackObstacles = obstacles;
@@ -3728,7 +3293,7 @@ class _EditorScreenState extends State<EditorScreen>
       child: AnimatedBuilder(
         animation: _entryBackVisible
             ? Listenable.merge([
-                _toolbarGeometry.widgetChanges,
+                _window.geometry.widgetChanges,
                 _entryBackLayout,
                 if (editor.hasSelection) viewport,
               ])
@@ -3743,7 +3308,7 @@ class _EditorScreenState extends State<EditorScreen>
               final overlay = _safeOverlayKey.currentContext
                   ?.findRenderObject();
               final toolbar = overlay is RenderBox
-                  ? _toolbarGeometry.boundsIn(overlay)
+                  ? _window.geometry.boundsIn(overlay)
                   : null;
               Rect? localBounds(GlobalKey key) {
                 final rect = _bounds(key);
@@ -3822,14 +3387,14 @@ class _EditorScreenState extends State<EditorScreen>
     }
     return _settingsBody = SettingsScreen(
       repository: repo,
-      editorVisibility: _settingsVisibility,
+      editorVisibility: _window.settingsVisibility,
       capabilities: pencil.capabilities,
       closeOnReplace: true,
       beforeLibraryOperation: _prepareLibraryOperation,
       onClose: _closeSettings,
       onBrushResponseChanged: (patch) {
-        setState(
-          () => brush = brush.copyWith(
+        _updateBrush(
+          brush.copyWith(
             pressureEnabled: patch['pressureEnabled'] as bool?,
             speedEnabled: patch['speedEnabled'] as bool?,
             tiltEnabled: patch['tiltEnabled'] as bool?,
@@ -3859,155 +3424,136 @@ class _EditorScreenState extends State<EditorScreen>
       _workspace?.chrome ?? kAlwaysCompleteAnimation;
 
   Widget _documentArea(Widget child) {
-    final workspace = _workspace;
-    final split = workspace?.split == true;
-    final first =
-        !split || workspace!._windows.keys.first == widget.notebook.id;
-    final horizontal =
-        MediaQuery.orientationOf(context) == Orientation.landscape;
-    return AnimatedBuilder(
-      animation: workspace == null
-          ? kAlwaysCompleteAnimation
-          : Listenable.merge([workspace.transition, workspace.splitRatio]),
-      child: FadeTransition(
-        opacity: workspace?.swapOpacity ?? kAlwaysCompleteAnimation,
-        child: ClipRect(
-          child: AbsorbPointer(
-            key: _documentInput,
-            absorbing: busy,
-            child: child,
-          ),
+    final font = _readingFont;
+    final document = ClipRect(
+      child: AbsorbPointer(
+        key: _documentInput,
+        absorbing: busy,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            NotePresence(
+              visible: font == null,
+              maintainState: true,
+              child: child,
+            ),
+            NotePresence(
+              visible: font != null,
+              child: font == null
+                  ? const SizedBox.shrink()
+                  : Listener(
+                      onPointerDown: (_) => _beforeInput(),
+                      child: MarkdownReadingView(
+                        key: const ValueKey('markdown-reading-view'),
+                        note: editor.notebook,
+                        page: editor.page,
+                        read: media.bytes,
+                        font: font,
+                        onFont: (value) => setState(() => _readingFont = value),
+                        onClose: _exitReading,
+                      ),
+                    ),
+            ),
+          ],
         ),
       ),
-      builder: (_, canvas) => LayoutBuilder(
-        builder: (context, area) {
-          final t = split
-              ? Curves.easeInOutCubic.transform(workspace!.transition.value)
-              : 0.0;
-          final sliding = split && workspace!.movingPane == widget.notebook.id;
-          final firstRatio = split
-              ? workspace!.effectiveSplitRatio(area.biggest, horizontal)
-              : .5;
-          final ownRatio = first ? firstRatio : 1 - firstRatio;
-          final fraction = sliding ? ownRatio : 1 - (1 - ownRatio) * t;
-          final shift = sliding ? (first ? -1 : 1) * (1 - t) : 0.0;
-          return Align(
-            alignment: first ? Alignment.topLeft : Alignment.bottomRight,
-            child: FractionallySizedBox(
-              widthFactor: horizontal ? fraction : 1,
-              heightFactor: horizontal ? 1 : fraction,
-              child: LayoutBuilder(
-                builder: (_, bounds) => Transform.translate(
-                  offset: horizontal
-                      ? Offset(shift * bounds.maxWidth, 0)
-                      : Offset(0, shift * bounds.maxHeight),
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      right: horizontal && first ? t : 0,
-                      bottom: !horizontal && first ? t : 0,
-                    ),
-                    child: canvas,
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
+    );
+    final workspace = _workspace;
+    if (workspace == null) return document;
+    final pane = FadeTransition(
+      opacity: workspace.swapOpacity,
+      child: document,
+    );
+    return Builder(
+      builder: (context) => Stack(
+        children: [
+          Positioned.fromRect(
+            rect: _PaneLayout.of(context).areas[widget.notebook.id]!,
+            child: pane,
+          ),
+        ],
       ),
     );
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    // NoteCanvas owns viewport updates. Only document/preferences changes
-    // rebuild the editor chrome; selection placement listens locally below.
-    animation: Listenable.merge([editor, repo.preferences]),
-    builder: (context, _) => ValueListenableBuilder<bool>(
-      valueListenable: _canLeave,
-      builder: (context, canLeave, child) => PopScope(
-        canPop: !_activePane || canLeave,
-        onPopInvokedWithResult: (didPop, result) {
-          if (_activePane &&
-              !didPop &&
-              !_settingsBusy &&
-              !busy &&
-              !_dismissEditorPanel()) {
-            unawaited(leave());
-          }
-        },
-        child: child!,
-      ),
-      // Updating the exit guard must not rebuild the retained canvas.
-      child: _editorBody(
-        Focus(
-          focusNode: _editorFocus,
-          autofocus: _activePane,
-          onKeyEvent: _key,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              _documentArea(
-                Stack(
-                  key: _overlayKey,
-                  fit: StackFit.expand,
-                  children: [
-                    Positioned.fill(
-                      child: MetaData(
-                        metaData: 'external-drop-canvas',
-                        child: _canvasDragSource(
-                          NoteCanvas(
-                            key: canvasKey,
-                            canSeparateInk: _inkOutsideGlass,
-                            magnifierObstacles: () => [
-                              ?_popoverToolbar,
-                              ?_bounds(_selectionSurfaceKey),
-                              ?_bounds(_entryBackSurfaceKey),
-                            ],
-                            transparentBackdrop:
-                                _workspace != null &&
-                                repo.settings[editorWindowBackgroundSettingKey]
-                                    is String,
-                            controlOpacity: _chrome,
-                            beforeInput: _beforeInput,
-                            editor: editor,
-                            media: media,
-                            viewport: viewport,
-                            coordinator: coordinator,
-                            brush: brush,
-                            settings: settings,
-                            recognizer: recognizer,
-                            searchHit: _searchHit,
-                          ),
+  Widget build(BuildContext context) {
+    _builtControls = _controlInputs;
+    final body = _editorBody(
+      Focus(
+        focusNode: _editorFocus,
+        autofocus: _activePane,
+        onKeyEvent: _key,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _documentArea(
+              Stack(
+                key: _overlayKey,
+                fit: StackFit.expand,
+                children: [
+                  Positioned.fill(
+                    child: MetaData(
+                      metaData: 'external-drop-canvas',
+                      child: _canvasDragSource(
+                        NoteCanvas(
+                          key: canvasKey,
+                          magnifierObstacles: () => [
+                            ?_popoverToolbar,
+                            ?_bounds(_selectionSurfaceKey),
+                            ?_bounds(_entryBackSurfaceKey),
+                          ],
+                          transparentBackdrop:
+                              _workspace != null &&
+                              repo.settings[editorWindowBackgroundSettingKey]
+                                  is String,
+                          controlOpacity: _chrome,
+                          beforeInput: _beforeInput,
+                          editor: editor,
+                          media: media,
+                          viewport: viewport,
+                          coordinator: coordinator,
+                          brush: brush,
+                          settings: settings,
+                          recognizer: recognizer,
+                          searchHit: _searchHit,
                         ),
                       ),
                     ),
-                    if (_activePane)
-                      Positioned.fill(
-                        child: FadeTransition(
-                          opacity: _chrome,
-                          child: IgnorePointer(
-                            ignoring: !editor.hasSelection,
-                            child: NotePresence(
-                              visible: editor.hasSelection,
-                              onDismissed: () {
-                                _selectionExitAnchor = null;
-                                _selectionExitObjects = const [];
-                              },
-                              child: AnimatedBuilder(
-                                animation: viewport,
-                                builder: (_, _) => _selectionMenu(),
-                              ),
+                  ),
+                  if (_activePane)
+                    Positioned.fill(
+                      child: FadeTransition(
+                        opacity: _chrome,
+                        child: IgnorePointer(
+                          ignoring: !editor.hasSelection,
+                          child: NotePresence(
+                            visible: editor.hasSelection,
+                            onDismissed: () {
+                              _selectionExitAnchor = null;
+                              _selectionExitObjects = const [];
+                            },
+                            child: AnimatedBuilder(
+                              animation: viewport,
+                              builder: (_, _) => _selectionMenu(),
                             ),
                           ),
                         ),
                       ),
-                  ],
+                    ),
+                ],
+              ),
+            ),
+            if (_activePane && _workspace != null)
+              Positioned.fill(
+                child: Builder(
+                  builder: (context) => _PaneLayout.of(context).divider,
                 ),
               ),
-              if (_activePane && _workspace != null)
-                Positioned.fill(child: _workspace.divider()),
-              if (_activePane)
-                Positioned.fill(
+            if (_activePane)
+              Positioned.fill(
+                child: NotePresence(
+                  visible: _readingFont == null,
                   child: FadeTransition(
                     key: const ValueKey('editor-controls-fade'),
                     opacity: _chrome,
@@ -4067,14 +3613,16 @@ class _EditorScreenState extends State<EditorScreen>
                           key: const ValueKey('settings-panel-container'),
                           child: Align(
                             alignment: Alignment.centerLeft,
-                            child: ValueListenableBuilder<bool>(
-                              valueListenable: _settingsWarm,
-                              builder: (_, warm, child) =>
-                                  _EditorSettingsDrawer(
-                                    visible: _settingsVisible,
-                                    prebuilt: warm,
-                                    child: child!,
-                                  ),
+                            child: ListenableBuilder(
+                              listenable: Listenable.merge([
+                                _settingsWarm,
+                                _window.settingsVisibility,
+                              ]),
+                              builder: (_, child) => _EditorSettingsDrawer(
+                                visible: _settingsVisible,
+                                prebuilt: _settingsWarm.value,
+                                child: child!,
+                              ),
                               child: SizedBox(
                                 key: const ValueKey('editor-settings-panel'),
                                 width: math.min(
@@ -4086,7 +3634,7 @@ class _EditorScreenState extends State<EditorScreen>
                                 ),
                                 height: double.infinity,
                                 child: TapRegion(
-                                  groupId: _settingsVisibility,
+                                  groupId: _window.settingsVisibility,
                                   onTapOutside: (_) {
                                     if (_settingsVisible &&
                                         !_settingsBusy &&
@@ -4153,28 +3701,31 @@ class _EditorScreenState extends State<EditorScreen>
                     ),
                   ),
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
       ),
-    ),
-  );
+    );
+    return _workspace == null ? _window.guard(body) : body;
+  }
+
   // Collapse the secondary row synchronously. Clipboard permission requests
   // must still originate inside this user gesture, not after an animation wait.
   void _runTool(VoidCallback action, {bool collapse = true}) {
-    if (_toolsActionPending || !_toolsOpening) return;
-    final origin = ModalRoute.of(context);
-    _toolsActionPending = true;
-    if (collapse) setState(() => _toolsOpening = false);
-    try {
-      if (mounted && (origin == null || origin.isCurrent)) {
-        _afterPencilInput(() {
-          if (mounted && (origin == null || origin.isCurrent)) action();
-        });
-      }
-    } finally {
-      _toolsActionPending = false;
-    }
+    if (!_toolsOpening) return;
+    if (collapse) _closeTools();
+    _runPanelAction(action);
+  }
+
+  void _runUtility(VoidCallback action) {
+    if (_utilityVisible) _runPanelAction(action);
+  }
+
+  void _runPanelAction(VoidCallback action) {
+    final route = ModalRoute.of(context);
+    _afterPencilInput(() {
+      if (_activePane && (route == null || route.isCurrent)) action();
+    });
   }
 
   Widget _brushPresetsMenu() {
@@ -4264,7 +3815,8 @@ class _EditorScreenState extends State<EditorScreen>
       key: _commandKey('insert-text'),
       label: '插入文字',
       propertiesActive:
-          _commandSession?.anchor == _commandAnchors['insert-text'],
+          _window.commandSession?.anchor ==
+          _window.commandAnchors['insert-text'],
       onLongPress: () => _runTool(addText, collapse: false),
       onPressed: () => _runTool(addText, collapse: false),
     ),
@@ -4280,14 +3832,8 @@ class _EditorScreenState extends State<EditorScreen>
         collapse: false,
       ),
       itemBuilder: (menuContext) => [
-        PopupMenuItem(
-          value: 'file',
-          child: noteMenuRow(menuContext, LucideIcons.fileImage, '从文件插入图片'),
-        ),
-        PopupMenuItem(
-          value: 'photos',
-          child: noteMenuRow(menuContext, LucideIcons.images, '从相册插入图片'),
-        ),
+        menuContext.menuAction('file', LucideIcons.fileImage, '从文件插入图片'),
+        menuContext.menuAction('photos', LucideIcons.images, '从相册插入图片'),
       ],
     ),
     NoteMenuButton<String>(
@@ -4310,22 +3856,10 @@ class _EditorScreenState extends State<EditorScreen>
         }
       }, collapse: false),
       itemBuilder: (menuContext) => [
-        PopupMenuItem(
-          value: 'pdf',
-          child: noteMenuRow(menuContext, LucideIcons.fileText, '导入 PDF'),
-        ),
-        PopupMenuItem(
-          value: 'image',
-          child: noteMenuRow(menuContext, LucideIcons.imagePlus, '导入图片页'),
-        ),
-        PopupMenuItem(
-          value: 'export',
-          child: noteMenuRow(menuContext, LucideIcons.share2, '导出 PDF / 图片'),
-        ),
-        PopupMenuItem(
-          value: 'native',
-          child: noteMenuRow(menuContext, LucideIcons.download, '导出可编辑笔记'),
-        ),
+        menuContext.menuAction('pdf', LucideIcons.fileText, '导入 PDF'),
+        menuContext.menuAction('image', LucideIcons.imagePlus, '导入图片页'),
+        menuContext.menuAction('export', LucideIcons.share2, '导出 PDF / 图片'),
+        menuContext.menuAction('native', LucideIcons.download, '导出可编辑笔记'),
       ],
     ),
     if (NoteScreenshotHost.available(context))
@@ -4441,33 +3975,16 @@ class _EditorScreenState extends State<EditorScreen>
     if (name != null && mounted) editor.rename(name);
   });
 
-  void _runUtility(VoidCallback action) {
-    if (!_utilityVisible || _toolsActionPending) return;
-    final origin = ModalRoute.of(context);
-    _toolsActionPending = true;
-    try {
-      if (mounted && (origin == null || origin.isCurrent)) {
-        _afterPencilInput(() {
-          if (mounted && (origin == null || origin.isCurrent)) action();
-        });
-      }
-    } finally {
-      _toolsActionPending = false;
-    }
-  }
-
   Future<void> _hideToolbar() => _withPencilInput(() async {
-    _commitRecentBrushColor();
-    await _flushBrushSettings();
-    if (!mounted || _brushSaveFailed) return;
+    if (!await _finishToolEdit() || !mounted) return;
     _cancel();
     setState(() {
       _dismissCommandPopover();
-      toolbarVisible = false;
+      _window.toolbarVisible = false;
       _toolsOpening = false;
       _utilityVisible = false;
-      pagesVisible = false;
-      _propertyTool = null;
+      _window.pagesVisible = false;
+      _window.propertyTool = null;
     });
   });
 
@@ -4540,15 +4057,10 @@ class _EditorScreenState extends State<EditorScreen>
         bytes = await photo.readAsBytes();
         name = photo.name;
       } else {
-        final result = await FilePicker.platform.pickFiles(
-          type: FileType.custom,
-          allowedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
-          withData: true,
-        );
-        if (result == null || !valid()) return;
-        final file = result.files.single;
-        bytes = file.bytes ?? (throw const FormatException('无法读取所选文件'));
-        name = file.name;
+        final files = await pickNoteFiles('image', multiple: false);
+        if (files.isEmpty || !valid()) return;
+        bytes = files.single.bytes;
+        name = files.single.name;
       }
       final prepared = await prepareImageImport(bytes, name);
       if (!mounted || !valid()) return;
@@ -4561,7 +4073,7 @@ class _EditorScreenState extends State<EditorScreen>
         toolbar: _popoverToolbar,
       );
       if (crop == null || !valid()) return;
-      final image = await media.importImage(prepared.bytes, prepared.filename);
+      final image = await media.importPreparedImage(prepared);
       if (!valid()) return;
       editor.setPaperImage(image, crop, allPages: all);
     });
@@ -4644,6 +4156,34 @@ class _EditorScreenState extends State<EditorScreen>
     ],
   );
 
+  Future<void> _enterReading(int font) async {
+    final id = editor.page.id;
+    if (!await _completeForCommand() ||
+        !mounted ||
+        !_activePane ||
+        _workspace?.showPair != true ||
+        editor.page.id != id ||
+        !_utilityVisible) {
+      return;
+    }
+    _cancel();
+    setState(() {
+      _utilityVisible = false;
+      _readingFont = font;
+    });
+  }
+
+  void _exitReading() {
+    setState(() => _readingFont = null);
+    _editorFocus.requestFocus();
+  }
+
+  Future<void> _setPageGap(double? gap) async {
+    if (!await _completeForCommand() || !mounted || !_activePane) return;
+    _cancel();
+    editor.setPageGap(gap);
+  }
+
   Widget _paperBrightness() {
     final bg = editor.page.background;
     final dark = paperLightness(paperDisplayColor(bg)) < .5;
@@ -4667,24 +4207,108 @@ class _EditorScreenState extends State<EditorScreen>
         PopupMenuItem(value: false, child: Text('翻转本页')),
         PopupMenuItem(value: true, child: Text('翻转所有页')),
       ],
-      onSelected: (all) => _runUtility(() => _flipDocument(all)),
+      onSelected: (all) => _runUtility(() => _changeDocument(all)),
     );
   }
 
-  Future<void> _flipDocument(bool all) => _withPencilInput(() async {
+  Widget _pdfNotesChoice() {
+    final hidden = editor.page.background.pdfNotesHidden;
+    return SettingChoice<_PdfNotesAction>(
+      label: 'PDF 原笔记',
+      isChoice: false,
+      valueLabel: hidden ? '隐藏' : '显示',
+      padding: EdgeInsets.zero,
+      itemBuilder: (_) => [
+        PopupMenuItem(
+          value: _PdfNotesAction.togglePage,
+          child: Text(hidden ? '显示本页' : '隐藏本页'),
+        ),
+        const PopupMenuItem(
+          value: _PdfNotesAction.hideAll,
+          child: Text('隐藏所有页'),
+        ),
+        const PopupMenuItem(
+          value: _PdfNotesAction.showAll,
+          child: Text('显示所有页'),
+        ),
+        if (!hidden)
+          const PopupMenuItem(
+            value: _PdfNotesAction.extract,
+            child: Text('提取本页笔迹'),
+          ),
+      ],
+      onSelected: (action) => _runUtility(
+        () => _changeDocument(
+          action == _PdfNotesAction.hideAll ||
+              action == _PdfNotesAction.showAll,
+          notes: action,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _changeDocument(bool all, {_PdfNotesAction? notes}) async {
     _cancel();
     final pageId = editor.page.id;
-    final sourceId = editor.page.background.assetId;
+    final bg = editor.page.background;
+    bool current() =>
+        mounted &&
+        _activePane &&
+        editor.page.id == pageId &&
+        editor.page.background.assetId == bg.assetId &&
+        repo.restoreEpoch == _restoreEpoch;
     if (all && !await _completeForCommand()) return;
-    if (!mounted ||
-        !_activePane ||
-        editor.page.id != pageId ||
-        editor.page.background.assetId != sourceId ||
-        repo.restoreEpoch != _restoreEpoch) {
+    if (!current()) return;
+    if (notes == null) {
+      editor.togglePageTheme(wholeDocument: all);
       return;
     }
-    editor.togglePageTheme(wholeDocument: all);
-  });
+    if (bg.kind != BackgroundKind.pdf || bg.assetId == null) return;
+    if (notes == _PdfNotesAction.showAll ||
+        notes == _PdfNotesAction.togglePage && bg.pdfNotesHidden) {
+      editor.setPdfNotesHidden(false, wholePdf: all);
+      return;
+    }
+
+    final page = editor.page;
+    final revision = editor.revision;
+    void notice(String text) {
+      if (current()) showNotice(context, text);
+    }
+
+    try {
+      if (notes == _PdfNotesAction.extract) {
+        final strokes = await compute(extractPdfInk, (
+          await media.bytes(bg.assetId!),
+          page.copyWith(objects: const []),
+        ));
+        if (!current() || editor.revision != revision) return;
+        if (strokes.isEmpty) {
+          notice('本页没有可单独提取的手写笔迹');
+          return;
+        }
+        editor.updatePage(
+          page.copyWith(
+            background: bg.copyWith(pdfNotesHidden: true),
+            objects: [...strokes, ...page.objects],
+          ),
+          label: '提取 PDF 笔迹',
+        );
+        return;
+      }
+      final result = await media.pdfNotes(bg.assetId!);
+      if (!current() || editor.revision != revision) return;
+      if (all ? result.pages.isEmpty : !result.pages.contains(bg.sourcePage)) {
+        notice(all ? '这份 PDF 没有可分离的原笔记' : '本页没有可分离的原笔记');
+        return;
+      }
+      editor.setPdfNotesHidden(true, wholePdf: all, pages: result.pages);
+    } on FormatException {
+      notice('无法分离这份 PDF 的笔记');
+    } catch (error) {
+      notice('操作未完成：$error');
+    }
+  }
 
   Future<bool> _applyPaperStyle(
     PaperStyle style, {
@@ -4728,6 +4352,22 @@ class _EditorScreenState extends State<EditorScreen>
           ),
         );
         if (reflowed == null || !mounted || !valid()) return;
+        // Keep showing the old paper while the visible replacement glyphs are
+        // drawn. The crossfade should never start from a loading placeholder.
+        final visible = {pageId, ...?canvasKey.currentState?.visiblePaperIds};
+        for (final page in reflowed.pages) {
+          if (!visible.contains(page.id) ||
+              page.background.kind != BackgroundKind.markdown) {
+            continue;
+          }
+          try {
+            await media.loadMarkdown(page);
+          } catch (_) {
+            // loadMarkdown records the error and the canvas can retry.
+          }
+          if (!mounted || !valid()) return;
+        }
+        if (!mounted) return;
         if (!identical(editor.notebook, before) ||
             editor.hasTransaction ||
             NoteCanvasState.hasPendingEditorInput(editor)) {
@@ -4760,48 +4400,19 @@ class _EditorScreenState extends State<EditorScreen>
 
   Widget _utilityPanels() {
     if (_utilityVisible || _workspaceBody == null) {
-      final inputs = (
-        editor.notebook.title,
-        _workspace?.showPair,
-        _workspace?._windows.keys.first,
-        _workspace?.active,
-        _workspace?.editors
-            .where((e) => e != this)
-            .firstOrNull
-            ?.editor
-            .notebook
-            .title,
-        editor.notebook.scratchpadMode,
-        editor.pageIndex,
-        editor.notebook.pages.length,
-        editor.page.background,
-        pagesVisible,
-        _selectingPages,
-        _selectedPages,
-        _departingNavigationPages.length,
-        _bookmarksExpanded,
-        _chaptersExpanded,
-        _reusablePending,
-        editor.notebook.chapters,
-        (pagesVisible || _bookmarksExpanded) ? editor.notebook.pages : null,
-        (editor.page.size, _paperScope, editor.notebook.newPageStyle),
+      _workspaceBody = KeyedSubtree(
+        key: _entryBackUtilityKey,
+        child: _utilityPanel(),
       );
-      if (inputs != _workspaceBodyInputs) {
-        _workspaceBodyInputs = inputs;
-        _workspaceBody = KeyedSubtree(
-          key: _entryBackUtilityKey,
-          child: _utilityPanel(),
-        );
-      }
     }
     final content = _workspaceBody!;
     return EditorUtilityPanels(
       toolbarDock: settings['toolbarDock'] as String? ?? 'top',
       toolbarPosition: _toolbarPosition,
-      toolbarGeometry: _toolbarGeometry,
+      toolbarGeometry: _window.geometry,
       toolbarBounds: () {
         final overlay = _safeOverlayKey.currentContext?.findRenderObject();
-        return overlay is RenderBox ? _toolbarGeometry.boundsIn(overlay) : null;
+        return overlay is RenderBox ? _window.geometry.boundsIn(overlay) : null;
       },
       utilityVisible: _utilityVisible,
       prebuilt: _workspaceWarm.value,
@@ -4831,11 +4442,16 @@ class _EditorScreenState extends State<EditorScreen>
       );
       return SingleChildScrollView(
         key: const ValueKey('page-workspace-scroll'),
-        controller: _workspaceScroll,
+        controller: _window.scroll,
         primary: false,
         padding: EdgeInsets.all(padding),
         child: Builder(
           builder: (context) {
+            // A retained panel can rebuild without another layout pass. Read
+            // the navigation numbers and their rows from the same revision.
+            final numbers = editor.notebookComplete
+                ? _navigationPageNumbers()
+                : null;
             final foreground = NoteGlassSurface.foregroundOf(context);
             return Column(
               mainAxisSize: MainAxisSize.min,
@@ -4946,7 +4562,8 @@ class _EditorScreenState extends State<EditorScreen>
                         Expanded(
                           child: PageJumpControl(
                             page: _workspacePageNumber,
-                            count: _workspacePageCount,
+                            count: numbers?.last ?? _workspacePageCount,
+                            pageNumbers: numbers,
                             onNextAtEnd: () => _runUtility(_nextPage),
                             onJump: (page) =>
                                 _runUtility(() => _jumpWorkspacePage(page)),
@@ -4956,17 +4573,17 @@ class _EditorScreenState extends State<EditorScreen>
                           key: const ValueKey('page-navigation-toggle'),
                           icon: LucideIcons.panelsLeftBottom,
                           label: '页面导航',
-                          selected: pagesVisible,
+                          selected: _window.pagesVisible,
                           onPressed: () async {
                             setState(() {
-                              pagesVisible = !pagesVisible;
-                              if (!pagesVisible) _clearPageSelection();
+                              _window.pagesVisible = !_window.pagesVisible;
+                              if (!_window.pagesVisible) _clearPageSelection();
                             });
-                            if (pagesVisible &&
+                            if (_window.pagesVisible &&
                                 !editor.notebookComplete &&
                                 !await _completeForCommand() &&
                                 mounted) {
-                              setState(() => pagesVisible = false);
+                              setState(() => _window.pagesVisible = false);
                             }
                           },
                         ),
@@ -4974,7 +4591,7 @@ class _EditorScreenState extends State<EditorScreen>
                     ),
                     RetainedUtilityContent(
                       key: const ValueKey('page-navigation-section'),
-                      expanded: pagesVisible,
+                      expanded: _window.pagesVisible,
                       child: NoteContentTransition(
                         child: editor.notebookComplete
                             ? Column(
@@ -4986,7 +4603,7 @@ class _EditorScreenState extends State<EditorScreen>
                                     expanded: _selectingPages,
                                     child: _pageSelectionActions(),
                                   ),
-                                  _pages(navigationHeight),
+                                  _pages(navigationHeight, numbers!),
                                 ],
                               )
                             : const Center(
@@ -5044,6 +4661,17 @@ class _EditorScreenState extends State<EditorScreen>
                           () => guarded(context, _workspace.openSecond),
                         ),
                       ),
+                    if (_workspace?.showPair == true &&
+                        editor.page.background.kind == BackgroundKind.markdown)
+                      SettingChoice<int>(
+                        menuKey: const ValueKey('markdown-reading-size'),
+                        label: '阅读字号',
+                        valueLabel: '原排版',
+                        padding: EdgeInsets.zero,
+                        itemBuilder: MarkdownReadingView.sizes,
+                        onSelected: (value) =>
+                            _runUtility(() => _enterReading(value)),
+                      ),
                     _UtilityAction(
                       icon: LucideIcons.bookCopy,
                       label: '模板与素材',
@@ -5061,6 +4689,25 @@ class _EditorScreenState extends State<EditorScreen>
                           editor.page.background.kind != BackgroundKind.image,
                       axis: Axis.vertical,
                       child: _paperBrightness(),
+                    ),
+                    NotePresence(
+                      visible:
+                          editor.page.background.kind == BackgroundKind.pdf,
+                      axis: Axis.vertical,
+                      child: _pdfNotesChoice(),
+                    ),
+                    PageGapControl(
+                      gap: editor.notebook.pageGap,
+                      automaticGap:
+                          editor.pageLayout.joinsNext(editor.pageIndex) ||
+                              (editor.pageIndex ==
+                                      editor.notebook.pages.length - 1 &&
+                                  editor.pageLayout.joinsNext(
+                                    editor.pageIndex - 1,
+                                  ))
+                          ? 0
+                          : 24,
+                      onChanged: (gap) => _runUtility(() => _setPageGap(gap)),
                     ),
                     _paperSection(),
                     _UtilityAction(
@@ -5142,7 +4789,7 @@ class _EditorScreenState extends State<EditorScreen>
           icon: lock ? LucideIcons.lockKeyhole : LucideIcons.lockOpen,
           label: lock ? '锁定' : '解锁',
           onPressed: () => _afterOpeningSelection(() {
-            _dismissImageProperties?.call();
+            _liveEdit?.close();
             editor.setSelectionLocked(lock);
           }),
         ),
@@ -5150,7 +4797,7 @@ class _EditorScreenState extends State<EditorScreen>
 
   Widget _selectionBar(bool sharedGlass) {
     final objects = editor.hasSelection
-        ? editor.selectedObjects
+        ? editor.selectionView.objects
         : _selectionExitObjects;
     final revision = editor.hasSelection
         ? editor.selectionRevision
@@ -5233,7 +4880,7 @@ class _EditorScreenState extends State<EditorScreen>
                                     ?.highlightedAnchor ==
                                 _strokeColorSource,
                             onPressed: () =>
-                                _afterPencilInput(_openStrokeColorProperties),
+                                _afterPencilInput(_openSelectionProperties),
                           ),
                         ),
                         _selectionLockAction(
@@ -5249,7 +4896,7 @@ class _EditorScreenState extends State<EditorScreen>
                           onPressed: locked
                               ? null
                               : () {
-                                  _dismissImageProperties?.call();
+                                  _liveEdit?.close();
                                   editor.deleteSelection();
                                 },
                         ),
@@ -5319,7 +4966,7 @@ class _EditorScreenState extends State<EditorScreen>
                           icon: LucideIcons.x,
                           label: '取消选择',
                           onPressed: () {
-                            _dismissImageProperties?.call();
+                            _liveEdit?.close();
                             editor.clearSelection();
                           },
                         ),
@@ -5352,16 +4999,7 @@ class _EditorScreenState extends State<EditorScreen>
     final pageNumber = editor.notebookComplete
         ? sourceIndex + 1
         : widget.opening!.entry.pageIds.indexOf(pageId) + 1;
-    PopupMenuItem<String> action(
-      String value,
-      IconData icon,
-      String label, {
-      bool destructive = false,
-    }) => PopupMenuItem(
-      value: value,
-      textStyle: destructive ? noteDestructiveTextStyle : null,
-      child: noteMenuRow(context, icon, label, destructive: destructive),
-    );
+    final action = context.menuAction;
     if (card != null) _liftedPage.value = pageId;
     final value =
         await showNoteCommandMenu<String>(
@@ -5439,7 +5077,7 @@ class _EditorScreenState extends State<EditorScreen>
           epoch != repo.restoreEpoch) {
         return;
       }
-      final rowsBefore = _navigationRows();
+      final rowsBefore = _navigationRows(_navigationPageNumbers());
       final removed = editor.notebook.pages
           .where((page) => pageIds.contains(page.id))
           .toList();
@@ -5489,8 +5127,18 @@ class _EditorScreenState extends State<EditorScreen>
     ],
   );
 
-  List<NotePage> _navigationRows() {
-    final current = editor.notebook.pages;
+  List<int> _navigationPageNumbers() {
+    final numbers = <int>[
+      for (final (index, page) in editor.notebook.pages.indexed)
+        if (!page.isBlank) index + 1,
+    ];
+    return numbers.isEmpty ? [editor.pageIndex + 1] : numbers;
+  }
+
+  List<NotePage> _navigationRows(List<int> numbers) {
+    final current = [
+      for (final number in numbers) editor.notebook.pages[number - 1],
+    ];
     if (_departingNavigationPages.isEmpty) return current;
     final liveIds = current.map((page) => page.id).toSet();
     final before = <String?, List<NotePage>>{};
@@ -5519,8 +5167,8 @@ class _EditorScreenState extends State<EditorScreen>
     });
   }
 
-  Widget _pages(double navigationHeight) {
-    final rows = _navigationRows();
+  Widget _pages(double navigationHeight, List<int> numbers) {
+    final rows = _navigationRows(numbers);
     // Match the departing rows' animation, but size to live pages only.
     // The viewport is a ceiling, not reserved space below the last page.
     const rowPadding = 4.0;
@@ -5529,15 +5177,12 @@ class _EditorScreenState extends State<EditorScreen>
       key: const ValueKey('page-navigation-rail'),
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeInOutCubic,
-      height: math.min(
-        navigationHeight,
-        editor.notebook.pages.length * rowHeight,
-      ),
+      height: math.min(navigationHeight, numbers.length * rowHeight),
       child: NotificationListener<OverscrollNotification>(
         onNotification: (notification) {
-          if (notification.depth == 0 && _workspaceScroll.hasClients) {
-            final position = _workspaceScroll.position;
-            _workspaceScroll.jumpTo(
+          if (notification.depth == 0 && _window.scroll.hasClients) {
+            final position = _window.scroll.position;
+            _window.scroll.jumpTo(
               (position.pixels + notification.overscroll).clamp(
                 position.minScrollExtent,
                 position.maxScrollExtent,
@@ -5561,8 +5206,14 @@ class _EditorScreenState extends State<EditorScreen>
           itemCount: rows.length,
           onReorderItem: (from, to) => _afterPencilInput(() {
             if (_departingNavigationPages.isNotEmpty) return;
+            final pages = editor.notebook.pages;
+            final fromIndex = pages.indexWhere(
+              (page) => page.id == rows[from].id,
+            );
+            final toIndex = pages.indexWhere((page) => page.id == rows[to].id);
+            if (fromIndex < 0 || toIndex < 0) return;
             _cancel();
-            editor.reorderPage(from, to);
+            editor.reorderPage(fromIndex, toIndex);
           }),
           itemBuilder: (context, i) {
             final page = rows[i];

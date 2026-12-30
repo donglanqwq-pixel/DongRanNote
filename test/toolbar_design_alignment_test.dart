@@ -1,12 +1,7 @@
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -33,18 +28,9 @@ void main() {
             addTearDown(
               tester.platformDispatcher.clearTextScaleFactorTestValue,
             );
-            await tester.runAsync(() async {
-              for (final font in {
-                'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-                'packages/lucide_icons_flutter/Lucide':
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-                'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-              }.entries) {
-                await (FontLoader(
-                  font.key,
-                )..addFont(loadFontFixture(font.value))).load();
-              }
-            });
+            await tester.runAsync(
+              () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+            );
             final repo = await LibraryRepository.open(
               store: MemoryKeyValueStore(),
             );
@@ -187,30 +173,12 @@ void main() {
             expect(expanded.top, greaterThanOrEqualTo(0));
             expect(expanded.bottom, lessThanOrEqualTo(844));
             await tester.runAsync(() async {
-              final image =
-                  await (boundary.currentContext!.findRenderObject()!
-                          as RenderRepaintBoundary)
-                      .toImage();
-              try {
-                final rgba = (await image.toByteData(
-                  format: ui.ImageByteFormat.rawRgba,
-                ))!;
-                final pixels = img.Image.fromBytes(
-                  width: image.width,
-                  height: image.height,
-                  bytes: rgba.buffer,
-                  bytesOffset: rgba.offsetInBytes,
-                  numChannels: 4,
-                  order: img.ChannelOrder.rgba,
-                );
-                final f = File(
-                  'artifacts/reports/verification/external-toolbar-right-20261116/shots/app-$dock-${width.toInt()}-${dark ? 'dark' : 'light'}.jpg',
-                );
-                await f.parent.create(recursive: true);
-                await f.writeAsBytes(img.encodeJpg(pixels, quality: 85));
-              } finally {
-                image.dispose();
-              }
+              await saveTestFrame(
+                boundary,
+                'artifacts/reports/verification/external-toolbar-right-20261116/shots/app-$dock-${width.toInt()}-${dark ? 'dark' : 'light'}.jpg',
+                jpegQuality: 85,
+                rawRgba: true,
+              );
             });
             expect(tester.takeException(), isNull);
             await tester.pumpWidget(const SizedBox());

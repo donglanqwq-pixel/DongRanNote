@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -99,10 +100,7 @@ void main() {
   testWidgets(
     'failed save blocks close and exposes recovery on a phone width',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(390, 844));
       final store = MemoryKeyValueStore();
       final repository = await LibraryRepository.open(store: store);
       final note = await repository.createNotebook('保存失败恢复');

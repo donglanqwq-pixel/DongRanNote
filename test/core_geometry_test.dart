@@ -94,6 +94,20 @@ void main() {
           scaleX: 0.1 + random.nextDouble() * 8,
           scaleY: 0.1 + random.nextDouble() * 8,
         );
+        final mirrored = object.copyWith(
+          scaleX: i.isEven ? -object.scaleX : object.scaleX,
+          scaleY: i % 3 == 0 ? -object.scaleY : object.scaleY,
+        );
+        final corners = const [
+          Offset.zero,
+          Offset(40, 0),
+          Offset(40, 80),
+          Offset(0, 80),
+        ].map((p) => objectToPage(mirrored, p));
+        expect(
+          objectBounds(mirrored),
+          rectMoreOrLessEquals(boundsOfPoints(corners)),
+        );
         final point = Offset(
           random.nextDouble() * 40,
           random.nextDouble() * 80,

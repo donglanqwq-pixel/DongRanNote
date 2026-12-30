@@ -17,25 +17,10 @@ void main() {
     tester.view.physicalSize = const Size(1100, 850);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final prepared = (await tester.runAsync(() async {
-      final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
-      final note = await repo.createNotebook('Browser copy source');
-      return (repo, note);
-    }))!;
-    final (repo, note) = prepared;
-    Future<void> settleLibrary() async {
-      for (var frame = 0; frame < 100; frame++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)),
-        );
-        await tester.pump(const Duration(milliseconds: 50));
-        if (!tester.binding.hasScheduledFrame) return;
-      }
-      fail('Library did not become idle after asynchronous work completed');
-    }
-
+    final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+    final note = await repo.createNotebook('Browser copy source');
     await tester.pumpWidget(MaterialApp(home: LibraryScreen(repository: repo)));
-    await settleLibrary();
+    await tester.pumpAndSettle();
     web.MouseEvent contextAt(Offset position) => web.MouseEvent(
       'contextmenu',
       web.MouseEventInit(
@@ -55,14 +40,21 @@ void main() {
     final event = contextAt(point);
     web.window.dispatchEvent(event);
     expect(event.defaultPrevented, isTrue);
-    await settleLibrary();
-    expect(find.text('复制笔记'), findsOneWidget);
-    await tester.tap(find.text('复制笔记'));
-    await tester.runAsync(repo.flush);
-    await settleLibrary();
+    await tester.pumpAndSettle();
+    expect(find.text('复制'), findsOneWidget);
+    await tester.tap(find.text('复制'));
+    await tester.pumpAndSettle();
     expect(repo.catalogEntries, hasLength(2));
+    final copy = repo.catalogEntries.singleWhere(
+      (entry) => entry.id != note.id,
+    );
+    expect(copy.title, 'Browser copy source（副本）');
+    expect(
+      copy.pageIds.toSet().intersection(note.pages.map((p) => p.id).toSet()),
+      isEmpty,
+    );
     await tester.tap(find.byTooltip('列表视图'));
-    await settleLibrary();
+    await tester.pumpAndSettle();
     final row = find.byKey(ValueKey('note-row-${note.id}'));
     final outer = tester.getRect(row);
     final tile = tester.getRect(
@@ -76,13 +68,13 @@ void main() {
     final rowEvent = contextAt(tile.center);
     web.window.dispatchEvent(rowEvent);
     expect(rowEvent.defaultPrevented, isTrue);
-    await settleLibrary();
-    expect(find.text('复制笔记'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.text('复制'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     final afterDispose = contextAt(point);
     web.window.dispatchEvent(afterDispose);
     expect(afterDispose.defaultPrevented, isFalse);
-    await tester.runAsync(repo.close);
+    await repo.close();
   });
 
   for (final end in [

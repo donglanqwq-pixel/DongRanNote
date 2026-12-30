@@ -26,7 +26,12 @@ class _Tx implements Transaction {
   final Transaction tx;
   final bool fault;
   @override
-  Future<Database> get completed => tx.completed;
+  Future<Database> get completed async {
+    // The fault wrapper hides the native type from the adapter. Observe the
+    // real abort, not the earlier bubbling error of every outstanding request.
+    await idbTransactionDone(tx);
+    return tx.database;
+  }
   @override
   ObjectStore objectStore(String n) => _Store(tx.objectStore(n), fault);
   @override

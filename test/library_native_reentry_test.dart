@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -16,9 +17,7 @@ void main() {
         (tester) async {
           debugDefaultTargetPlatformOverride = platform;
           addTearDown(() => debugDefaultTargetPlatformOverride = null);
-          tester.view.physicalSize = const Size(1180, 820);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
+          tester.useView(const Size(1180, 820));
           final repo = await LibraryRepository.open(
             store: MemoryKeyValueStore(),
           );

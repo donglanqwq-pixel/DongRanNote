@@ -10,26 +10,19 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts();
   });
   for (final width in [390.0, 1180.0]) {
     {
       testWidgets('search reveal and exit move content continuously $width', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(Size(width, 900));
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final folder = await repo.createFolder('课堂');
         final capture = GlobalKey();

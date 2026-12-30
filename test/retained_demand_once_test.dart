@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
@@ -48,74 +50,82 @@ class _DemandCounter extends InkRasterCache {
 }
 
 void main() {
-  testWidgets(
-    'retained viewport registers once per leaf and build, not paint',
-    (tester) async {
-      final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
-      final media = MediaService(repo);
-      final h = PaperHarness(media), raster = _DemandCounter();
-      tester.view.physicalSize = const Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      final page = NotePage(
-        id: 'once',
-        width: 320,
-        height: 240,
-        objects: strokes(BrushKind.ballpoint, 3),
-      );
-      Future<void> show(double scale, {bool settled = false}) => h.show(
-        tester,
-        page,
-        rasterCache: raster,
-        rasterViewport: const Rect.fromLTWH(0, 0, 320, 240),
-        pixelScale: scale,
-        canRasterize: settled,
-        refineDuringMotion: true,
-      );
-      try {
-        await show(1);
-        expect(raster.demands.length, 3);
-        final keys = raster.demands.map((d) => d.key).toSet();
-        expect(keys.length, 3);
-        await drain(tester, raster);
-        // Publication repaints the retained layer, not its demand or scheduler.
-        expect(raster.demands.length, 3);
-        expect(raster.entryCount, 3);
-
-        final previousHits = raster.hits;
-        await show(2);
-        // A sharper request alone must not replay the old image into the
-        // same retained layer. Its publication will trigger the actual paint.
-        expect(raster.hits, previousHits);
-        expect(raster.demands.length, 6);
-        expect(
-          raster.demands.skip(3).every((d) => d.scale == 2 && !d.settled),
-          true,
+  for (final explicitViewport in [false, true]) {
+    testWidgets(
+      'retained viewport registers once per leaf and build, not paint (explicit=$explicitViewport)',
+      (tester) async {
+        final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+        final media = MediaService(repo);
+        final h = PaperHarness(media), raster = _DemandCounter();
+        tester.useView(const Size(320, 240));
+        final page = NotePage(
+          id: 'once',
+          width: 320,
+          height: 240,
+          objects: strokes(BrushKind.ballpoint, 3),
         );
-        await drain(tester, raster);
-        expect(raster.demands.length, 6);
-        expect(keys.every((key) => raster.pixelScaleFor(key)! > 1), true);
-        expect(raster.hits, greaterThan(previousHits));
-
-        // Final exact density is accepted even if retained pixels need no repaint.
-        await show(2.1, settled: true);
-        expect(raster.demands.length, 9);
-        expect(raster.demands.skip(6).every((d) => d.settled), true);
-        await drain(tester, raster);
-        expect(raster.demands.length, 9);
-        expect(raster.unfinishedVisibleCount, 0);
-        expect(
-          keys.every((key) => raster.pixelScaleFor(key)! >= 2.1 / 1.01),
-          true,
+        Future<void> show(double scale, {bool settled = false}) => h.show(
+          tester,
+          page,
+          rasterCache: raster,
+          rasterViewport: explicitViewport
+              ? const Rect.fromLTWH(0, 0, 320, 240)
+              : null,
+          pixelScale: scale,
+          canRasterize: settled,
+          refineDuringMotion: true,
         );
-        expect(raster.failures, 0);
-      } finally {
-        await tester.pumpWidget(const SizedBox());
-        raster.dispose();
-        h.cache.dispose();
-        media.dispose();
-        await repo.close();
-      }
-    },
-  );
+        try {
+          await show(1);
+          expect(raster.demands.length, 3);
+          final keys = raster.demands.map((d) => d.key).toSet();
+          expect(keys.length, 3);
+          await drain(tester, raster);
+          // Publication repaints the retained layer, not its demand or scheduler.
+          expect(raster.demands.length, 3);
+          expect(raster.entryCount, 3);
+
+          final previousHits = raster.hits;
+          await show(1);
+          expect(
+            raster.demands.length,
+            3,
+            reason: 'complete images need no new work',
+          );
+          await show(2);
+          // A sharper request alone must not replay the old image into the
+          // same retained layer. Its publication will trigger the actual paint.
+          expect(raster.hits, previousHits);
+          expect(raster.demands.length, 6);
+          expect(
+            raster.demands.skip(3).every((d) => d.scale == 2 && !d.settled),
+            true,
+          );
+          await drain(tester, raster);
+          expect(raster.demands.length, 6);
+          expect(keys.every((key) => raster.pixelScaleFor(key)! > 1), true);
+          expect(raster.hits, greaterThan(previousHits));
+
+          // Final exact density is accepted even if retained pixels need no repaint.
+          await show(2.1, settled: true);
+          expect(raster.demands.length, 9);
+          expect(raster.demands.skip(6).every((d) => d.settled), true);
+          await drain(tester, raster);
+          expect(raster.demands.length, 9);
+          expect(raster.unfinishedVisibleCount, 0);
+          expect(
+            keys.every((key) => raster.pixelScaleFor(key)! >= 2.1 / 1.01),
+            true,
+          );
+          expect(raster.failures, 0);
+        } finally {
+          await tester.pumpWidget(const SizedBox());
+          raster.dispose();
+          h.cache.dispose();
+          media.dispose();
+          await repo.close();
+        }
+      },
+    );
+  }
 }

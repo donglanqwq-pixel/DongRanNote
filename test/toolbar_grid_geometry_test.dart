@@ -1,8 +1,10 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -17,17 +19,8 @@ void main() {
       testWidgets(
         'actual highlights are smaller than hit cells and secondary pitch is fixed $width vertical=$vertical',
         (tester) async {
-          tester.view.physicalSize = Size(width, 844);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
-          await tester.runAsync(() async {
-            await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                  rootBundle.load(
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-                  ),
-                ))
-                .load();
-          });
+          tester.useView(Size(width, 844));
+          await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
           final boundary = GlobalKey();
           await tester.pumpWidget(
             MaterialApp(
@@ -141,21 +134,11 @@ void main() {
               : material('secondary-15').center.dx;
           expect(lastAfter, closeTo(rowEnd - extent / 2, .01));
           await tester.runAsync(() async {
-            final image =
-                await (boundary.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = (await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            ))!.buffer.asUint8List();
-            final file = File(
+            await saveTestFrame(
+              boundary,
               'artifacts/reports/verification/external-toolbar-right-20261116/shots/grid-highlight-$width-$vertical.jpg',
+              jpegQuality: 85,
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(
-              img.encodeJpg(img.decodePng(bytes)!, quality: 85),
-            );
-            image.dispose();
           });
           expect(tester.takeException(), isNull);
         },
@@ -166,9 +149,7 @@ void main() {
     testWidgets('blue cap and connected glass match ${brightness.name}', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(900, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(900, 700));
       final pen = GlobalKey(), boundary = GlobalKey();
       late StateSetter setVisibility;
       var visible = true;

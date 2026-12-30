@@ -59,7 +59,8 @@ class ToolbarPopoverSession {
   final WidgetBuilder builder;
   final VoidCallback onClose;
   final _result = Completer<Object?>();
-  final _closeListeners = <VoidCallback>{};
+  VoidCallback? _finishEdit;
+  bool get editing => _finishEdit != null;
   final _backGuards = <bool Function()>{};
   Future<Object?> get result => _result.future;
   Object? _value;
@@ -79,19 +80,19 @@ class ToolbarPopoverSession {
   }
 
   /// Commit a live edit before a newly pressed control can mutate the canvas.
-  VoidCallback listenToClose(VoidCallback listener) {
-    if (!_closing) _closeListeners.add(listener);
-    return () => _closeListeners.remove(listener);
+  VoidCallback bindLiveEdit(VoidCallback finish) {
+    if (!_closing) _finishEdit = finish;
+    return () {
+      if (_finishEdit == finish) _finishEdit = null;
+    };
   }
 
   void close([Object? value]) {
     if (_closing) return;
     _closing = true;
     _value = value;
-    for (final listener in List<VoidCallback>.of(_closeListeners)) {
-      listener();
-    }
-    _closeListeners.clear();
+    _finishEdit?.call();
+    _finishEdit = null;
     onClose();
     if (!_mounted) _complete();
   }

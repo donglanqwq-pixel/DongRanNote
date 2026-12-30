@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
@@ -30,9 +32,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(800, 700);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(800, 700));
       final canvas = canvas_fixture.Harness(
         repo,
         notebook: Notebook(
@@ -92,7 +92,7 @@ void main() {
           ink = next;
           generations = nextGenerations;
         }
-        final demands = <int>{};
+        final scales = <double>{};
         for (var i = 0; i <= 24; i++) {
           canvas.viewport.setTransform(
             scale: 1 + i / 12,
@@ -100,15 +100,16 @@ void main() {
             translation: Offset(-i.toDouble(), -i * .5),
           );
           await tester.pump(const Duration(milliseconds: 16));
-          demands.add(
-            tester
-                .widget<RetainedPaperPaint>(find.byType(RetainedPaperPaint))
-                .painter
-                .pdfPixels,
+          final paper = tester.widget<RetainedPaperPaint>(
+            find.byType(RetainedPaperPaint),
           );
+          scales.add(paper.pixelScale);
+          // Dotted paper is vector content: only the ink density follows zoom.
+          expect(paper.painter.pdfPixels, 1600);
           expect(picture(), same(initial));
         }
-        expect(demands.length, greaterThan(1));
+        expect(scales.length, 25);
+        expect(scales.last / scales.first, closeTo(3, 1e-6));
         expect(canvas.editor.notebook.pages.single.objects.length, 100);
         expect(tester.takeException(), isNull);
       } finally {

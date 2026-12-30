@@ -4,7 +4,6 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart';
 
@@ -18,6 +17,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../core/serial_queue.dart';
 import '../core/editor_controller.dart';
 import '../core/geometry.dart' show unionBounds;
 import '../core/reusable_content.dart';
@@ -30,7 +30,7 @@ import '../data/library_repository.dart';
 import '../data/media_service.dart';
 import '../data/note_search.dart';
 import '../data/notebook_editor_guard.dart';
-import '../data/image_import.dart';
+import 'paper_import.dart';
 import '../platform/native_files.dart';
 import '../platform/external_drop.dart';
 import '../platform/browser_note_drag.dart' show DragFileOffer;
@@ -240,8 +240,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   ({String? folder, String mode, int restoreEpoch})? _dropDestination;
   StreamSubscription<IncomingFile>? _incomingSubscription;
   StreamSubscription<String>? _incomingErrors;
-  Future<void> _incomingQueue = Future<void>.value();
-  int _incomingPending = 0;
+  final _incoming = SerialQueue();
   late final void Function() _removeCloseGuard;
   LibraryRepository get repo => widget.repository;
   bool get _emptyNotebookLibrary =>
@@ -313,13 +312,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
     _removeCloseGuard = appCloseGuards.add(() async {
       if (busy) throw StateError('正在处理文件，请等待完成后再关闭。');
-      await _incomingQueue;
-    }, hasPendingChanges: () => busy || _incomingPending > 0);
+      await _incoming.settled;
+    }, hasPendingChanges: () => busy || _incoming.busy);
     _incomingSubscription = nativeFiles.incoming.listen((file) {
-      _incomingPending++;
-      _incomingQueue = _incomingQueue
-          .then((_) => _importIncoming(file))
-          .whenComplete(() => _incomingPending--);
+      unawaited(_incoming.run(() => _importIncoming(file)));
     });
     _incomingErrors = nativeFiles.errors.listen((message) {
       if (mounted && !_disposing) showNotice(context, message);
@@ -396,30 +392,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
             );
             continue;
           }
-          final List<NotePage> pages;
-          var chapters = <NoteChapter>[];
-          String? outlineWarning;
+          final PaperImportResult paper;
           if (item.document) {
-            final imported = await media.importDroppedPaper(
-              item.bytes!,
-              item.name!,
-            );
-            pages = imported.pages;
-            chapters = imported.chapters;
-            outlineWarning = imported.outlineWarning;
+            paper = await media.importDroppedPaper(item.bytes!, item.name!);
           } else if (item.bytes case final bytes?) {
             final image = await media.importImage(bytes, item.name!);
-            pages = [
-              NotePage(
-                id: newId('page'),
-                width: image.width,
-                height: image.height,
-                background: PageBackground(
-                  kind: BackgroundKind.image,
-                  assetId: image.assetId,
-                ),
-              ),
-            ];
+            paper = PaperImportResult(pages: [imagePage(image)]);
           } else {
             final savedStyle = repo.settings['defaultPaperStyle'];
             final style = savedStyle is Map
@@ -430,38 +408,36 @@ class _LibraryScreenState extends State<LibraryScreen> {
               48.0,
               math.min(page.width, page.height) / 8,
             );
-            pages = [
-              page.copyWith(
-                objects: [
-                  NoteObject(
-                    id: newId('text'),
-                    type: ObjectType.text,
-                    text: item.text!,
-                    position: Offset(margin, margin),
-                    width: page.width - margin * 2,
-                    height: page.height - margin * 2,
-                  ),
-                ],
-              ),
-            ];
+            paper = PaperImportResult(
+              pages: [
+                page.copyWith(
+                  objects: [
+                    NoteObject(
+                      id: newId('text'),
+                      type: ObjectType.text,
+                      text: item.text!,
+                      position: Offset(margin, margin),
+                      width: page.width - margin * 2,
+                      height: page.height - margin * 2,
+                    ),
+                  ],
+                ),
+              ],
+            );
           }
           if (!mounted || destination.restoreEpoch != repo.restoreEpoch) {
             return null;
           }
-          final note = Notebook(
-            id: newId('note'),
-            title: item.name?.replaceFirst(RegExp(r'\.[^.]+$'), '') ?? '拖入文字',
-            folderId: destination.folder,
-            pages: pages,
-            chapters: chapters,
+          notes.add(
+            await _savePaper(
+              paper,
+              item.name ?? '拖入文字',
+              destination.folder,
+              destination.restoreEpoch,
+            ),
           );
-          await repo.saveNotebook(
-            note,
-            expectedRestoreEpoch: destination.restoreEpoch,
-          );
-          notes.add(note);
-          if (mounted && outlineWarning != null) {
-            warnings.add('${item.name}：$outlineWarning');
+          if (paper.outlineWarning case final warning?) {
+            warnings.add('${item.name}：$warning');
           }
         } catch (error) {
           firstError ??= error;
@@ -496,8 +472,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
         final prepared = await repo.prepareBackup(file.bytes);
         final info = prepared.summary;
         if (!mounted) return;
+        // The library owns shell imports even when the editor covers it.
+        // Show the confirmation on the active route without leaving the note.
+        final editor = _editorRoute;
         if (await confirmAction(
-          context,
+          editor?.isCurrent == true
+              ? editor?.subtreeContext ?? context
+              : context,
           '合并传入的完整备份？',
           '已校验 ${info.noteCount} 份内容、${info.pageCount} 页。当前内容将保留；可在设置中使用替换恢复。',
         )) {
@@ -514,53 +495,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
           if (name.endsWith('.dlnote')) {
             return repo.importNative(file.bytes, folderId: folderId);
           }
-          List<NotePage> pages;
-          var chapters = <NoteChapter>[];
-          String? outlineWarning;
-          if (name.endsWith('.pdf') ||
-              name.endsWith('.md') ||
-              name.endsWith('.markdown')) {
-            final imported = await media.importDroppedPaper(
-              file.bytes,
-              file.name,
-            );
-            pages = imported.pages;
-            chapters = imported.chapters;
-            outlineWarning = imported.outlineWarning;
-          } else {
-            if (!mounted) return null;
-            final crop = await showCropDialog(context, file.bytes);
-            if (crop == null) return null;
-            final object = await media.importImage(
-              file.bytes,
-              file.name,
-              crop: crop,
-            );
-            pages = [
-              NotePage(
-                id: newId('page'),
-                width: object.width,
-                height: object.height,
-                background: PageBackground(
-                  kind: BackgroundKind.image,
-                  assetId: object.assetId,
-                  crop: crop,
-                ),
-              ),
-            ];
-          }
-          final note = Notebook(
-            id: newId('note'),
-            title: file.name.replaceFirst(RegExp(r'\.[^.]+$'), ''),
-            folderId: folderId,
-            pages: pages,
-            chapters: chapters,
-          );
-          await repo.saveNotebook(note);
-          if (mounted && outlineWarning != null) {
-            showNotice(context, '${file.name}：$outlineWarning');
-          }
-          return note;
+          return _importPaper([
+            file,
+          ], images: ExternalDropPayload.documentExtension(name) == null);
         },
       );
     });
@@ -681,15 +618,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
           (page.background.kind.isDocument &&
               page.background.assetId != null)) {
         openingMedia = MediaService(repo, reuseSourcePdf: true);
+        if (page.background.kind == BackgroundKind.markdown) {
+          openingMedia.markdown.reuseSource(media.markdown, page.background);
+        }
         try {
           await openingMedia
               .preparePage(
                 page,
-                pixels: pdfDisplayPixels(
-                  pageSize: page.size,
-                  crop: page.background.crop,
-                  scale: scale,
-                  devicePixelRatio: 1,
+                pixels: math.min(
+                  pdfPreviewLimit,
+                  pdfDisplayPixels(
+                    pageSize: page.size,
+                    crop: page.background.crop,
+                    scale: scale,
+                    devicePixelRatio: 1,
+                  ),
                 ),
                 imageDemandsByAsset: images,
               )
@@ -849,92 +792,63 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> import(String type) async {
     if (busy || _currentEditorOpen) return;
-    final selection = await guarded(
-      context,
-      () => FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: type == 'pdf'
-            ? ['pdf']
-            : type == 'native'
-            ? ['dlnote']
-            : ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
-        allowMultiple: true,
-        withData: true,
-      ),
-    );
-    if (selection == null || !mounted || busy || _currentEditorOpen) return;
+    final files = await guarded(context, () => pickNoteFiles(type));
+    if (files == null ||
+        files.isEmpty ||
+        !mounted ||
+        busy ||
+        _currentEditorOpen) {
+      return;
+    }
     await _runFileImport(foreground: true, () async {
-      Notebook note;
-      final files = selection.files;
-      for (final file in files) {
-        if (file.bytes == null) throw const FormatException('无法读取所选文件');
-      }
-      if (files.isEmpty) return null;
-      if (type == 'native') {
-        final notes = await repo.importNativeBatch(
-          files.map((file) => file.bytes!).toList(),
-          folderId: folderId,
-        );
-        if (notes.length != 1) {
-          if (mounted) showNotice(context, '已导入 ${notes.length} 本笔记。');
-          return null;
-        }
-        note = notes.single;
-      } else {
-        final pages = <NotePage>[];
-        final chapters = <NoteChapter>[];
-        final outlineWarnings = <String>[];
-        for (final file in selection.files) {
-          final bytes = file.bytes;
-          if (bytes == null) throw const FormatException('无法读取所选文件');
-          if (type == 'pdf') {
-            final imported = await media.importPdfDocument(bytes, file.name);
-            pages.addAll(imported.pages);
-            chapters.addAll(imported.chapters);
-            if (imported.outlineWarning case final warning?) {
-              outlineWarnings.add('${file.name}：$warning');
-            }
-          } else {
-            if (!mounted) return null;
-            final prepared = await prepareImageImport(bytes, file.name);
-            if (!mounted) return null;
-            final crop = await showCropDialog(context, prepared.bytes);
-            if (crop == null) continue;
-            final object = await media.importImage(
-              prepared.bytes,
-              prepared.filename,
-              crop: crop,
-            );
-            pages.add(
-              NotePage(
-                id: newId('page'),
-                width: object.width,
-                height: object.height,
-                background: PageBackground(
-                  kind: BackgroundKind.image,
-                  assetId: object.assetId,
-                  crop: crop,
-                ),
-              ),
-            );
-          }
-        }
-        if (pages.isEmpty) return null;
-        final filename = selection.files.first.name;
-        note = Notebook(
-          id: newId('note'),
-          title: filename.replaceFirst(RegExp(r'\.[^.]+$'), ''),
-          folderId: folderId,
-          pages: pages,
-          chapters: chapters,
-        );
-        await repo.saveNotebook(note);
-        if (mounted && outlineWarnings.isNotEmpty) {
-          showNotice(context, outlineWarnings.join('\n'));
-        }
-      }
-      return note;
+      if (type != 'native') return _importPaper(files, images: type == 'image');
+      final notes = await repo.importNativeBatch(
+        files.map((file) => file.bytes).toList(),
+        folderId: folderId,
+      );
+      if (notes.length == 1) return notes.single;
+      if (mounted) showNotice(context, '已导入 ${notes.length} 本笔记。');
+      return null;
     });
+  }
+
+  Future<Notebook?> _importPaper(
+    List<IncomingFile> files, {
+    required bool images,
+  }) async {
+    final epoch = repo.restoreEpoch;
+    final folder = folderId;
+    bool valid() => mounted && !_disposing && repo.restoreEpoch == epoch;
+    final paper = await importPaperFiles(
+      media,
+      files,
+      images: images,
+      valid: valid,
+      crop: (bytes) => showCropDialog(context, bytes),
+    );
+    if (paper == null || !valid()) return null;
+    final note = await _savePaper(paper, files.first.name, folder, epoch);
+    if (mounted && paper.outlineWarning != null) {
+      showNotice(context, paper.outlineWarning!);
+    }
+    return note;
+  }
+
+  Future<Notebook> _savePaper(
+    PaperImportResult paper,
+    String filename,
+    String? folder,
+    int epoch,
+  ) async {
+    final note = Notebook(
+      id: newId('note'),
+      title: filename.replaceFirst(RegExp(r'\.[^.]+$'), ''),
+      folderId: folder,
+      pages: paper.pages,
+      chapters: paper.chapters,
+    );
+    await repo.saveNotebook(note, expectedRestoreEpoch: epoch);
+    return note;
   }
 
   Future<void> _runFileImport(
@@ -1680,29 +1594,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                       onSelected: import,
                                       icon: const Icon(LucideIcons.download),
                                       itemBuilder: (menuContext) => [
-                                        PopupMenuItem(
-                                          value: 'pdf',
-                                          child: noteMenuRow(
-                                            menuContext,
-                                            LucideIcons.fileText,
-                                            '导入 PDF',
-                                          ),
+                                        menuContext.menuAction(
+                                          'pdf',
+                                          LucideIcons.fileText,
+                                          '导入 PDF',
                                         ),
-                                        PopupMenuItem(
-                                          value: 'image',
-                                          child: noteMenuRow(
-                                            menuContext,
-                                            LucideIcons.imagePlus,
-                                            '导入图片',
-                                          ),
+                                        menuContext.menuAction(
+                                          'image',
+                                          LucideIcons.imagePlus,
+                                          '导入图片',
                                         ),
-                                        PopupMenuItem(
-                                          value: 'native',
-                                          child: noteMenuRow(
-                                            menuContext,
-                                            LucideIcons.notebookPen,
-                                            '导入原生笔记',
-                                          ),
+                                        menuContext.menuAction(
+                                          'native',
+                                          LucideIcons.notebookPen,
+                                          '导入原生笔记',
                                         ),
                                       ],
                                     ),
@@ -2743,7 +2648,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       key: const ValueKey('library-send-devices'),
                       selected: _devicesOpen,
                       icon: const Icon(LucideIcons.send, size: 21),
-                      title: '发送到设备',
+                      title: '同步与发送',
                       onTap: _openDevices,
                     ),
                   );
@@ -2917,6 +2822,38 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
+  // Resolve commands only when the user opens this item. Browsing the
+  // library should not build a menu tree for every visible row or thumbnail.
+  List<PopupMenuEntry<String>> _itemMenu([NotebookCatalogEntry? note]) {
+    final action = context.menuAction;
+    if (mode == 'trash') {
+      return [
+        action(
+          'restore',
+          LucideIcons.rotateCcw,
+          note == null ? '恢复文件夹及内容' : '恢复',
+        ),
+        action('purge', LucideIcons.trash2, '删除', destructive: true),
+      ];
+    }
+    return [
+      if (note != null && NoteWindows.of(context) != null)
+        action('newWindow', LucideIcons.externalLink, '在新窗口打开'),
+      action('rename', LucideIcons.penLine, '重命名'),
+      if (note != null) action('copy', LucideIcons.copyPlus, '复制'),
+      action('move', LucideIcons.folderInput, '移动'),
+      if (note != null) ...[
+        action('favorite', LucideIcons.star, note.favorite ? '取消收藏' : '收藏'),
+        action('pin', LucideIcons.pin, note.pinned ? '取消置顶' : '置顶'),
+        action('exportDocument', LucideIcons.share2, '导出 PDF / 图片'),
+        action('export', LucideIcons.download, '导出可编辑笔记'),
+        if (repo.supportsAutomaticSnapshots)
+          action('snapshots', LucideIcons.history, '快照'),
+      ],
+      action('delete', LucideIcons.trash2, '删除', destructive: true),
+    ];
+  }
+
   Widget _noteActions(
     NotebookCatalogEntry n,
     Widget Function(Widget menu, VoidCallback tap) builder, {
@@ -2924,6 +2861,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }) => _picking
       ? builder(const SizedBox.shrink(), () => _openNotebook(n.id, n.title))
       : _LibraryItemActions(
+          key: ValueKey('note-actions-${n.id}'),
           label: '笔记操作',
           onPreview: onPreview,
           canHold: !busy,
@@ -2936,87 +2874,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
             }
           },
           builder: builder,
-          entries: [
-            if (mode == 'trash') ...[
-              PopupMenuItem(
-                value: 'restore',
-                child: noteMenuRow(context, LucideIcons.rotateCcw, '恢复'),
-              ),
-              PopupMenuItem(
-                value: 'purge',
-                textStyle: noteDestructiveTextStyle,
-                child: noteMenuRow(
-                  context,
-                  LucideIcons.trash2,
-                  '删除',
-                  destructive: true,
-                ),
-              ),
-            ],
-            if (mode != 'trash') ...[
-              if (NoteWindows.of(context) != null)
-                PopupMenuItem(
-                  value: 'newWindow',
-                  child: noteMenuRow(
-                    context,
-                    LucideIcons.externalLink,
-                    '在新窗口打开',
-                  ),
-                ),
-              PopupMenuItem(
-                value: 'rename',
-                child: noteMenuRow(context, LucideIcons.penLine, '重命名'),
-              ),
-              PopupMenuItem(
-                value: 'copy',
-                child: noteMenuRow(context, LucideIcons.copyPlus, '复制'),
-              ),
-              PopupMenuItem(
-                value: 'move',
-                child: noteMenuRow(context, LucideIcons.folderInput, '移动'),
-              ),
-              PopupMenuItem(
-                value: 'favorite',
-                child: noteMenuRow(
-                  context,
-                  LucideIcons.star,
-                  n.favorite ? '取消收藏' : '收藏',
-                ),
-              ),
-              PopupMenuItem(
-                value: 'pin',
-                child: noteMenuRow(
-                  context,
-                  LucideIcons.pin,
-                  n.pinned ? '取消置顶' : '置顶',
-                ),
-              ),
-              PopupMenuItem(
-                value: 'exportDocument',
-                child: noteMenuRow(context, LucideIcons.share2, '导出 PDF / 图片'),
-              ),
-              PopupMenuItem(
-                value: 'export',
-                child: noteMenuRow(context, LucideIcons.download, '导出可编辑笔记'),
-              ),
-              if (repo.supportsAutomaticSnapshots)
-                PopupMenuItem(
-                  value: 'snapshots',
-                  child: noteMenuRow(context, LucideIcons.history, '快照'),
-                ),
-              PopupMenuItem(
-                value: 'delete',
-                textStyle: noteDestructiveTextStyle,
-                child: noteMenuRow(
-                  context,
-                  LucideIcons.trash2,
-                  '删除',
-                  destructive: true,
-                ),
-              ),
-            ],
-          ],
+          itemBuilder: () => _itemMenu(n),
         );
+
   Widget _noteRow(NotebookCatalogEntry n) => _draggableNote(n, (
     previewKey,
     paintReady,
@@ -3106,6 +2966,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           iconOnly: true,
           revision: folder,
           builder: (key, ready) => _LibraryItemActions(
+            key: ValueKey('folder-actions-${folder.id}'),
             label: '文件夹操作',
             onPreview: onPreview,
             canHold: !busy,
@@ -3126,48 +2987,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 child: icon,
               ),
             ),
-            entries: [
-              if (mode == 'trash') ...[
-                PopupMenuItem(
-                  value: 'restore',
-                  child: noteMenuRow(
-                    context,
-                    LucideIcons.rotateCcw,
-                    '恢复文件夹及内容',
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 'purge',
-                  textStyle: noteDestructiveTextStyle,
-                  child: noteMenuRow(
-                    context,
-                    LucideIcons.trash2,
-                    '删除',
-                    destructive: true,
-                  ),
-                ),
-              ],
-              if (mode != 'trash') ...[
-                PopupMenuItem(
-                  value: 'rename',
-                  child: noteMenuRow(context, LucideIcons.penLine, '重命名'),
-                ),
-                PopupMenuItem(
-                  value: 'move',
-                  child: noteMenuRow(context, LucideIcons.folderInput, '移动'),
-                ),
-                PopupMenuItem(
-                  value: 'delete',
-                  textStyle: noteDestructiveTextStyle,
-                  child: noteMenuRow(
-                    context,
-                    LucideIcons.trash2,
-                    '删除',
-                    destructive: true,
-                  ),
-                ),
-              ],
-            ],
+            itemBuilder: _itemMenu,
           ),
         );
 
@@ -3874,10 +3694,11 @@ class _LibraryEditorRoute extends MaterialPageRoute<void> {
 /// hover or focus; a stationary touch hold opens either menu on release.
 class _LibraryItemActions extends StatefulWidget {
   const _LibraryItemActions({
+    super.key,
     required this.label,
     required this.onPreview,
     required this.canHold,
-    required this.entries,
+    required this.itemBuilder,
     required this.builder,
     required this.onTap,
     required this.onSelected,
@@ -3885,7 +3706,7 @@ class _LibraryItemActions extends StatefulWidget {
 
   final String label;
   final bool onPreview, canHold;
-  final List<PopupMenuEntry<String>> entries;
+  final List<PopupMenuEntry<String>> Function() itemBuilder;
   final Widget Function(Widget menu, VoidCallback tap) builder;
   final VoidCallback onTap;
   final ValueChanged<String> onSelected;
@@ -3952,23 +3773,15 @@ class _LibraryItemActionsState extends State<_LibraryItemActions> {
     if (card == null) return;
     setState(() => _opening = true);
     try {
+      final entries = widget.itemBuilder();
       final index = await card.openMenu<String>(
-        entries: widget.entries,
+        entries: entries,
         label: widget.label,
         preferBelow: fromListButton,
       );
-      if (!mounted ||
-          index == null ||
-          index < 0 ||
-          index >= widget.entries.length) {
-        return;
-      }
-      final entry = widget.entries[index];
-      if (entry is PopupMenuItem<String> &&
-          entry.enabled &&
-          entry.value != null) {
-        entry.onTap?.call();
-        widget.onSelected(entry.value!);
+      if (!mounted) return;
+      if (selectedMenuItem(entries, index)?.value case final value?) {
+        widget.onSelected(value);
       }
     } finally {
       if (mounted) setState(() => _opening = false);
@@ -4328,7 +4141,7 @@ class _ThumbnailRasters {
   static final _pending = <_ThumbnailKey, _ThumbnailJob>{};
   static int _bytes = 0;
   // Serial rendering bounds transient source decode and PNG encoding memory.
-  static Future<void>? _queue;
+  static final _renders = SerialQueue();
 
   static Uint8List? cached(_ThumbnailKey key) {
     final pixels = _pixels.remove(key);
@@ -4351,8 +4164,8 @@ class _ThumbnailRasters {
     }
     final job = _ThumbnailJob()..consumers.add(stillNeeded);
     _pending[key] = job;
-    job.result = (_queue ?? Future<void>.value())
-        .then((_) async {
+    job.result = _renders
+        .run<Uint8List?>(() async {
           final epoch = key.$2;
           bool needed() =>
               repository.restoreEpoch == epoch &&
@@ -4407,15 +4220,7 @@ class _ThumbnailRasters {
             media.dispose();
           }
         })
-        .whenComplete(() {
-          _pending.remove(key);
-          if (_pending.isEmpty) _queue = null;
-        });
-    // A failed thumbnail must neither poison the queue nor cache the failure.
-    _queue = job.result.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
+        .whenComplete(() => _pending.remove(key));
     return job.result;
   }
 }

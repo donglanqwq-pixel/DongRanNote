@@ -1,11 +1,8 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -17,6 +14,8 @@ import 'package:lightweight_notes/ui/note_windows.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/card_menu.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
 import 'support/editor_navigation.dart';
@@ -31,26 +30,12 @@ Future<void> capture(
   String directory = output,
 }) async {
   await tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final bytes = (await image.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      ))!;
-      final raster = img.Image.fromBytes(
-        width: image.width,
-        height: image.height,
-        bytes: bytes.buffer,
-        numChannels: 4,
-        order: img.ChannelOrder.rgba,
-      );
-      await Directory(directory).create(recursive: true);
-      await File('$directory/$name.jpg')
-          .writeAsBytes(img.encodeJpg(raster, quality: 88));
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      key,
+      '$directory/$name.jpg',
+      jpegQuality: 88,
+      rawRgba: true,
+    );
   });
 }
 
@@ -80,22 +65,11 @@ void main() {
     testWidgets(
       'list ellipsis opens below, not row context menu $size $brightness',
       (tester) async {
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                loadFontFixture(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        tester.useView(
+          size,
+          padding: const FakeViewPadding(top: 24, bottom: 20),
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final folder = await repo.createFolder('课堂资料');
         final note = await repo.createNotebook('课堂笔记');
@@ -335,20 +309,8 @@ void main() {
     testWidgets('whole grid card menus have no overflow button $name', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        for (final font in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-        }.entries) {
-          await (FontLoader(
-            font.key,
-          )..addFont(loadFontFixture(font.value))).load();
-        }
-      });
+      tester.useView(size);
+      await tester.runAsync(loadTestFonts);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final folder = await repo.createFolder('课堂资料');
       final note = await repo.createNotebook('课堂笔记');

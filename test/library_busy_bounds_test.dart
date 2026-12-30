@@ -12,6 +12,7 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_busy_overlay.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 class _GatedStore extends MemoryKeyValueStore {
@@ -28,15 +29,7 @@ class _GatedStore extends MemoryKeyValueStore {
 
 void main() {
   setUpAll(() async {
-    for (final entry in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(loadFontFixture(entry.value))).load();
-    }
+    await loadTestFonts();
   });
   for (final (size, brightness, scale) in [
     (const Size(1373, 954), Brightness.dark, 1.0),
@@ -47,9 +40,7 @@ void main() {
     testWidgets('delete overlay covers content safe edges $size $brightness', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(size);
       final raw = _GatedStore();
       final repo = await LibraryRepository.open(store: raw);
       final note = await repo.createNotebook('课堂笔记');

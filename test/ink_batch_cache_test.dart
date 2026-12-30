@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/core/ink.dart';
 import 'package:lightweight_notes/core/ink_batch_cache.dart';
 import 'package:lightweight_notes/core/models.dart';
+import 'package:lightweight_notes/core/paper_appearance.dart';
 import 'package:lightweight_notes/ui/note_painter.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
@@ -139,6 +140,63 @@ void main() {
       media.dispose();
     },
   );
+  test('paper appearance invalidates only its own admitted page', () async {
+    final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
+    final media = MediaService(repo);
+    final cache = InkRenderCache();
+    addTearDown(cache.dispose);
+    addTearDown(media.dispose);
+    addTearDown(repo.close);
+    final a = NotePage(id: 'a', objects: [stroke(1)]);
+    // Page-local membership must also tolerate the same object ID on two pages.
+    final b = NotePage(id: 'b', objects: [stroke(1)]);
+    void prepare(NotePage page, {bool dark = false}) => NotePainter(
+      page: page,
+      media: media,
+      inkCache: cache,
+      appearance: PaperRenderOptions(
+        theme: dark ? PaperTheme.dark : PaperTheme.light,
+      ),
+    ).prepareInkCache();
+
+    prepare(a);
+    prepare(b);
+    expect(cache.batches.recordings, 2);
+    prepare(a, dark: true);
+    expect(cache.batches.recordings, 3);
+    expect(cache.batches.containsObject('b', 's1'), isTrue);
+    expect(cache.batches.hasStrokePicture('b', 's1'), isTrue);
+    prepare(b);
+    expect(cache.batches.recordings, 3);
+    expect(cache.batches.hits, 1);
+    expect(cache.batches.entryCount, 2);
+    cache.batches.clearPage('a');
+    expect(cache.batches.containsObject('a', 's1'), isFalse);
+    expect(cache.batches.hasStrokePicture('a', 's1'), isFalse);
+    expect(cache.batches.entryCount, 1);
+    expect(cache.batches.strokePictureCount, 1);
+    expect(cache.batches.sampleCount, b.objects.first.points.length);
+    expect(cache.batches.strokeSampleCount, b.objects.first.points.length);
+  });
+  test('page plans keep no ownership for cold overflow or removed pages', () {
+    final cache = InkBatchCache(chunkSize: 1, maxChunks: 1, maxSamples: 3);
+    addTearDown(cache.dispose);
+    final objects = List.generate(3, (i) => stroke(i, points: 3));
+    cache.prepare('a', objects, draw);
+    expect(cache.containsObject('a', 's0'), isTrue);
+    expect(cache.containsObject('a', 's1'), isFalse);
+    expect(cache.hasStrokePicture('a', 's1'), isFalse);
+    cache.prepare('b', objects, draw);
+    expect(cache.containsObject('b', 's0'), isFalse);
+    cache.retainPages({'b'});
+    expect(cache.entryCount, 0);
+    expect(cache.sampleCount, 0);
+    expect(cache.strokePictureCount, 0);
+    expect(cache.strokeSampleCount, 0);
+    cache.prepare('b', objects, draw);
+    expect(cache.containsObject('b', 's0'), isTrue);
+    expect(cache.containsObject('a', 's0'), isFalse);
+  });
   test('1000 strokes reuse chunks; append only records tail', () {
     final cache = InkBatchCache();
     final objects = List.generate(1000, (i) => stroke(i));

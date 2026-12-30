@@ -100,10 +100,14 @@ void main() {
     expect(actions.last.tool, InputTool.pen);
     expect(actions.last.samples.first.position, const Offset(5, 10));
     expect(actions.last.samples.last.position, const Offset(10, 20));
+    final committed = actions.last.samples;
+    expect(committed.clear, throwsUnsupportedError);
     input.handleDown(p(2, 20, 40, 30));
     input.handleMove(p(2, 35, 40, 40));
     input.handleUp(p(2, 35, 40, 50));
     expect(actions.last.tool, InputTool.eraser);
+    expect(committed.map((p) => p.timeStamp.inMilliseconds), [0, 10, 20]);
+    expect(committed.every((p) => p.pointer == 1), isTrue);
   });
   test('collapsed and crossed navigation preserves scale and rotation', () {
     input.handleDown(p(1, 100, 100, 0));
@@ -574,6 +578,28 @@ void main() {
     expect(t.tool, InputTool.pen);
     await tester.pump(const Duration(seconds: 10));
     expect(t.tool, InputTool.pen);
+  });
+
+  testWidgets('a late terminal cannot restore the tool under another pane', (
+    tester,
+  ) async {
+    final view = ViewportController();
+    final peer = InteractionCoordinator(
+      viewport: view,
+      onAction: (_) {},
+      temporaryEraser: input.temporaryEraser,
+    );
+    addTearDown(view.dispose);
+    addTearDown(peer.dispose);
+    input.pencilDoubleTap();
+    input.handleDown(p(1, 10, 10, 0, device: InputDevice.stylus));
+    peer.handleDown(p(2, 20, 10, 10, device: InputDevice.stylus));
+    input.handleUp(p(1, 10, 10, 20, device: InputDevice.stylus));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(peer.pencilTool, InputTool.eraser);
+    peer.handleUp(p(2, 20, 10, 600, device: InputDevice.stylus));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(input.pencilTool, InputTool.pen);
   });
 
   testWidgets('shared views continue erasing within the same lift buffer', (

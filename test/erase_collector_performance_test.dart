@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -87,10 +88,7 @@ void main() {
   testWidgets(
     'delete last sample and undo restores content; rapid input coalesces saves',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1200, 1000));
       final store = CountingStore();
       final repo = await LibraryRepository.open(store: store);
       await tester.pumpWidget(
@@ -140,10 +138,7 @@ void main() {
   testWidgets('rejected input preserves last-row deletion undo identity', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1200, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1200, 1000));
     final store = MemoryKeyValueStore();
     await store.commit({
       eraseTestStoreKey: EraseTestBook(rows: [fixture()]).bytes(),
@@ -202,10 +197,7 @@ void main() {
   testWidgets(
     'large 14-row book retains rapid alternating strokes while saving',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1200, 1000));
       final rows = [
         for (var row = 0; row < 14; row++)
           EraseTestRow()..addOriginal([

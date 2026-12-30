@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/scribble.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'package:lightweight_notes/ui/settings_screen.dart' as settings;
 import 'package:lightweight_notes/ui/setting_choice.dart';
 
 void main() {

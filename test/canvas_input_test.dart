@@ -25,6 +25,7 @@ import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/retained_paper_paint.dart';
 import 'package:lightweight_notes/ui/scribble_fade.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/retained_punctuation.dart';
 import 'support/clipped_loop.dart';
@@ -3261,10 +3262,7 @@ void main() {
         'locked44 tapped image yields to foreground lasso and first stylus ink $variant',
         (tester) async {
           final size = narrow ? const Size(360, 640) : const Size(900, 700);
-          tester.view.physicalSize = size;
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.resetPhysicalSize);
-          addTearDown(tester.view.resetDevicePixelRatio);
+          tester.useView(size);
           final prepared = (await tester.runAsync(() async {
             await (FontLoader('Locked44NotoSansSC')..addFont(
                   loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),

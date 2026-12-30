@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
-import 'package:lightweight_notes/platform/live_paint_layer.dart';
 
 import 'canvas_pencil_history_test.dart' as fixture;
 import 'retained_paper_paint_test.dart' show strokes;
@@ -34,12 +33,7 @@ void main() {
       ),
     );
     Object? picture() {
-      final painter = find
-          .descendant(
-            of: find.byType(LivePaintLayer),
-            matching: find.byType(CustomPaint),
-          )
-          .first;
+      final painter = find.byKey(const ValueKey('live-ink-overlay'));
       final boundary = find
           .ancestor(of: painter, matching: find.byType(RepaintBoundary))
           .first;
@@ -93,12 +87,7 @@ void main() {
       ),
     );
     RenderRepaintBoundary boundary() {
-      final painter = find
-          .descendant(
-            of: find.byType(LivePaintLayer),
-            matching: find.byType(CustomPaint),
-          )
-          .first;
+      final painter = find.byKey(const ValueKey('live-ink-overlay'));
       return tester.renderObject<RenderRepaintBoundary>(
         find
             .ancestor(of: painter, matching: find.byType(RepaintBoundary))
@@ -144,12 +133,7 @@ void main() {
       final selectedPainter =
           tester
                   .widget<CustomPaint>(
-                    find
-                        .descendant(
-                          of: find.byType(LivePaintLayer),
-                          matching: find.byType(CustomPaint),
-                        )
-                        .first,
+                    find.byKey(const ValueKey('live-ink-overlay')),
                   )
                   .painter
               as dynamic;

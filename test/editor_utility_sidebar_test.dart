@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -8,10 +10,7 @@ void main() {
   testWidgets(
     'document utilities use a compact sidebar without dropping actions',
     (tester) async {
-      tester.view.physicalSize = const Size(1100, 850);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1100, 850));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('侧栏测试');
       await tester.pumpWidget(
@@ -47,7 +46,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.getSize(panel).width, equals(340));
       expect(tester.getRect(panel).bottom, lessThanOrEqualTo(838));
-      for (final label in ['重命名笔记', '搜索文字 / PDF', '导出可编辑笔记', '页面导航', '设置']) {
+      // The title itself and the explicit rename action are both interactive.
+      expect(
+        find.descendant(of: panel, matching: find.byTooltip('重命名笔记')),
+        findsNWidgets(2),
+      );
+      for (final label in ['搜索文字 / PDF', '导出可编辑笔记', '页面导航', '设置']) {
         expect(
           find.descendant(of: panel, matching: find.byTooltip(label)),
           findsOneWidget,

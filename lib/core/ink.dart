@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'convex_hull.dart';
 import 'geometry.dart';
 import 'models.dart';
 import 'ink_smoothing.dart';
@@ -39,34 +40,6 @@ NoteObject createInkStroke(
     inkVersion: brush.inkVersion,
     smoothing: brush.smoothing,
   );
-}
-
-/// Lightweight causal filter. Every call touches only the newly arrived sample.
-class InkSampler {
-  InkSampler({this.smoothing = 0.18, this.minDistance = 0.12});
-  final double smoothing, minDistance;
-  final List<InkPoint> _points = [];
-  List<InkPoint> get points => List.unmodifiable(_points);
-  void clear() => _points.clear();
-  bool add(InkPoint point) {
-    if (!point.x.isFinite || !point.y.isFinite || !point.time.isFinite) {
-      return false;
-    }
-    if (_points.isNotEmpty) {
-      final last = _points.last;
-      if ((point.offset - last.offset).distance < minDistance &&
-          (point.pressure - last.pressure).abs() < 0.03) {
-        return false;
-      }
-      point = point.copyWith(
-        x: point.x * (1 - smoothing) + last.x * smoothing,
-        y: point.y * (1 - smoothing) + last.y * smoothing,
-        time: math.max(point.time, last.time),
-      );
-    }
-    _points.add(point);
-    return true;
-  }
 }
 
 void _addNib(Path path, InkPoint point, double width, BrushPreset preset) {
@@ -124,28 +97,6 @@ Offset inkNibSupport(
       crossAxis * (minor * minor * n2 / denominator);
 }
 
-/// Low-level polyline edge; smooth input uses [InkOutlineBuilder] so only the
-/// newly settled quadratic segment and the provisional tail are rebuilt.
-void appendInkOutline(
-  Path path,
-  InkPoint point,
-  InkPoint? previous,
-  InkPoint? beforePrevious,
-  BrushPreset preset,
-) {
-  _appendDisplayEdge(
-    path,
-    InkDisplaySample(point, inkPointWidth(point, previous, preset)),
-    previous == null
-        ? null
-        : InkDisplaySample(
-            previous,
-            inkPointWidth(previous, beforePrevious, preset),
-          ),
-    preset,
-  );
-}
-
 void _appendDisplayEdge(
   Path path,
   InkDisplaySample sample,
@@ -197,11 +148,11 @@ class InkOutlineBuilder {
                     ? brushWashLevels
                     : inkToneLevelsFor(brush))
                 .skip(brush.inkVersion >= 2 ? 0 : 1))
-          _InkTonePaths(level),
+          _InkLayer(level),
       ];
     }
   }
-  List<_InkTonePaths> _tones = [];
+  List<_InkLayer> _tones = [];
 
   /// Object-local material window. Spline state and the silhouette retain all
   /// samples; only density/material work outside the conservative edge is cut.
@@ -213,8 +164,9 @@ class InkOutlineBuilder {
   bool _captureDisplayEdges = false;
   final List<(InkDisplaySample, InkDisplaySample?)> _stableDisplayEdges = [],
       _tailDisplayEdges = [];
-  final List<_InkPaperWork> _stablePaperWork = [], _tailPaperWork = [];
+  final List<_InkPaperWork> _paperWork = [];
   Iterable<Path> get tonePaths sync* {
+    _finishTip();
     if (brush.inkVersion < 2 || !usesInkTones(brush)) yield path;
     for (final tone in _tones) {
       yield tone.path;
@@ -222,49 +174,43 @@ class InkOutlineBuilder {
   }
 
   void _append(
-    Path path,
     InkDisplaySample current,
-    InkDisplaySample? previous,
-    BrushPreset brush,
-  ) {
+    InkDisplaySample? previous, {
+    bool tip = false,
+  }) {
     if (_captureDisplayEdges) {
-      (identical(path, _stable) ? _stableDisplayEdges : _tailDisplayEdges).add((
-        current,
-        previous,
-      ));
+      (tip ? _tailDisplayEdges : _stableDisplayEdges).add((current, previous));
     }
     // Keep the complete clip silhouette: changing its native subpath set can
     // alter antialiased coverage even where the omitted edges are not visible.
-    _appendDisplayEdge(path, current, previous, brush);
-    _appendMaterial(path, current, previous, brush);
+    _appendDisplayEdge(
+      tip ? _outline.tail : _outline.stable,
+      current,
+      previous,
+      brush,
+    );
+    if (_tones.isNotEmpty) _appendMaterial(current, previous, tip: tip);
   }
 
   void _appendMaterial(
-    Path path,
     InkDisplaySample current,
-    InkDisplaySample? previous,
-    BrushPreset brush,
-  ) {
+    InkDisplaySample? previous, {
+    bool tip = false,
+  }) {
     if (usesPaperTooth(brush) && viewport != null) {
       final visible = viewport!;
       final prior = previous ?? current;
       final delta = current.point.offset - prior.point.offset;
       final radius = math.max(prior.width, current.width) / 2;
-      // Rectangular corners can extend beyond the major half-width when
-      // rotated. Elliptical nibs remain inside the radius disk at any angle.
-      var margin =
-          radius * (usesRectangularInkNib(brush) ? math.sqrt(10) / 3 : 1);
-      if (usesPaperTooth(brush)) {
-        // Same full-edge coarsening as inkPaperGrains. Density cuts only
-        // shorten/narrow this edge, so this cell also bounds their grain halo.
-        final baseCell = math.min(.9, brush.width * .36).clamp(.12, .9);
-        final length = math.max(delta.dx.abs(), delta.dy.abs());
-        final cell = math.max(
-          baseCell,
-          math.max((length + radius * 2) / 252, radius * 2 / 90),
-        );
-        margin += cell * 3;
-      }
+      // Only pencil uses paper tooth. Match the grain generator's maximum
+      // cell radius before rejecting an entire density edge.
+      final baseCell = math.min(.9, brush.width * .36).clamp(.12, .9);
+      final length = math.max(delta.dx.abs(), delta.dy.abs());
+      final cell = math.max(
+        baseCell,
+        math.max((length + radius * 2) / 252, radius * 2 / 90),
+      );
+      final margin = radius + cell * 3;
       if (!Rect.fromPoints(
         prior.point.offset,
         current.point.offset,
@@ -279,7 +225,7 @@ class InkOutlineBuilder {
         final edge = wash.at(tone.threshold);
         if (edge != null) {
           _appendDisplayEdge(
-            identical(path, _stable) ? tone.stable : tone.tail,
+            tip ? tone.tail : tone.stable,
             edge.$1,
             edge.$2,
             brush,
@@ -292,7 +238,7 @@ class InkOutlineBuilder {
     }
     // v1 retains its cumulative historical washes. v2 writes only the
     // intersected density bins; one edge never fans out into every darker path.
-    if (brush.inkVersion >= 2 && _tones.isNotEmpty) {
+    if (brush.inkVersion >= 2) {
       final levels = inkToneLevelsFor(brush);
       final a = inkDensity(previous?.point ?? current.point, brush);
       final b = inkDensity(current.point, brush);
@@ -314,7 +260,7 @@ class InkOutlineBuilder {
         );
         if (edge == null) continue;
         final tone = _tones[i];
-        final target = identical(path, _stable) ? tone.stable : tone.tail;
+        final target = tip ? tone.tail : tone.stable;
         if (usesPaperTooth(brush)) {
           final work = _InkPaperWork(
             target,
@@ -330,9 +276,7 @@ class InkOutlineBuilder {
                   ),
           );
           if (_deferPaperGrains) {
-            (identical(path, _stable) ? _stablePaperWork : _tailPaperWork).add(
-              work,
-            );
+            _paperWork.add(work);
           } else {
             for (final grain in _paperGrains(work)) {
               target.addOval(grain);
@@ -350,7 +294,7 @@ class InkOutlineBuilder {
         final edge = clipInkToneEdge(current, previous, tone.threshold, brush);
         if (edge != null) {
           _appendDisplayEdge(
-            identical(path, _stable) ? tone.stable : tone.tail,
+            tip ? tone.tail : tone.stable,
             edge.$1,
             edge.$2,
             brush,
@@ -374,24 +318,9 @@ class InkOutlineBuilder {
     includedGrains: includedGrains,
   );
 
-  void _fillPaperNow() {
+  Iterable<void> _fillPaper(_InkWorkBudget? budget) sync* {
     final included = viewport == null ? null : <Path, Set<Rect>>{};
-    for (final work in [..._stablePaperWork, ..._tailPaperWork]) {
-      for (final grain in _paperGrains(
-        work,
-        includedGrains: included?.putIfAbsent(work.target, () => <Rect>{}),
-      )) {
-        work.target.addOval(grain);
-        paperGrainCount++;
-      }
-    }
-    _stablePaperWork.clear();
-    _tailPaperWork.clear();
-  }
-
-  Future<void> _fillPaperCooperatively(_InkWorkBudget budget) async {
-    final included = viewport == null ? null : <Path, Set<Rect>>{};
-    for (final work in [..._stablePaperWork, ..._tailPaperWork]) {
+    for (final work in _paperWork) {
       var count = 0;
       for (final grain in _paperGrains(
         work,
@@ -400,34 +329,27 @@ class InkOutlineBuilder {
         work.target.addOval(grain);
         paperGrainCount++;
         // Bound checks/awaits, while preserving each tone's original Path.
-        if (++count % 64 == 0 && budget.exhausted) await budget.yieldNow();
+        if (budget != null && ++count % 64 == 0 && budget.exhausted) yield null;
       }
-      if (budget.exhausted) await budget.yieldNow();
+      if (budget?.exhausted ?? false) yield null;
     }
-    _stablePaperWork.clear();
-    _tailPaperWork.clear();
+    _paperWork.clear();
   }
 
   Offset? _paperOrigin;
   Offset get paperOrigin => _paperOrigin ?? Offset.zero;
   int paperGrainCount = 0;
   final BrushPreset brush;
-  Path _stable = Path(), _tail = Path();
-  Path? _previewPrefix;
-  Path? _snapshot;
-  InkDisplaySample? _last, _beforeLast;
-  InkPoint? _rawPrevious;
+  final _outline = _InkLayer();
+  late final _sampler = InkDisplaySampler(brush.smoothing);
   int sampleCount = 0, geometryEdges = 0;
   int densityGeometryEdges = 0;
   int viewportCulledEdges = 0;
   int get totalGeometryEdges => geometryEdges + densityGeometryEdges;
 
   Path get path {
-    if (_snapshot case final snapshot?) return snapshot;
-    final path = Path.from(_previewPrefix ?? _stable);
-    if (_previewPrefix != null) path.addPath(_stable, Offset.zero);
-    path.addPath(_tail, Offset.zero);
-    return _snapshot = path;
+    _finishTip();
+    return _outline.path;
   }
 
   /// Borrow the settled prefix and continue only its replaceable tail. The
@@ -440,118 +362,52 @@ class InkOutlineBuilder {
             viewport: viewport,
             viewportPadding: viewportPadding,
           )
-          .._previewPrefix = _previewPrefix == null
-              ? _stable
-              : (Path.from(_previewPrefix!)..addPath(_stable, Offset.zero))
-          .._last = _last
-          .._beforeLast = _beforeLast
-          .._rawPrevious = _rawPrevious
           .._paperOrigin = _paperOrigin
           ..sampleCount = sampleCount;
-    // Preserve the current tail until the first nonduplicate sample replaces it.
-    next._tail = Path.from(_tail);
+    next._sampler.copyFrom(_sampler);
+    next._outline.borrow(_outline);
     for (var i = 0; i < _tones.length; i++) {
-      final source = _tones[i];
-      next._tones[i]
-        ..prefix = source.prefix == null
-            ? source.stable
-            : (Path.from(source.prefix!)..addPath(source.stable, Offset.zero))
-        ..tail = Path.from(source.tail);
+      next._tones[i].borrow(_tones[i]);
     }
     return next;
   }
 
-  void add(InkPoint point) => _add(point, live: true);
-
-  // A live stroke needs a provisional tip after each pointer sample. When
-  // replaying a completed stroke, only the last distinct tip can be seen.
-  InkDisplaySample? _tipStart, _tipEnd;
-
+  // Only a visible frame needs a tip. A burst of samples replaces these
+  // endpoints without building disposable paths for intermediate positions.
   void _finishTip() {
-    if (_tipEnd case final end?) {
-      _append(_tail, end, _tipStart, brush);
-      _tipStart = _tipEnd = null;
+    if (_sampler.tailEnd case final end?) {
+      _outline.resetTail();
+      for (final tone in _tones) {
+        tone.resetTail();
+      }
+      _append(end, _sampler.tailStart, tip: true);
+      _sampler.tailStart = _sampler.tailEnd = null;
       geometryEdges++;
     }
   }
 
-  void _add(InkPoint point, {required bool live}) {
-    point = inkGeometryPoint(point, _last?.point, brush);
-    if (_last case final last? when sameInkGeometrySample(last.point, point)) {
-      _last = InkDisplaySample(point, last.width);
-      _rawPrevious = point;
-      return;
-    }
+  void _appendStable(InkDisplaySample sample, InkDisplaySample? previous) {
+    _append(sample, previous);
+    if (previous != null) geometryEdges++;
+  }
+
+  void add(InkPoint point) {
     _paperOrigin ??= point.offset;
-    final sample = InkDisplaySample(
-      point,
-      inkPointWidth(point, _rawPrevious, brush),
-    );
-    final last = _last;
-    if (last == null) {
-      _append(_stable, sample, null, brush);
-    } else if (inkSmoothingRadius(brush.smoothing) == 0) {
-      _append(_stable, sample, last, brush);
-      geometryEdges++;
-    } else {
-      final radius = inkSmoothingRadius(brush.smoothing);
-      final midpoint = InkDisplaySample.lerp(last, sample, radius);
-      final before = _beforeLast;
-      if (before == null) {
-        _append(_stable, midpoint, last, brush);
-        geometryEdges++;
-      } else {
-        var previous = InkDisplaySample.lerp(before, last, radius);
-        final cornerStart = InkDisplaySample.lerp(last, before, radius);
-        if (radius < 0.5) {
-          _append(_stable, cornerStart, previous, brush);
-          previous = cornerStart;
-          geometryEdges++;
-        }
-        for (final next in InkBezierSegment(previous, last, midpoint).samples) {
-          _append(_stable, next, previous, brush);
-          previous = next;
-          geometryEdges++;
-        }
-      }
-      if (live) {
-        _tail = Path();
-        _tailPaperWork.clear();
-        _tailDisplayEdges.clear();
-        for (final tone in _tones) {
-          tone.tail = Path();
-          if (brush.inkVersion >= 3) tone.snapshot = null;
-        }
-        _append(_tail, sample, midpoint, brush);
-        geometryEdges++;
-      } else {
-        _tipStart = midpoint;
-        _tipEnd = sample;
-      }
-    }
-    _beforeLast = last;
-    _last = sample;
-    _rawPrevious = point;
+    if (!_sampler.addPoint(point, brush, _appendStable)) return;
     sampleCount++;
-    _snapshot = null;
+    _outline.snapshot = null;
   }
 
   void clear() {
     for (final tone in _tones) {
       tone.clear();
     }
-    _stable = Path();
-    _tail = Path();
-    _snapshot = null;
-    _previewPrefix = null;
-    _last = _beforeLast = null;
-    _tipStart = _tipEnd = null;
-    _rawPrevious = null;
+    _outline.clear();
+    _sampler.clear();
     sampleCount = geometryEdges = densityGeometryEdges = paperGrainCount = 0;
     viewportCulledEdges = 0;
     _paperOrigin = null;
-    _stablePaperWork.clear();
-    _tailPaperWork.clear();
+    _paperWork.clear();
     _stableDisplayEdges.clear();
     _tailDisplayEdges.clear();
   }
@@ -569,16 +425,16 @@ class _InkGeometry {
 
   InkOutlineBuilder builder(BrushPreset brush, Rect viewport, double padding) =>
       InkOutlineBuilder(brush, viewport: viewport, viewportPadding: padding)
-        .._stable = silhouette
-        .._snapshot = silhouette
+        .._outline.stable = silhouette
+        .._outline.snapshot = silhouette
         .._paperOrigin = paperOrigin
         .._deferPaperGrains = true;
 }
 
 class _InkGeometryEntry {
-  _InkGeometryEntry(this.object, this.geometry, this.pageId);
+  _InkGeometryEntry(this.object, this.pageId);
   final NoteObject object;
-  final _InkGeometry geometry;
+  _InkGeometry? geometry;
   String? pageId;
 }
 
@@ -594,6 +450,7 @@ class _InkWorkBudget {
   final Duration duration;
   final void Function(int elapsedMicroseconds)? onWorkSlice;
   final void Function()? checkShouldContinue;
+  void Function()? cancelCapture;
   final Stopwatch watch = Stopwatch()..start();
   bool get exhausted => watch.elapsedMicroseconds >= duration.inMicroseconds;
   void finish() {
@@ -612,9 +469,9 @@ class _InkWorkBudget {
   }
 }
 
-/// Density layers own paths only, never independent spline/width state.
-class _InkTonePaths {
-  _InkTonePaths(this.threshold);
+/// Silhouette and density layers borrow the same settled prefix strategy.
+class _InkLayer {
+  _InkLayer([this.threshold = 0]);
   final double threshold;
   Path stable = Path(), tail = Path();
   Path? prefix;
@@ -627,11 +484,23 @@ class _InkTonePaths {
     return snapshot = result;
   }
 
-  void clear() {
-    stable = Path();
+  void borrow(_InkLayer source) {
+    prefix = source.prefix == null
+        ? source.stable
+        : (Path.from(source.prefix!)..addPath(source.stable, Offset.zero));
+    // A continuation only replaces the tail; it never writes into this path.
+    tail = source.tail;
+  }
+
+  void resetTail() {
     tail = Path();
     snapshot = null;
+  }
+
+  void clear() {
+    stable = Path();
     prefix = null;
+    resetTail();
   }
 }
 
@@ -639,11 +508,11 @@ class _InkTonePaths {
 Path buildInkOutline(NoteObject object) {
   final path = Path();
   final brush = object.brushPreset;
-  InkDisplaySample? previous;
-  for (final sample in inkDisplaySamples(object)) {
-    _appendDisplayEdge(path, sample, previous, brush);
-    previous = sample;
-  }
+  InkDisplaySampler(object.smoothing).addPoints(
+    object.points,
+    brush,
+    (sample, previous) => _appendDisplayEdge(path, sample, previous, brush),
+  );
   return path;
 }
 
@@ -651,26 +520,41 @@ Path buildInkOutline(NoteObject object) {
 // its two end caps. Use the exact smoothed widths, without recording a whole
 // second native Path just to measure it on the first visible frame.
 Rect _localInkBounds(NoteObject object) {
-  if (object.brush != BrushKind.ballpoint &&
-      object.brush != BrushKind.fountain) {
-    return buildInkOutline(object).getBounds();
-  }
+  final brush = object.brushPreset;
+  final round =
+      object.brush == BrushKind.ballpoint || object.brush == BrushKind.fountain;
+  final path = round ? null : Path();
+  final grain = usesInkGrainDots(brush) ? InkGrainBuilder(brush) : null;
   var left = double.infinity, top = double.infinity;
   var right = double.negativeInfinity, bottom = double.negativeInfinity;
-  for (final sample in inkDisplaySamples(object)) {
-    final p = sample.point, r = sample.width / 2;
-    left = math.min(left, p.x - r);
-    top = math.min(top, p.y - r);
-    right = math.max(right, p.x + r);
-    bottom = math.max(bottom, p.y + r);
-  }
+  InkDisplaySampler(object.smoothing)
+      .addPoints(object.points, brush, (sample, previous) {
+        if (path != null) {
+          _appendDisplayEdge(path, sample, previous, brush);
+        } else {
+          final p = sample.point, r = sample.width / 2;
+          left = math.min(left, p.x - r);
+          top = math.min(top, p.y - r);
+          right = math.max(right, p.x + r);
+          bottom = math.max(bottom, p.y + r);
+        }
+      }, onPoint: grain?.add);
   // Path.getBounds exposes the native single-precision coordinates.
   final box = Float32List(4)
     ..[0] = left
     ..[1] = top
     ..[2] = right
     ..[3] = bottom;
-  return Rect.fromLTRB(box[0], box[1], box[2], box[3]);
+  var bounds =
+      path?.getBounds() ?? Rect.fromLTRB(box[0], box[1], box[2], box[3]);
+  if (grain != null) {
+    for (final (point, radius) in grain.dots) {
+      bounds = bounds.expandToInclude(
+        Rect.fromCircle(center: point, radius: radius),
+      );
+    }
+  }
+  return bounds;
 }
 
 final _selectionExtents = Expando<_InkSelectionExtent>();
@@ -689,14 +573,8 @@ Rect inkSelectionBounds(NoteObject object) {
     return objectBounds(object);
   }
   var extent = _selectionExtents[object.points];
-  if (extent == null || !extent.object.hasSameInkAppearance(object)) {
-    var bounds = _localInkBounds(object);
-    for (final (point, radius) in inkGrainDots(object)) {
-      bounds = bounds.expandToInclude(
-        Rect.fromCircle(center: point, radius: radius),
-      );
-    }
-    extent = _InkSelectionExtent(object, bounds);
+  if (extent == null || !extent.object.hasSameInkGeometry(object)) {
+    extent = _InkSelectionExtent(object, _localInkBounds(object));
     _selectionExtents[object.points] = extent;
   }
   return boundsOfPoints([
@@ -740,57 +618,78 @@ Iterable<Path> buildInkOutlinePieces(
   if (samples.length % samplesPerPiece != 0) yield path;
 }
 
-/// Shared live/committed wash rendering. Each tone is one fill, so retracing
-/// within a stroke never makes an individual tone darker from overlapping dabs.
+/// A live preview and a finished stroke share one ordered set of paint
+/// operations. Only the cooperative consumer ever suspends between operations.
 void paintInkOutline(
   Canvas canvas,
   InkOutlineBuilder outline,
+  BrushPreset brush, {
+  InkGrainBuilder? grain,
+}) {
+  for (final _ in _drawOutline(canvas, outline, brush, null)) {}
+  if (grain != null && grain.dots.isNotEmpty) {
+    for (final _ in _drawGrain(canvas, grain, brush, null)) {}
+  }
+}
+
+Iterable<void> _drawGrain(
+  Canvas canvas,
+  InkGrainBuilder grain,
   BrushPreset brush,
-) {
+  _InkWorkBudget? budget,
+) sync* {
+  final paint = Paint()
+    ..color = Color(brush.color).withValues(alpha: inkOpacity(brush) * .2);
+  for (final (center, radius) in grain.dots) {
+    canvas.drawCircle(center, radius, paint);
+    if (budget?.exhausted ?? false) yield null;
+  }
+}
+
+Iterable<void> _drawOutline(
+  Canvas canvas,
+  InkOutlineBuilder outline,
+  BrushPreset brush,
+  _InkWorkBudget? budget,
+) sync* {
   if (!usesInkTones(brush)) {
-    canvas.drawPath(
-      outline.path,
-      Paint()
-        ..isAntiAlias = true
-        ..color = Color(brush.color).withValues(alpha: inkOpacity(brush)),
-    );
+    _fillInk(canvas, outline.path, brush);
     return;
   }
-  if (brush.inkVersion >= 2) {
-    final levels = usesBrushWash(brush)
-        ? brushWashLevels
-        : inkToneLevelsFor(brush);
-    // Replacement is confined to this stroke, never to older page contents.
+  final color = Color(brush.color);
+  final opacity = inkOpacity(brush);
+  final replace = brush.inkVersion >= 2;
+  final levels = replace && usesBrushWash(brush)
+      ? brushWashLevels
+      : inkToneLevelsFor(brush);
+  if (replace) {
     canvas.saveLayer(outline.path.getBounds(), Paint());
     if (usesPaperTooth(brush)) {
       canvas.clipPath(outline.path);
       canvas.translate(outline.paperOrigin.dx, outline.paperOrigin.dy);
     }
-    var i = 0;
-    for (final path in outline.tonePaths) {
-      canvas.drawPath(
-        path,
-        Paint()
-          ..isAntiAlias = true
-          ..blendMode = BlendMode.src
-          ..color = Color(brush.color)
-              .withValues(alpha: inkOpacity(brush) * levels[i++]),
-      );
-    }
-    canvas.restore();
-    return;
+    if (budget?.exhausted ?? false) yield null;
   }
+  final paint = Paint()
+    ..blendMode = replace ? BlendMode.src : BlendMode.srcOver;
   var i = 0;
   for (final path in outline.tonePaths) {
-    canvas.drawPath(
-      path,
-      Paint()
-        ..isAntiAlias = true
-        ..color = Color(brush.color).withValues(
-          alpha: inkToneAlpha(inkOpacity(brush), i++, inkToneLevelsFor(brush)),
-        ),
-    );
+    final alpha = replace
+        ? opacity * levels[i]
+        : inkToneAlpha(opacity, i, levels);
+    paint.color = color.withValues(alpha: alpha);
+    canvas.drawPath(path, paint);
+    i++;
+    if (budget?.exhausted ?? false) yield null;
   }
+  if (replace) canvas.restore();
+}
+
+void _fillInk(Canvas canvas, Path path, BrushPreset brush) {
+  canvas.drawPath(
+    path,
+    Paint()..color = Color(brush.color).withValues(alpha: inkOpacity(brush)),
+  );
 }
 
 void paintInk(
@@ -802,58 +701,16 @@ void paintInk(
   String? pageId,
   bool shareGeometry = false,
 }) {
-  if (object.type != ObjectType.ink || object.points.isEmpty) return;
-  final brush = object.brushPreset;
-  if (usesInkTones(brush)) {
-    final cache = viewport == null ? null : geometryCache;
-    final generation = cache?._geometryGeneration;
-    final geometry = cache?._geometryFor(object, pageId, shareGeometry);
-    final capture =
-        geometry == null && (cache?._canCaptureGeometry(object) ?? false);
-    final outline =
-        geometry?.builder(brush, viewport!, viewportPadding) ??
-        InkOutlineBuilder(
-          brush,
-          viewport: viewport,
-          viewportPadding: viewportPadding,
-        );
-    outline
-      .._deferPaperGrains = viewport != null
-      .._captureDisplayEdges = capture;
-    if (geometry == null) {
-      for (final point in object.points) {
-        outline._add(point, live: false);
-      }
-      outline._finishTip();
-    } else {
-      for (final edge in geometry.stable) {
-        outline._appendMaterial(outline._stable, edge.$1, edge.$2, brush);
-      }
-      for (final edge in geometry.tail) {
-        outline._appendMaterial(outline._tail, edge.$1, edge.$2, brush);
-      }
-    }
-    if (viewport != null) outline._fillPaperNow();
-    paintInkOutline(canvas, outline, brush);
-    if (capture) {
-      cache!._storeGeometry(
-        object,
-        _InkGeometry(outline),
-        pageId,
-        shareGeometry,
-        generation!,
-      );
-    }
-  } else {
-    canvas.drawPath(
-      buildInkOutline(object),
-      Paint()
-        ..isAntiAlias = true
-        ..style = PaintingStyle.fill
-        ..color = Color(object.color).withValues(alpha: inkOpacity(brush)),
-    );
-  }
-  _paintInkGrainDots(canvas, object);
+  for (final _ in _strokeSteps(
+    canvas,
+    object,
+    viewport,
+    viewportPadding,
+    geometryCache,
+    pageId,
+    shareGeometry,
+    null,
+  )) {}
 }
 
 /// Builds one complete stroke on the calling Dart executor, yielding during
@@ -874,15 +731,52 @@ Future<void> paintInkCooperatively(
   checkShouldContinue?.call();
   if (object.type != ObjectType.ink || object.points.isEmpty) return;
   final budget = _InkWorkBudget(workBudget, onWorkSlice, checkShouldContinue);
+  // Cancellation may arrive while replacement tones share a saveLayer.
+  // A suspended sync iterator does not run a finally when its consumer stops.
+  final depth = canvas.getSaveCount();
+  try {
+    for (final _ in _strokeSteps(
+      canvas,
+      object,
+      viewport,
+      viewportPadding,
+      geometryCache,
+      pageId,
+      shareGeometry,
+      budget,
+    )) {
+      await budget.yieldNow();
+    }
+  } finally {
+    budget.cancelCapture?.call();
+    canvas.restoreToCount(depth);
+  }
+}
+
+Iterable<void> _strokeSteps(
+  Canvas canvas,
+  NoteObject object,
+  Rect? viewport,
+  double viewportPadding,
+  InkRenderCache? geometryCache,
+  String? pageId,
+  bool shareGeometry,
+  _InkWorkBudget? budget,
+) sync* {
+  if (object.type != ObjectType.ink || object.points.isEmpty) return;
   final brush = object.brushPreset;
-  // Viewport refinement reports its budget through onWorkSlice. It has no
-  // separate cancellation callback, but must still yield inside long strokes.
+  final grain = usesInkGrainDots(brush) ? InkGrainBuilder(brush) : null;
   final toned = usesInkTones(brush);
+  // A finished single-fill stroke has no replaceable pen tip, tone layers
+  // or borrowed prefix. Record its final path directly.
+  if (budget == null && !toned && grain == null) {
+    _fillInk(canvas, buildInkOutline(object), brush);
+    return;
+  }
   final cache = viewport == null || !toned ? null : geometryCache;
-  final generation = cache?._geometryGeneration;
-  final geometry = cache?._geometryFor(object, pageId, shareGeometry);
-  final capture =
-      geometry == null && (cache?._canCaptureGeometry(object) ?? false);
+  final slot = cache?._geometryFor(object, pageId, shareGeometry, budget);
+  final geometry = slot?.geometry;
+  final capture = slot != null && geometry == null;
   final outline =
       geometry?.builder(brush, viewport!, viewportPadding) ??
       InkOutlineBuilder(
@@ -891,162 +785,45 @@ Future<void> paintInkCooperatively(
         viewportPadding: viewportPadding,
       );
   outline
-    .._deferPaperGrains = true
+    .._deferPaperGrains = budget != null || viewport != null
     .._captureDisplayEdges = capture;
   if (geometry == null) {
     for (final point in object.points) {
-      outline._add(point, live: false);
-      if (budget.exhausted) await budget.yieldNow();
+      outline.add(point);
+      grain?.add(point);
+      if (budget?.exhausted ?? false) yield null;
     }
     outline._finishTip();
   } else {
     for (final edge in geometry.stable) {
-      outline._appendMaterial(outline._stable, edge.$1, edge.$2, brush);
-      if (budget.exhausted) await budget.yieldNow();
+      outline._appendMaterial(edge.$1, edge.$2);
+      if (budget?.exhausted ?? false) yield null;
     }
     for (final edge in geometry.tail) {
-      outline._appendMaterial(outline._tail, edge.$1, edge.$2, brush);
-      if (budget.exhausted) await budget.yieldNow();
+      outline._appendMaterial(edge.$1, edge.$2, tip: true);
+      if (budget?.exhausted ?? false) yield null;
     }
   }
-  if (toned) {
-    await outline._fillPaperCooperatively(budget);
-    // The replacement slots share one layer across yields. The caller retains
-    // exclusive canvas ownership until this future completes.
-    await _paintInkOutlineCooperatively(canvas, outline, brush, budget);
-  } else {
-    paintInkOutline(canvas, outline, brush);
+  if (outline._deferPaperGrains && usesPaperTooth(brush)) {
+    yield* outline._fillPaper(budget);
   }
-  await _paintInkGrainDotsCooperatively(canvas, object, budget);
-  budget.finish();
+  yield* _drawOutline(canvas, outline, brush, budget);
+  if (grain != null) {
+    // Cached geometry skips the source loop above, but not legacy specks.
+    if (geometry != null) {
+      for (final point in object.points) {
+        grain.add(point);
+        if (budget?.exhausted ?? false) yield null;
+      }
+    }
+    yield* _drawGrain(canvas, grain, brush, budget);
+  }
+  budget?.finish();
   if (capture) {
-    cache!._storeGeometry(
-      object,
-      _InkGeometry(outline),
-      pageId,
-      shareGeometry,
-      generation!,
-    );
-  }
-}
-
-Future<void> _paintInkOutlineCooperatively(
-  Canvas canvas,
-  InkOutlineBuilder outline,
-  BrushPreset brush,
-  _InkWorkBudget budget,
-) async {
-  if (brush.inkVersion >= 2) {
-    final levels = usesBrushWash(brush)
-        ? brushWashLevels
-        : inkToneLevelsFor(brush);
-    canvas.saveLayer(outline.path.getBounds(), Paint());
-    try {
-      if (usesPaperTooth(brush)) {
-        canvas.clipPath(outline.path);
-        canvas.translate(outline.paperOrigin.dx, outline.paperOrigin.dy);
-      }
-      if (budget.exhausted) await budget.yieldNow();
-      var i = 0;
-      // tonePaths is lazy: each iteration copies just this slot's settled and
-      // final tail paths before recording its original replacement operation.
-      for (final path in outline.tonePaths) {
-        canvas.drawPath(
-          path,
-          Paint()
-            ..isAntiAlias = true
-            ..blendMode = BlendMode.src
-            ..color = Color(brush.color)
-                .withValues(alpha: inkOpacity(brush) * levels[i++]),
-        );
-        if (budget.exhausted) await budget.yieldNow();
-      }
-    } finally {
-      canvas.restore();
-    }
-    return;
-  }
-  var i = 0;
-  for (final path in outline.tonePaths) {
-    canvas.drawPath(
-      path,
-      Paint()
-        ..isAntiAlias = true
-        ..color = Color(brush.color).withValues(
-          alpha: inkToneAlpha(inkOpacity(brush), i++, inkToneLevelsFor(brush)),
-        ),
-    );
-    if (budget.exhausted) await budget.yieldNow();
-  }
-}
-
-Future<void> _paintInkGrainDotsCooperatively(
-  Canvas canvas,
-  NoteObject object,
-  _InkWorkBudget budget,
-) async {
-  final brush = object.brushPreset;
-  if (usesPaperTooth(brush) ||
-      object.brush != BrushKind.pencil ||
-      object.strokeWidth <= 1.5) {
-    return;
-  }
-  // Match inkGrainDots' raw evaluation and anchor order, while allowing a large
-  // historical pencil stroke to stop during both evaluation and recording.
-  final raw = <InkDisplaySample>[];
-  for (var i = 0; i < object.points.length; i++) {
-    final point = inkGeometryPoint(
-      object.points[i],
-      raw.isEmpty ? null : raw.last.point,
-      brush,
-    );
-    if (raw.isNotEmpty && sameInkGeometrySample(raw.last.point, point)) {
-      raw[raw.length - 1] = InkDisplaySample(point, raw.last.width);
-    } else {
-      raw.add(
-        InkDisplaySample(
-          point,
-          inkPointWidth(point, i == 0 ? null : object.points[i - 1], brush),
-        ),
-      );
-    }
-    if (budget.exhausted) await budget.yieldNow();
-  }
-  final radius = inkSmoothingRadius(object.smoothing);
-  final paint = Paint()
-    ..isAntiAlias = true
-    ..color = Color(object.color).withValues(alpha: inkOpacity(brush) * .2);
-  for (var i = 0; i < raw.length; i += 3) {
-    var sample = raw[i];
-    if (i > 0 && i < raw.length - 1) {
-      sample = InkBezierSegment(
-        InkDisplaySample.lerp(raw[i], raw[i - 1], radius),
-        raw[i],
-        InkDisplaySample.lerp(raw[i], raw[i + 1], radius),
-      ).at(.5);
-    }
-    final point = sample.point;
-    final angle = point.orientation + i * 2.399963;
-    canvas.drawCircle(
-      point.offset +
-          Offset(math.cos(angle), math.sin(angle)) * sample.width * .23,
-      math.max(.12, sample.width * .07),
-      paint,
-    );
-    if (budget.exhausted) await budget.yieldNow();
-  }
-}
-
-void _paintInkGrainDots(Canvas canvas, NoteObject object) {
-  final opacity = inkOpacity(object.brushPreset);
-  // Stable, local grain: exporting and re-opening gives the same pencil marks.
-  if (object.brush == BrushKind.pencil && object.strokeWidth > 1.5) {
-    final grain = Paint()
-      ..isAntiAlias = true
-      ..color = Color(object.color).withValues(alpha: opacity * 0.2);
-    for (final (center, radius) in inkGrainDots(object)) {
-      canvas.drawCircle(center, radius, grain);
-    }
+    // The slot itself is the admission token. A retired slot cannot publish
+    // into a new page or a replacement stroke with the same ID.
+    slot.geometry = _InkGeometry(outline);
+    budget?.cancelCapture = null;
   }
 }
 
@@ -1077,9 +854,8 @@ class InkRenderCache {
   final InkBatchCache batches;
   final Map<Object, _InkPicture> _pictures = {};
   final Map<Object, _InkGeometryEntry> _geometries = {};
-  int _geometryPoints = 0, _geometryGeneration = 0;
+  int _geometryPoints = 0;
   Set<String>? _geometryPages;
-  final Map<String, Map<String, NoteObject>> _geometryPageObjects = {};
   bool _geometryDisposed = false;
   int geometryHits = 0, geometryMisses = 0;
   int get geometryEntryCount => _geometries.length;
@@ -1107,110 +883,85 @@ class InkRenderCache {
       b.type == ObjectType.ink &&
       _geometryKey(a) == _geometryKey(b);
 
-  void _removeGeometry(Object key) {
-    final removed = _geometries.remove(key);
-    if (removed != null) _geometryPoints -= removed.object.points.length;
-  }
-
-  _InkGeometry? _geometryFor(NoteObject object, String? pageId, bool shared) {
+  _InkGeometryEntry? _geometryFor(
+    NoteObject object,
+    String? pageId,
+    bool shared,
+    _InkWorkBudget? budget,
+  ) {
     final key = shared ? _geometryKey(object) : object.id;
     final entry = _geometries[key];
     if (entry != null && _sameGeometry(entry.object, object)) {
-      geometryHits++;
       entry.pageId = pageId;
-      return entry.geometry;
+      if (entry.geometry != null) {
+        geometryHits++;
+        return entry;
+      }
+      // Another cooperative draw owns the capture. This paint still draws.
+      geometryMisses++;
+      return null;
     }
-    if (entry != null) _removeGeometry(key);
     geometryMisses++;
-    return null;
+    if (entry != null) _discardGeometry(key, entry);
+    if (_geometryDisposed ||
+        _geometries.length >= capacity ||
+        _geometryPoints + object.points.length > _geometryPointBudget ||
+        (pageId != null && _geometryPages?.contains(pageId) == false)) {
+      return null;
+    }
+    final slot = _geometries[key] = _InkGeometryEntry(object, pageId);
+    _geometryPoints += object.points.length;
+    budget?.cancelCapture = () => _discardGeometry(key, slot);
+    return slot;
   }
 
-  bool _canCaptureGeometry(NoteObject object) =>
-      !_geometryDisposed &&
-      _geometries.length < capacity &&
-      _geometryPoints + object.points.length <= _geometryPointBudget;
+  void _discardGeometry(Object key, _InkGeometryEntry slot) {
+    if (!identical(_geometries[key], slot)) return;
+    _geometries.remove(key);
+    _geometryPoints -= slot.object.points.length;
+  }
 
-  void _storeGeometry(
-    NoteObject object,
-    _InkGeometry geometry,
-    String? pageId,
-    bool shared,
-    int generation,
-  ) {
-    if (generation != _geometryGeneration) return;
-    if (pageId != null) {
-      if (_geometryPages != null && !_geometryPages!.contains(pageId)) return;
-      final current = _geometryPageObjects[pageId];
-      if (current != null &&
-          (current[object.id] == null ||
-              !_sameGeometry(current[object.id]!, object))) {
-        return;
-      }
-    }
-    final key = shared ? _geometryKey(object) : object.id;
-    if (_geometries.containsKey(key) || !_canCaptureGeometry(object)) return;
-    _geometries[key] = _InkGeometryEntry(object, geometry, pageId);
-    _geometryPoints += object.points.length;
+  void _prune(bool Function(Object key, String? page) remove) {
+    _geometries.removeWhere((key, entry) {
+      if (!remove(key, entry.pageId)) return false;
+      _geometryPoints -= entry.object.points.length;
+      return true;
+    });
+    _pictures.removeWhere((key, entry) {
+      if (!remove(key, entry.pageId)) return false;
+      entry.picture.dispose();
+      return true;
+    });
   }
 
   /// Keep visible pages without pruning independently cached strokes.
   void retainPages(Set<String> pageIds) {
     _geometryPages = Set.of(pageIds);
-    _geometryPageObjects.removeWhere((page, _) => !pageIds.contains(page));
-    for (final key in _geometries.keys.where((key) {
-      final page = _geometries[key]!.pageId;
-      return page != null && !pageIds.contains(page);
-    }).toList()) {
-      _removeGeometry(key);
-    }
     batches.retainPages(pageIds);
-    final removed = _pictures.entries
-        .where(
-          (entry) =>
-              entry.value.pageId != null &&
-              !pageIds.contains(entry.value.pageId),
-        )
-        .map((entry) => entry.key)
-        .toList();
-    for (final id in removed) {
-      _pictures.remove(id)?.picture.dispose();
-    }
+    _prune((_, page) => page != null && !pageIds.contains(page));
   }
 
   /// Called before a page repaint; other visible pages keep their entries.
   void retainPage(String pageId, Iterable<NoteObject> objects) {
-    final shared =
-        _pictures.keys.any((key) => key is! String) ||
-        _geometries.keys.any((key) => key is! String);
+    if (_pictures.isEmpty && _geometries.isEmpty) return;
+    final sharedPictures = _pictures.keys.any((key) => key is! String);
+    final sharedGeometry = _geometries.keys.any((key) => key is! String);
     final live = <Object>{};
-    final current = <String, NoteObject>{};
     for (final object in objects) {
       if (object.type != ObjectType.ink) continue;
-      live.add(object.id);
-      current[object.id] = object;
-      if (shared) {
-        live.add(_sharedKey(object));
-        live.add(_geometryKey(object));
+      final entry = _geometries[object.id];
+      if (entry != null &&
+          entry.pageId == pageId &&
+          !_sameGeometry(entry.object, object)) {
+        _discardGeometry(object.id, entry);
       }
+      if (entry != null || _pictures.containsKey(object.id)) {
+        live.add(object.id);
+      }
+      if (sharedPictures) live.add(_sharedKey(object));
+      if (sharedGeometry) live.add(_geometryKey(object));
     }
-    _geometryPageObjects[pageId] = current;
-    for (final key in _geometries.keys.where((key) {
-      final entry = _geometries[key]!;
-      return entry.pageId == pageId &&
-          (!live.contains(key) ||
-              (key is String && !_sameGeometry(entry.object, current[key]!)));
-    }).toList()) {
-      _removeGeometry(key);
-    }
-    final removed = _pictures.entries
-        .where(
-          (entry) => entry.value.pageId == pageId && !live.contains(entry.key),
-        )
-        .map((entry) => entry.key)
-        .toList();
-    for (final id in removed) {
-      _pictures.remove(id)?.picture.dispose();
-    }
+    _prune((key, page) => page == pageId && !live.contains(key));
   }
 
   /// A standalone ID picture is redundant once a reusable stroke picture exists.
@@ -1313,11 +1064,9 @@ class InkRenderCache {
   }
 
   void clear() {
-    _geometryGeneration++;
     _geometries.clear();
     _geometryPoints = 0;
     _geometryPages = null;
-    _geometryPageObjects.clear();
     batches.clear();
     for (final entry in _pictures.values) {
       entry.picture.dispose();
@@ -1503,24 +1252,7 @@ List<_Interval> _rectangularContactIntervals(
         final x = a.dx.compareTo(b.dx);
         return x != 0 ? x : a.dy.compareTo(b.dy);
       });
-  List<Offset> half(Iterable<Offset> values) {
-    final result = <Offset>[];
-    for (final point in values) {
-      while (result.length >= 2 &&
-          cross(result.last - result[result.length - 2], point - result.last) <=
-              0) {
-        result.removeLast();
-      }
-      result.add(point);
-    }
-    return result;
-  }
-
-  final lower = half(points), upper = half(points.reversed);
-  final polygon = [
-    ...lower.take(lower.length - 1),
-    ...upper.take(upper.length - 1),
-  ];
+  final polygon = sortedConvexHull(points);
   final result = <_Interval>[];
   var interior = _Interval(0, 1);
   var inside = true;
@@ -1561,7 +1293,14 @@ List<_Interval> _mergeIntervals(List<_Interval> values) {
   return result;
 }
 
-NoteObject _fragment(NoteObject original, List<InkPoint> points, String id) {
+/// Rebase a cut stroke without changing its page transform. The first
+/// remainder keeps the original ID; subsequent pieces are independent ink.
+NoteObject inkFragment(
+  NoteObject original,
+  List<InkPoint> points, {
+  required bool first,
+  required double smoothing,
+}) {
   final b = boundsOfPoints(points.map((p) => p.offset));
   final width = math.max(0.01, b.width), height = math.max(0.01, b.height);
   final center = objectToPage(
@@ -1569,7 +1308,8 @@ NoteObject _fragment(NoteObject original, List<InkPoint> points, String id) {
     b.topLeft + Offset(width / 2, height / 2),
   );
   return original.copyWith(
-    id: id,
+    id: first ? original.id : newId('ink'),
+    smoothing: smoothing,
     position: center - Offset(width / 2, height / 2),
     width: width,
     height: height,
@@ -1633,16 +1373,16 @@ InkEraseResult eraseInkObjects(
   bool wholeStroke = false,
   SpatialIndex? index,
 }) {
-  if (eraserPath.isEmpty || radius <= 0 || !radius.isFinite) {
-    return InkEraseResult(
-      objects,
-      changed: false,
-      affectedStrokes: 0,
-      candidateCount: 0,
-    );
-  }
+  InkEraseResult miss() => InkEraseResult(
+    objects,
+    changed: false,
+    affectedStrokes: 0,
+    candidateCount: 0,
+  );
+  if (eraserPath.isEmpty || radius <= 0 || !radius.isFinite) return miss();
   final region = boundsOfPoints(eraserPath).inflate(radius + 0.0001);
   final candidates = index?.query(region);
+  if (candidates != null && candidates.isEmpty) return miss();
   EraserSegmentIndex? eraserSegments;
   final output = <NoteObject>[];
   var affected = 0, candidateCount = 0;
@@ -1662,13 +1402,12 @@ InkEraseResult eraseInkObjects(
       continue;
     }
     final display = inkDisplaySamples(object);
-    final samplePoints = display.map((sample) => sample.point).toList();
     final scale = math.max(object.scaleX.abs(), object.scaleY.abs());
     final rectangular = usesRectangularInkNib(object.brushPreset);
     // Width changes continuously; using the larger segment endpoint is a
     // conservative envelope that also removes the visible edge of a brush.
-    if (samplePoints.length == 1) {
-      final p = objectToPage(object, samplePoints.first.offset);
+    if (display.length == 1) {
+      final p = objectToPage(object, display.first.point.offset);
       final offsets = rectangular
           ? _rectangularSweepOffsets(display.first, display.first, object)
           : const <Offset>[];
@@ -1702,23 +1441,34 @@ InkEraseResult eraseInkObjects(
       continue;
     }
     var changed = false;
-    final fragments = <List<InkPoint>>[];
-    var current = <InkPoint>[];
+    final firstFragment = output.length;
+    final current = <InkPoint>[];
     void finish() {
-      if (current.isNotEmpty) fragments.add(current);
-      current = [];
+      if (current.length >= 2) {
+        output.add(
+          inkFragment(
+            object,
+            current,
+            first: output.length == firstFragment,
+            smoothing: object.smoothing,
+          ),
+        );
+      }
+      current.clear();
     }
 
-    for (var i = 1; i < samplePoints.length; i++) {
-      final a = samplePoints[i - 1], b = samplePoints[i];
-      final pageA = objectToPage(object, a.offset),
-          pageB = objectToPage(object, b.offset);
+    final cuts = <_Interval>[];
+    var pageB = objectToPage(object, display.first.point.offset);
+    for (var i = 1; i < display.length; i++) {
+      final a = display[i - 1].point, b = display[i].point;
+      final pageA = pageB;
+      pageB = objectToPage(object, b.offset);
       final r =
           radius +
           math.max(display[i - 1].width, display[i].width) *
               scale *
               (rectangular ? math.sqrt(10) / 6 : .5);
-      final cuts = <_Interval>[];
+      cuts.clear();
       final segmentBox = Rect.fromPoints(pageA, pageB).inflate(r);
       // Build only if clipping is needed; empty pages and full-coverage fast
       // paths do not pay for an index. Reuse it across all affected objects.
@@ -1766,36 +1516,33 @@ InkEraseResult eraseInkObjects(
         );
         if (wholeStroke && cuts.isNotEmpty) break;
       }
-      // Whole-stroke mode only needs one contact, not sorted cuts or fragments.
-      if (wholeStroke) {
-        if (cuts.isNotEmpty) {
-          changed = true;
-          break;
+      if (cuts.isEmpty) {
+        // Leave the entire prefix in display until the first actual hit.
+        if (changed) {
+          if (current.isEmpty) current.add(a);
+          current.add(b);
         }
         continue;
       }
-      final merged = _mergeIntervals(cuts);
-      if (merged.isNotEmpty) changed = true;
+      if (wholeStroke) {
+        changed = true;
+        break;
+      }
+      if (!changed && i > 1) {
+        current.addAll(display.take(i).map((sample) => sample.point));
+      }
+      changed = true;
       var from = 0.0;
-      for (final cut in merged) {
+      for (final cut in _mergeIntervals(cuts)) {
         if (cut.start > from + 1e-8) {
-          final start = InkPoint.lerp(a, b, from),
-              end = InkPoint.lerp(a, b, cut.start);
-          if (current.isEmpty ||
-              (current.last.offset - start.offset).distance > 1e-8) {
-            current.add(start);
-          }
-          current.add(end);
+          if (current.isEmpty) current.add(InkPoint.lerp(a, b, from));
+          current.add(InkPoint.lerp(a, b, cut.start));
         }
         finish();
         from = math.max(from, cut.end);
       }
       if (from < 1 - 1e-8) {
-        final start = InkPoint.lerp(a, b, from);
-        if (current.isEmpty ||
-            (current.last.offset - start.offset).distance > 1e-8) {
-          current.add(start);
-        }
+        current.add(InkPoint.lerp(a, b, from));
         current.add(b);
       }
     }
@@ -1804,14 +1551,7 @@ InkEraseResult eraseInkObjects(
       continue;
     }
     affected++;
-    if (wholeStroke) continue;
-    finish();
-    for (var i = 0; i < fragments.length; i++) {
-      if (fragments[i].length < 2) continue;
-      output.add(
-        _fragment(object, fragments[i], i == 0 ? object.id : newId('ink')),
-      );
-    }
+    if (!wholeStroke) finish();
   }
   return InkEraseResult(
     affected == 0 ? objects : output,

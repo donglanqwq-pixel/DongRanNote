@@ -1,9 +1,10 @@
-import 'package:flutter/foundation.dart' show kIsWeb, listEquals, setEquals;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, kReleaseMode, listEquals, mapEquals, setEquals;
 
 import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
-import 'dart:ui' show FramePhase, Picture;
+import 'dart:ui' show FramePhase, Picture, PictureRecorder;
 
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -37,16 +38,22 @@ import '../platform/browser_wheel_zoom.dart';
 import '../platform/browser_pen_input.dart';
 import '../platform/pencil_samples.dart';
 import 'common.dart';
+import 'continuous_paper_clip.dart';
 import 'eraser_cursor.dart';
 import 'note_painter.dart';
 import 'scribble_fade.dart';
-import 'static_paper_paint.dart';
 import 'retained_paper_paint.dart';
 import 'ink_raster_cache.dart';
-import '../platform/live_paint_layer.dart';
 import 'selection_frame.dart';
 import 'selection_move_snap.dart';
 import 'lasso_magnifier.dart';
+
+typedef _BlankSelection = ({
+  String pageId,
+  Map<String, Set<String>> ids,
+  int revision,
+  SelectionFrame? frame,
+});
 
 class NoteCanvas extends StatefulWidget {
   const NoteCanvas({
@@ -59,7 +66,6 @@ class NoteCanvas extends StatefulWidget {
     required this.settings,
     required this.recognizer,
     this.focusDocument,
-    this.canSeparateInk,
     this.beforeInput,
     this.magnifierObstacles,
     this.searchHit,
@@ -74,7 +80,6 @@ class NoteCanvas extends StatefulWidget {
   final Map<String, dynamic> settings;
   final ScribbleEraseRecognizer? recognizer;
   final Offset? focusDocument;
-  final bool Function(Rect globalInkBounds)? canSeparateInk;
   final VoidCallback? beforeInput;
   final Iterable<Rect> Function()? magnifierObstacles;
   final NoteSearchHit? searchHit;
@@ -85,7 +90,6 @@ class NoteCanvas extends StatefulWidget {
 }
 
 class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
-  static const _shapeHoldTolerance = 20.0;
   static const _paperShadow = BoxShadow(
     color: Color(0x19000000),
     blurRadius: 18,
@@ -130,7 +134,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _auditTouch(PointerEvent event, String phase) {
-    if (event.kind != PointerDeviceKind.touch) return;
+    if (kReleaseMode || event.kind != PointerDeviceKind.touch) return;
     final ending = phase == 'up' || phase == 'cancel';
     if (_audit.enabled &&
         !_blockedPointers.contains(event.pointer) &&
@@ -149,51 +153,84 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     if (ending || !_audit.enabled) _auditTouches.remove(event.pointer);
   }
 
-  final _Preview _preview = _Preview();
+  final _feedback = _InkFeedback();
+  _Preview get _preview => _feedback.current;
   final _lassoMagnifierPosition = ValueNotifier<Offset?>(null);
   late final AnimationController _scribbleFade;
   late final Animation<double> _scribbleOpacity;
   Map<String, ScribbleFadePatch> _scribblePatches = const {};
   final _scribblePictures = <String, Picture>{};
   final _paperKeys = <String, GlobalKey<RetainedPaperPaintState>>{};
+  // Unannotated pages only change with the source or decode bucket. Keep the
+  // same widget through viewport ticks; media notifications repaint directly.
+  final _backgroundPapers =
+      <
+        String,
+        ({
+          NotePage page,
+          MediaService media,
+          int pixels,
+          bool joined,
+          Widget child,
+        })
+      >{};
   final _pencilSamples = const PencilSampleBridge();
   _PencilCapture? _pencilCapture;
-  Future<void>? _pendingPencilRead;
-  final _pendingPointerCallbacks = Queue<VoidCallback>();
-  int _queuedPencilDoubleTaps = 0;
-  int _pencilReadGeneration = 0;
-  bool _forceObservedInk = false, _usingCompletePencilHistory = false;
+  final _deferredInput = Queue<VoidCallback>();
 
   /// Completed physical strokes must settle before save/export/route changes.
   /// This does not wait for a Pencil that is still physically touching down.
   Future<void> settleInput() async {
-    while (_pendingPencilRead != null) {
-      final pending = _pendingPencilRead!;
-      await pending;
+    while (hasPendingPencilInput) {
+      await _feedback.pending.last.committed;
     }
   }
 
-  bool get hasPendingPencilInput => _pendingPencilRead != null;
+  bool get hasPendingPencilInput => _feedback.pending.isNotEmpty;
 
   void handlePencilDoubleTap() {
-    if (!hasPendingPencilInput) {
+    // A tool switch must not overtake an eraser waiting for the ink it edits.
+    if (_deferredInput.isEmpty) {
       coordinator.pencilDoubleTap();
-      return;
+    } else {
+      _deferredInput.add(coordinator.pencilDoubleTap);
     }
-    // The coordinator still owns the stroke whose native samples are loading.
-    // Deliver the tap in event order, after any already queued physical down.
-    _queuedPencilDoubleTaps++;
-    _pendingPointerCallbacks.add(() {
-      _queuedPencilDoubleTaps--;
-      coordinator.pencilDoubleTap();
-    });
   }
 
-  void _routePointer(VoidCallback callback) {
-    if (_pendingPencilRead != null) {
-      _pendingPointerCallbacks.add(callback);
-    } else {
-      callback();
+  // Only document-dependent gestures (eraser, selection or navigation) wait
+  // for earlier edits. A second pen goes through the normal coordinator now.
+  void _pointer(PointerEvent event) {
+    if (event is PointerDownEvent) {
+      _finishPageReorder();
+      widget.beforeInput?.call();
+    }
+    if (hasPendingPencilInput &&
+        !coordinator.isPencilDown &&
+        (_deferredInput.isNotEmpty ||
+            event is PointerDownEvent &&
+                (_device(event) != InputDevice.stylus ||
+                    coordinator.pencilTool != InputTool.pen ||
+                    _selectionHandleAt(screenToPage(event.localPosition)) !=
+                        null))) {
+      _deferredInput.add(() => _dispatchPointer(event));
+      return;
+    }
+    _dispatchPointer(event);
+  }
+
+  void _dispatchPointer(PointerEvent event) {
+    switch (event) {
+      case PointerDownEvent():
+        _down(event);
+      case PointerMoveEvent():
+        _auditTouch(event, 'move');
+        if (!_blockedPointers.contains(event.pointer)) {
+          coordinator.handleMove(sample(event));
+        }
+      case PointerUpEvent():
+        _finishPointer(event);
+      case PointerCancelEvent():
+        _finishPointer(event, cancelled: true);
     }
   }
 
@@ -209,9 +246,10 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       toDocument: toDocument,
       pointer: event.pointer,
       rotation: capturedViewport.rotation,
-      view: capturedViewport,
-      toCurrentScreen: (physical) =>
-          viewport.documentToScreen(toDocument(physical)),
+      origin: _pageOffset,
+      page: editor.pageIndex,
+      pageSize: editor.page.size,
+      preview: _preview,
     );
     capture.claim = _pencilSamples
         .claim(device: event.device, downMicros: event.timeStamp.inMicroseconds)
@@ -226,7 +264,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   // moves requests one catch-up read, not a queue of platform messages.
   void _requestLiveInk(_PencilCapture capture) {
     if (capture.discarded ||
-        capture.history != null ||
+        capture.upMicros != null ||
         capture.liveUnavailable) {
       return;
     }
@@ -242,37 +280,16 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         }
         while (capture.needsPreview &&
             !capture.discarded &&
-            capture.history == null) {
+            capture.upMicros == null) {
           capture.needsPreview = false;
           final chunk = await _pencilSamples.preview(
             claim,
-            capture.live.length,
+            capture.preview.nativeCount,
           );
-          if (!mounted || capture.discarded) return;
+          if (!mounted || capture.discarded || capture.upMicros != null) return;
           final bytes = chunk.samples;
-          for (var i = 0; i < bytes.length; i += 6) {
-            final pt = capture.toDocument(Offset(bytes[i], bytes[i + 1]));
-            capture.live.add(
-              InkPoint(
-                pt.dx,
-                pt.dy,
-                time: bytes[i + 2] / 1000,
-                pressure: bytes[i + 3],
-                tilt: bytes[i + 4],
-                orientation: bytes[i + 5] - capture.rotation,
-              ),
-            );
-          }
-          if (identical(capture, _pencilCapture)) {
-            _preview.syncNative(capture.live, _pageOffset);
-          } else {
-            for (final stroke in _waitingInk.strokes) {
-              if (identical(stroke.capture, capture)) {
-                stroke.preview.syncNative(capture.live, stroke.origin);
-                _waitingInk.repaint();
-                break;
-              }
-            }
+          if (bytes.isNotEmpty) {
+            capture.preview.appendNative(capture.decode(bytes));
           }
           if (chunk.more) capture.needsPreview = true;
         }
@@ -285,97 +302,10 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     }());
   }
 
-  // This layer owns only on-screen feedback and the native history claim.
-  // The original event stream still enters the editor FIFO exactly once.
-  final _waitingInk = _WaitingInk();
-  _WaitingStroke? _physicalWaitingStroke;
-  bool _replayingQueuedDown = false;
-
-  void _routeDown(PointerDownEvent event) {
-    _finishPageReorder();
-    widget.beforeInput?.call();
-    if (_pendingPencilRead == null) {
-      _down(event);
-      return;
-    }
-    final down = sample(event);
-    final doc = viewport.screenToDocument(down.position);
-    final index = _continuous ? _layout.pageAt(doc) : editor.pageIndex;
-    final local = doc - _pageOffset;
-    final hitsSelection = _selectionHandleAt(local) != null;
-    if (down.device != InputDevice.stylus ||
-        _physicalWaitingStroke != null ||
-        coordinator.pencilTool != InputTool.pen ||
-        _queuedPencilDoubleTaps != 0 ||
-        coordinator.temporaryEraser.hasPendingDoubleTap ||
-        hitsSelection ||
-        index == null ||
-        !_pageAcceptsInput(index) ||
-        (!_continuous && !(Offset.zero & editor.page.size).contains(doc))) {
-      _queueDown(event);
-      return;
-    }
-    final origin = _continuous ? _layout.offsetOf(index) : Offset.zero;
-    final stroke = _WaitingStroke(
-      _claimPencil(event),
-      origin,
-      editor.notebook.pages[index].size,
-      viewport.snapshot,
-      widget.brush.copyWith(inkVersion: currentInkVersion),
-      down,
-    );
-    stroke.capture.freezeFlutter = true;
-    _physicalWaitingStroke = stroke;
-    _waitingInk.add(stroke);
-    _requestLiveInk(stroke.capture);
-    _queueDown(event, stroke);
-  }
-
-  void _queueDown(PointerDownEvent event, [_WaitingStroke? preview]) {
-    _pendingPointerCallbacks.add(() {
-      if (preview != null) {
-        if (identical(_physicalWaitingStroke, preview)) {
-          _physicalWaitingStroke = null;
-        }
-        _waitingInk.remove(preview);
-      }
-      _replayingQueuedDown = true;
-      try {
-        _down(event, preview?.capture);
-      } finally {
-        _replayingQueuedDown = false;
-        if (preview != null && !identical(_pencilCapture, preview.capture)) {
-          _discardPencilCapture(preview.capture);
-        }
-      }
-    });
-  }
-
-  void _trackWaiting(PointerEvent event) {
-    final stroke = _physicalWaitingStroke;
-    if (stroke == null ||
-        stroke.capture.pointer != event.pointer ||
-        event.timeStamp < stroke.downTime) {
-      return;
-    }
-    if (event is PointerCancelEvent) {
-      _physicalWaitingStroke = null;
-      _waitingInk.hide(stroke);
-    } else {
-      stroke.append(sample(event));
-      if (event is PointerMoveEvent) _requestLiveInk(stroke.capture);
-      _waitingInk.repaint();
-      if (event is PointerUpEvent) {
-        _physicalWaitingStroke = null;
-        _readHistory(stroke.capture, event.timeStamp.inMicroseconds);
-      }
-    }
-  }
-
   Future<PencilStrokeHistory?> _readHistory(
     _PencilCapture capture,
     int upMicros,
-  ) => capture.history ??= (() async {
+  ) async {
     try {
       final claim = await capture.claim;
       if (claim != null && !capture.discarded) {
@@ -385,7 +315,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       capture.error = error;
     }
     return null;
-  })();
+  }
 
   void _discardPencilCapture(_PencilCapture? capture) {
     if (capture == null || capture.discarded) return;
@@ -398,17 +328,14 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _invalidatePencilHistory() {
-    _pencilReadGeneration++;
     _discardPencilCapture(_pencilCapture);
     _pencilCapture = null;
-    _pendingPencilRead = null;
-    _pendingPointerCallbacks.clear();
-    _queuedPencilDoubleTaps = 0;
-    _physicalWaitingStroke = null;
-    for (final stroke in _waitingInk.strokes) {
-      _discardPencilCapture(stroke.capture);
+    _deferredInput.clear();
+    for (final stroke in _feedback.pending) {
+      _discardPencilCapture(stroke);
     }
-    _waitingInk.clear();
+    _feedback.pending.clear();
+    _feedback.repaint();
   }
 
   @visibleForTesting
@@ -470,96 +397,34 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   // without flashing the paper fully opaque or replaying it from zero.
   final _appearingPages = <String, ({double from, double shown})>{};
   Size viewportSize = Size.zero;
-  String? _pageId, _activePageId, _resourceSignature;
-  Offset? _dragStart, _lastSignificantMove;
+  String? _pageId, _activePageId;
+  Offset? _dragStart;
   Rect? _handleBounds;
   SelectionFrame? _selectionFrame, _gestureFrame;
-  ({
-    String pageId,
-    Map<String, Set<String>> ids,
-    int revision,
-    SelectionFrame? frame,
-  })?
-  _blankSelection;
-  int? _frameSignature;
-  (EditorController, int, int, String)? _signatureVersion;
-  int _cachedSelectionSignature = 0;
-  int get _selectionSignature {
-    final version = (
-      editor,
-      editor.revision,
-      editor.selectionRevision,
-      editor.page.id,
-    );
-    if (_signatureVersion != version) {
-      _signatureVersion = version;
-      // A commit notifies without changing geometry. Preserve the retained
-      // rotated frame across that notification; explicit reselect still resets.
-      _cachedSelectionSignature = Object.hash(
-        editor.page.id,
-        editor.selectionRevision,
-        Object.hashAll(
-          editor.selectedObjects.map(
-            (o) => Object.hash(
-              o.id,
-              o.position,
-              o.width,
-              o.height,
-              o.scaleX,
-              o.scaleY,
-              o.rotation,
-              o.locked,
-              o.points,
-              o.strokeWidth,
-              o.brush,
-              o.pressureEnabled,
-              o.speedEnabled,
-              o.tiltEnabled,
-              o.tiltShading,
-              o.inkVersion,
-              o.smoothing,
-            ),
-          ),
-        ),
-      );
-    }
-    return _cachedSelectionSignature;
-  }
+  _BlankSelection? _blankSelection;
+  EditorSelection? _framedSelection;
 
   SelectionFrame? get _currentFrame {
-    final signature = _selectionSignature;
-    if (_frameSignature == signature && _selectionFrame != null) {
-      return _selectionFrame;
-    }
-    final bounds = editor.selectionBounds;
-    if (bounds == null) {
-      _selectionFrame = null;
-      return null;
-    }
-    if (_frameSignature != signature || _selectionFrame == null) {
-      _selectionFrame = _selectedText != null ? _edgeResizeFrame : null;
-      _selectionFrame ??= SelectionFrame(bounds);
-      _frameSignature = signature;
-    }
-    return _selectionFrame;
+    final view = editor.selectionView;
+    if (!view.sameGeometry(_framedSelection)) _selectionFrame = null;
+    _framedSelection = view;
+    if (_selectionFrame != null) return _selectionFrame;
+    if (_selectedText != null) return _selectionFrame = _edgeResizeFrame;
+    final bounds = view.bounds;
+    return _selectionFrame = bounds == null ? null : SelectionFrame(bounds);
   }
 
   void _retainFrame(SelectionFrame? frame) {
     _selectionFrame = frame;
-    _frameSignature = _selectionSignature;
+    _framedSelection = frame == null ? null : editor.selectionView;
   }
 
-  bool get _canTransformSelection =>
-      editor.selectedObjects.isNotEmpty &&
-      editor.selectedObjects.every((o) => !o.locked);
+  bool get _canTransformSelection => editor.selectionView.canTransform;
 
-  // A locked object still has a visible frame for unlocking, but no drag
-  // surface. Explicit mixed selections can only drag from the editable part.
+  // A locked object keeps its visible frame but is never a drag target.
   SelectionFrame? get _editableSelectionFrame {
-    if (!editor.hasSelection) return null;
-    final objects = editor.selectedObjects;
-    if (objects.every((object) => !object.locked)) return _currentFrame;
-    final bounds = selectionBoundsOf(objects.where((object) => !object.locked));
+    if (_canTransformSelection) return _currentFrame;
+    final bounds = editor.selectionView.editableBounds;
     return bounds == null ? null : SelectionFrame(bounds);
   }
 
@@ -591,21 +456,19 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   NoteObject? get _selectedText {
-    final objects = editor.selectedObjects;
-    if (objects.length != 1) return null;
-    final object = objects.single;
-    return object.type == ObjectType.text && !object.locked ? object : null;
+    final object = editor.selectionView.objects.singleOrNull;
+    return object != null && !object.locked && object.type == ObjectType.text
+        ? object
+        : null;
   }
 
   SelectionFrame? get _edgeResizeFrame {
-    final objects = editor.selectedObjects;
-    if (objects.length != 1 ||
-        objects.single.locked ||
-        (objects.single.type != ObjectType.shape &&
-            objects.single.type != ObjectType.text)) {
+    final o = editor.selectionView.objects.singleOrNull;
+    if (o == null ||
+        o.locked ||
+        (o.type != ObjectType.shape && o.type != ObjectType.text)) {
       return null;
     }
-    final o = objects.single;
     return SelectionFrame(
       Rect.fromCenter(
         center: o.center,
@@ -623,7 +486,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   bool _selectionMoveAdmitted = false;
   double _boundedScale(double requested, {String? axis}) {
     var low = 0.05, high = 20.0;
-    for (final o in editor.transactionObjects.where((o) => !o.locked)) {
+    for (final o in editor.transactionSelection.objects.where(
+      (o) => !o.locked,
+    )) {
       for (final value in [
         if (axis != 'scaleY') o.scaleX.abs(),
         if (axis != 'scaleX') o.scaleY.abs(),
@@ -638,42 +503,28 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _transformHandle({
+    Offset delta = Offset.zero,
     double scale = 1,
     double scaleX = 1,
     double scaleY = 1,
     double rotation = 0,
-    required Offset pivot,
+    Offset? pivot,
     double axisRotation = 0,
-  }) {
-    if (_continuous) {
-      editor.transformSelectionAcrossPages(
-        scale: scale,
-        scaleX: scaleX,
-        scaleY: scaleY,
-        rotation: rotation,
-        pivot: pivot,
-        axisRotation: axisRotation,
-        gap: _layout.gap,
-      );
-    } else {
-      editor.transformSelection(
-        scale: scale,
-        scaleX: scaleX,
-        scaleY: scaleY,
-        rotation: rotation,
-        pivot: pivot,
-        axisRotation: axisRotation,
-        fromTransactionStart: true,
-      );
-    }
-  }
+  }) => editor.transformSelection(
+    delta: delta,
+    scale: scale,
+    scaleX: scaleX,
+    scaleY: scaleY,
+    rotation: rotation,
+    pivot: pivot,
+    axisRotation: axisRotation,
+    fromTransactionStart: true,
+    pageGap: _continuous ? _layout.gap : null,
+  );
 
   String? _handle;
-  InputTool? _restoreTool;
-  InputDevice? _handleDevice;
-  int _lastMoveMicros = 0;
+  bool _lassoHandle = false;
   Timer? _shapeHoldTimer;
-  int? _releaseMicros;
   bool _fitScheduled = false;
   bool _animateFit = false;
   bool _selectingPage = false, _fitting = false, _mediaScheduled = false;
@@ -681,8 +532,6 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   bool _resizeScheduled = false;
   Offset _resizeDelta = Offset.zero;
   late ContinuousPageLayout _layout;
-  late List<NotePage> _layoutSourcePages;
-  late Set<String> _layoutPageIds;
   late bool _scratchpadMode;
   final _scratchpadViews = <String, ({ViewportSnapshot view, Size size})>{};
   late final AnimationController _viewAnimation;
@@ -690,6 +539,8 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   Map<int, Offset> _pageReorderFrom = const {};
   Map<String, ({NotePage page, Offset position, double opacity})>
   _departingPages = const {};
+  // Only visible papers retain a before-frame, and only for the transition.
+  final _resizingPapers = <String, _PaperResizeFrame>{};
   late final AnimationController _rotationAnimation;
   late final Ticker _navigationRotationTicker;
   NavigationTransform? _navigationTransform, _pendingNavigation;
@@ -705,19 +556,23 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   ViewportSnapshot? _trackpadStart;
   Offset? _trackpadAnchor;
   int? _trackpadPointer;
-  BrushPreset? _strokeBrush;
   Timer? _mediaResolutionTimer;
   bool _mediaNeedsImmediate = false;
   int _mediaPlanCount = 0;
   @visibleForTesting
   int get mediaPlanCount => _mediaPlanCount;
-  String? _failedMediaSignature;
+  ({Map<String, String> pages, Map<String, ImagePixelDemand> images})?
+  _requestedMedia;
   DateTime? _mediaRetryAfter;
   EditorController get editor => widget.editor;
   ViewportController get viewport => widget.viewport;
   InteractionCoordinator get coordinator => widget.coordinator;
   bool get _continuous =>
       widget.focusDocument == null && !editor.notebook.scratchpadMode;
+  Iterable<String> get visiblePaperIds => _continuous
+      ? _layout.visiblePages(_documentViewport).map((i) => _layout.pages[i].id)
+      : [editor.page.id];
+
   bool get _scratchpad =>
       widget.focusDocument == null && editor.notebook.scratchpadMode;
   Offset get _pageOffset =>
@@ -810,7 +665,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   Rect? externalSelectionBounds(Offset global) {
-    final object = editor.selectedObjects.singleOrNull;
+    final object = editor.selectionView.objects.singleOrNull;
     if (object == null || object.locked) return null;
     final frame = _currentFrame;
     final box = context.findRenderObject();
@@ -827,12 +682,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     final corners = frame.corners.map(
       (p) => box.localToGlobal(pageToScreen(p)),
     );
-    return Rect.fromLTRB(
-      corners.map((p) => p.dx).reduce(math.min),
-      corners.map((p) => p.dy).reduce(math.min),
-      corners.map((p) => p.dx).reduce(math.max),
-      corners.map((p) => p.dy).reduce(math.max),
-    );
+    return boundsOfPoints(corners);
   }
 
   bool placeExternalSelection(Offset origin, Offset destination) {
@@ -850,28 +700,6 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
 
   Offset pageToScreen(Offset point) =>
       viewport.documentToScreen(point + _pageOffset);
-  bool _canPresentInkSeparately() {
-    // Platform views are composed after Skia samples a glass backdrop.
-    // Route marks inside that sampling footprint through Flutter instead.
-    final allow = widget.canSeparateInk, bounds = _preview.bounds;
-    if (allow == null ||
-        bounds == null ||
-        _preview.tool != InputTool.pen ||
-        _preview.shape != null ||
-        _waitingInk.strokes.any((s) => s.visible) ||
-        _currentFrame != null) {
-      return false;
-    }
-    final box = context.findRenderObject();
-    if (box is! RenderBox || !box.attached || !box.hasSize) return false;
-    final local = MatrixUtils.transformRect(
-      viewport.matrix,
-      bounds
-          .inflate(inkRadiusFactor(_preview.brush) * _preview.brush.width + 1)
-          .shift(_pageOffset),
-    );
-    return allow(MatrixUtils.transformRect(box.getTransformTo(null), local));
-  }
 
   Rect get _documentViewport {
     return boundsOfPoints(_viewportCorners(viewport.snapshot));
@@ -1002,6 +830,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   bool get _hasDirectInput => (_canvases[editor] ?? {this}).any(
     (canvas) =>
         canvas._pointers.isNotEmpty ||
+        canvas.hasPendingPencilInput ||
         canvas.coordinator.hasActiveTransaction ||
         canvas.coordinator.fingerState != FingerState.idle,
   );
@@ -1157,11 +986,13 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _removeBrowserWheelZoom = installBrowserWheelZoom(_consumeBrowserWheelZoom);
     (_canvases[editor] ??= {}).add(this);
     _audit.setEnabled(featureEnabled(widget.settings, 'gestureAuditEnabled'));
-    SchedulerBinding.instance.addTimingsCallback(_auditFrame);
+    // Release builds never enable gesture diagnostics. Subscribing would still
+    // make the engine collect and deliver frame batches during navigation.
+    if (!kReleaseMode) {
+      SchedulerBinding.instance.addTimingsCallback(_auditFrame);
+    }
     _scratchpadMode = editor.notebook.scratchpadMode;
-    _layoutSourcePages = editor.notebook.pages;
-    _layout = ContinuousPageLayout(_layoutSourcePages);
-    _layoutPageIds = _layoutSourcePages.map((page) => page.id).toSet();
+    _layout = editor.pageLayout;
     _lastViewport = viewport.snapshot;
     _navigationRotationTicker = createTicker(_animateNavigationRotation);
     _attachNavigation(coordinator);
@@ -1179,6 +1010,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           if (status == AnimationStatus.completed) {
             _pageReorderFrom = const {};
             _departingPages = const {};
+            _clearPaperResize();
             _scheduleMedia();
           }
         });
@@ -1239,7 +1071,6 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         oldWidget.coordinator.cancelAll();
       }
       oldWidget.editor.cancelTransaction();
-      _finishHandle(coordinatorOverride: oldWidget.coordinator);
       _clearGesture();
       _pointers.clear();
       _blockedPointers.clear();
@@ -1250,7 +1081,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     }
     if (oldWidget.media != widget.media) {
       if (oldWidget.focusDocument == null) oldWidget.media.unpinPage();
-      _resourceSignature = null;
+      _requestedMedia = null;
       _mediaResolutionTimer?.cancel();
     }
     if (oldWidget.focusDocument != widget.focusDocument) {
@@ -1275,29 +1106,16 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _editorChanged() {
-    final pages = editor.notebook.pages;
-    // Notebook owns an unmodifiable list and NotePage's geometry is final.
-    // Equal members therefore preserve both the page models and their layout.
-    final samePages =
-        identical(pages, _layoutSourcePages) ||
-        listEquals(pages, _layoutSourcePages);
     final modeChanged = _scratchpadMode != editor.notebook.scratchpadMode;
     final wasScratchpad = _scratchpadMode && widget.focusDocument == null;
     _scratchpadMode = editor.notebook.scratchpadMode;
     final previousLayout = _layout;
-    final previousIndex = _pageId == null
-        ? -1
-        : samePages && _pageId == editor.page.id
-        ? editor.pageIndex
-        : _layout.pages.indexWhere((p) => p.id == _pageId);
-    final previousOffset = previousIndex >= 0
-        ? _layout.offsetOf(previousIndex)
-        : null;
-    final oldPageIds = _layoutPageIds;
+    final previousIndex = previousLayout.indexOf(_pageId);
+    final previousOffset = previousIndex < 0
+        ? null
+        : previousLayout.offsetOf(previousIndex);
     final previousView = _documentViewport;
-    final oldIndex = samePages
-        ? editor.pageIndex
-        : _layout.pages.indexWhere((p) => p.id == editor.page.id);
+    final oldIndex = previousLayout.indexOf(editor.page.id);
     final oldOffset = oldIndex >= 0 ? _layout.offsetOf(oldIndex) : null;
     if (wasScratchpad &&
         !_fitScheduled &&
@@ -1308,11 +1126,8 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         size: viewportSize,
       );
     }
-    if (!samePages) {
-      _layout = ContinuousPageLayout(pages);
-      _layoutPageIds = pages.map((page) => page.id).toSet();
-    }
-    _layoutSourcePages = pages;
+    _layout = editor.pageLayout;
+    final structureChanged = !identical(previousLayout.bounds, _layout.bounds);
     if (modeChanged && widget.focusDocument == null) {
       _stopViewAnimation();
       _stopNavigationRotation();
@@ -1326,7 +1141,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _fitting = true;
       viewport.pan(rotateOffset(offset * viewport.scale, viewport.rotation));
       _fitting = false;
-      _resourceSignature = null;
+      _requestedMedia = null;
     }
     if (_scribblePatches.isNotEmpty) {
       // Undo, redo or another edit on this paper must never blend in a stale
@@ -1344,37 +1159,16 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       }
       if (_scribblePatches.isEmpty) _clearScribbleFade();
     }
-    final currentPageIds = _layoutPageIds;
-    if (!samePages) {
-      _scratchpadViews.removeWhere((id, _) => !currentPageIds.contains(id));
-    }
-    final reordered =
-        !samePages &&
-        _continuous &&
-        _pageId == editor.page.id &&
-        oldOffset != null &&
-        !_sameRetainedPageOrder(previousLayout, oldPageIds, currentPageIds);
-    final removed =
-        !samePages &&
-        _continuous &&
-        oldPageIds.difference(currentPageIds).isNotEmpty;
-    final retargetDeletion =
-        !samePages &&
-        _continuous &&
-        _departingPages.isNotEmpty &&
-        !setEquals(oldPageIds, currentPageIds);
-    final animateStructure = reordered || removed || retargetDeletion;
+    // Only a structural edit can start or retarget a page transition.
+    // Appending a stroke never allocates before/after sets of page IDs.
+    final motion = structureChanged
+        ? _updatePageOrder(previousLayout)
+        : _PageMotion.none;
     final documentShift = _pageId == editor.page.id && oldOffset != null
         ? _pageOffset - oldOffset
         : Offset.zero;
-    if (!samePages) {
-      _appearingPages.addEntries(
-        currentPageIds
-            .difference(oldPageIds)
-            .map((id) => MapEntry(id, (from: 0.0, shown: 0.0))),
-      );
-    }
     final sameSheet = !modeChanged && _continuous && _pageId == editor.page.id;
+    ViewportSnapshot? paperViewStart, paperViewEnd;
     if (sameSheet &&
         oldOffset != null &&
         editor.page.background.kind == BackgroundKind.markdown &&
@@ -1397,15 +1191,17 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           scale /
           (previousLayout.pages[oldIndex].height * viewport.scale);
       final top = oldTop < 0 ? oldTop * heightRatio : oldTop;
+      paperViewStart = viewport.snapshot;
       _fitting = true;
       viewport.setTransform(
         translation: Offset(0, top) - _pageOffset * scale,
         scale: scale,
         rotation: 0,
       );
+      paperViewEnd = viewport.snapshot;
       _fitting = false;
     } else if (sameSheet && oldOffset != null && oldOffset != _pageOffset) {
-      if (animateStructure) _stopViewAnimation();
+      if (motion != _PageMotion.none) _stopViewAnimation();
       _fitting = true;
       viewport.pan(
         rotateOffset(
@@ -1415,28 +1211,34 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       );
       _fitting = false;
     }
-    if (animateStructure) {
-      _captureDepartingPages(
-        previousLayout,
-        previousView,
-        currentPageIds,
-        documentShift,
-      );
+    if (motion != _PageMotion.none) {
+      _capturePaperResize(previousLayout, previousView);
+      if (_continuous) {
+        _captureDepartingPages(previousLayout, previousView, documentShift);
+      }
       _startPageReorder(previousLayout, previousView, documentShift);
+      if (paperViewStart != null && paperViewEnd != null) {
+        _viewStart = ViewportSnapshot(
+          paperViewStart.translation -
+              rotateOffset(
+                documentShift * paperViewStart.scale,
+                paperViewStart.rotation,
+              ),
+          paperViewStart.scale,
+          paperViewStart.rotation,
+        );
+        _viewEnd = paperViewEnd;
+        _viewAnimation.forward(from: 0);
+      }
     } else if ((_pageReorderFrom.isNotEmpty || _departingPages.isNotEmpty) &&
         (_pageId != editor.page.id ||
-            (!samePages &&
+            (structureChanged &&
                 !listEquals(previousLayout.bounds, _layout.bounds)))) {
       _finishPageReorder();
     }
-    if (!samePages) {
-      _appearingPages.removeWhere((id, _) => !currentPageIds.contains(id));
-    }
     if (_pageId != editor.page.id) {
-      // Focusing the paper under this queued down is part of input replay;
-      // it must not cancel the remaining physical strokes. Explicit navigation
-      // and lifecycle changes still invalidate pending input.
-      if (!(_selectingPage && _replayingQueuedDown)) _invalidatePencilHistory();
+      // Focusing another visible sheet does not change captured coordinates.
+      if (!_selectingPage) _invalidatePencilHistory();
       final hadPage = _pageId != null;
       // Set identity before cancellation, which may synchronously notify again.
       _pageId = editor.page.id;
@@ -1447,8 +1249,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         coordinator.cancelAll();
       }
       _clearGesture();
-      _finishHandle();
-      _resourceSignature = null;
+      _requestedMedia = null;
       if (!_selectingPage) {
         if (hadPage &&
             _continuous &&
@@ -1456,7 +1257,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
             previousOffset != null &&
             !_fitScheduled) {
           _translateToPage(previousOffset);
-        } else if (!retargetDeletion) {
+        } else if (motion != _PageMotion.retargetDeletion) {
           _scheduleFit(animate: hadPage);
         }
       }
@@ -1464,28 +1265,47 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _scheduleMedia();
   }
 
-  bool _sameRetainedPageOrder(
-    ContinuousPageLayout previous,
-    Set<String> before,
-    Set<String> after,
-  ) {
-    // Reordering may replenish automatic blank pages. Their appearance must
-    // not suppress the movement of the existing pages.
-    var oldIndex = 0;
+  _PageMotion _updatePageOrder(ContinuousPageLayout previous) {
+    _scratchpadViews.removeWhere((id, _) => !_layout.contains(id));
+    _appearingPages.removeWhere((id, _) => !_layout.contains(id));
+    var retained = 0, last = -1;
+    var reordered = false;
     for (final page in _layout.pages) {
-      if (!before.contains(page.id)) continue;
-      while (!after.contains(previous.pages[oldIndex].id)) {
-        oldIndex++;
+      final index = previous.indexOf(page.id);
+      if (index < 0) {
+        _appearingPages[page.id] = (from: 0.0, shown: 0.0);
+      } else {
+        retained++;
+        if (index < last) reordered = true;
+        last = index;
       }
-      if (previous.pages[oldIndex++].id != page.id) return false;
     }
-    return true;
+    final resized = _layout.pages.any((page) {
+      final old = previous.indexOf(page.id);
+      return old >= 0 && previous.pages[old].size != page.size;
+    });
+    if (!_continuous) {
+      return resized && _pageId == editor.page.id
+          ? _PageMotion.move
+          : _PageMotion.none;
+    }
+    final deleted = retained < previous.pages.length;
+    final inserted = retained < _layout.pages.length;
+    if (_departingPages.isNotEmpty && (deleted || inserted)) {
+      return _PageMotion.retargetDeletion;
+    }
+    if (resized ||
+        previous.pageGap != _layout.pageGap ||
+        deleted ||
+        (reordered && _pageId == editor.page.id)) {
+      return _PageMotion.move;
+    }
+    return _PageMotion.none;
   }
 
   void _captureDepartingPages(
     ContinuousPageLayout previous,
     Rect view,
-    Set<String> currentIds,
     Offset shift,
   ) {
     final progress = Curves.easeInOutCubic.transform(
@@ -1508,7 +1328,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       ..._pageReorderFrom.keys,
     }) {
       final page = previous.pages[index];
-      if (currentIds.contains(page.id)) continue;
+      if (_layout.contains(page.id)) continue;
       final target = previous.offsetOf(index);
       final from = _pageReorderFrom[index];
       departing[page.id] = (
@@ -1532,28 +1352,29 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _finishPageReorder();
       return;
     }
-    final oldIndices = {
-      for (var i = 0; i < previous.pages.length; i++) previous.pages[i].id: i,
-    };
     final oldVisible = {
-      for (final index in previous.visiblePages(previousView))
-        previous.pages[index].id,
+      for (final index
+          in _continuous
+              ? previous.visiblePages(previousView)
+              : [previous.indexOf(editor.page.id)])
+        if (index >= 0) previous.pages[index].id,
       for (final index in _pageReorderFrom.keys) previous.pages[index].id,
     };
-    final nextVisible = _layout.visiblePages(_documentViewport).toSet();
+    final nextVisible = _continuous
+        ? _layout.visiblePages(_documentViewport).toSet()
+        : {editor.pageIndex};
     final progress = Curves.easeInOutCubic.transform(
       _pageReorderAnimation.value,
     );
     final from = <int, Offset>{};
-    for (var index = 0; index < _layout.pages.length; index++) {
+    for (final id in oldVisible.followedBy(_departingPages.keys)) {
+      final index = _layout.indexOf(id);
+      if (index >= 0) nextVisible.add(index);
+    }
+    for (final index in nextVisible) {
       final id = _layout.pages[index].id;
-      if (!oldVisible.contains(id) &&
-          !nextVisible.contains(index) &&
-          !_departingPages.containsKey(id)) {
-        continue;
-      }
-      final oldIndex = oldIndices[id];
-      if (oldIndex == null) {
+      final oldIndex = previous.indexOf(id);
+      if (oldIndex < 0) {
         // Undo resurrects a paper that is still fading. Transfer the displayed
         // frame to the live paper; do not draw a stationary duplicate beneath it.
         final returning = _departingPages[id];
@@ -1566,21 +1387,24 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         }
         continue;
       }
-      final oldPosition = previous.offsetOf(oldIndex);
+      final oldPosition = _continuous
+          ? previous.offsetOf(oldIndex)
+          : Offset.zero;
       final earlier = _pageReorderFrom[oldIndex];
       final position =
           (earlier == null
               ? oldPosition
               : Offset.lerp(earlier, oldPosition, progress)!) +
           documentShift;
-      if (position != _layout.offsetOf(index)) from[index] = position;
+      final target = _continuous ? _layout.offsetOf(index) : Offset.zero;
+      if (position != target || _resizingPapers.containsKey(id)) {
+        from[index] = position;
+      }
     }
-    final liveIds = _layout.pages.map((page) => page.id).toSet();
-    _departingPages = {
-      for (final entry in _departingPages.entries)
-        if (!liveIds.contains(entry.key)) entry.key: entry.value,
-    };
-    if (from.isEmpty && _departingPages.isEmpty) {
+    if (_departingPages.isNotEmpty) {
+      _departingPages.removeWhere((id, _) => _layout.contains(id));
+    }
+    if (from.isEmpty && _departingPages.isEmpty && _resizingPapers.isEmpty) {
       _finishPageReorder();
       return;
     }
@@ -1589,25 +1413,191 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _finishPageReorder() {
-    if (_pageReorderFrom.isEmpty && _departingPages.isEmpty) return;
+    if (_pageReorderFrom.isEmpty &&
+        _departingPages.isEmpty &&
+        _resizingPapers.isEmpty) {
+      return;
+    }
     _pageReorderFrom = const {};
     _departingPages = const {};
+    _clearPaperResize();
     _pageReorderAnimation.value = 1;
   }
 
-  int _pdfPixelsFor(NotePage page) => pdfDisplayPixels(
-    pageSize: page.size,
-    crop: page.background.crop,
-    scale: viewport.scale,
-    devicePixelRatio: MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1,
-  );
+  void _releasePaperFrame(Picture picture) {
+    // The previous widget tree can still paint in this frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) => picture.dispose());
+  }
+
+  void _clearPaperResize() {
+    for (final frame in _resizingPapers.values) {
+      _releasePaperFrame(frame.picture);
+    }
+    _resizingPapers.clear();
+  }
+
+  void _capturePaperResize(ContinuousPageLayout previous, Rect view) {
+    final progress = Curves.easeInOutCubic.transform(
+      _pageReorderAnimation.value,
+    );
+    final visible = _continuous
+        ? {
+            ...previous.visiblePages(view),
+            for (final i in _layout.visiblePages(_documentViewport))
+              if (previous.indexOf(_layout.pages[i].id) case final old
+                  when old >= 0)
+                old,
+            ..._pageReorderFrom.keys,
+          }
+        : {previous.indexOf(editor.page.id)};
+    final frames = <String, _PaperResizeFrame>{};
+    for (final index in visible) {
+      if (index < 0) continue;
+      final page = previous.pages[index];
+      final nextIndex = _layout.indexOf(page.id);
+      if (nextIndex < 0) continue;
+      final next = _layout.pages[nextIndex];
+      final earlier = _resizingPapers[page.id];
+      final rewrapped =
+          page.background.kind == BackgroundKind.markdown &&
+          next.background.kind == BackgroundKind.markdown &&
+          widget.media.markdown.key(page) != widget.media.markdown.key(next);
+      if (page.size == next.size && !rewrapped && earlier == null) continue;
+      final size = earlier == null
+          ? page.size
+          : Size.lerp(earlier.size, page.size, progress)!;
+      final targetPosition = _continuous
+          ? previous.offsetOf(index)
+          : Offset.zero;
+      final from = _pageReorderFrom[index];
+      final position = from == null
+          ? targetPosition
+          : Offset.lerp(from, targetPosition, progress)!;
+      final region = view
+          .shift(-position)
+          .inflate(120)
+          .intersect(
+            Offset.zero &
+                Size(
+                  math.max(size.width, page.width),
+                  math.max(size.height, page.height),
+                ),
+          );
+      final current = _paperKeys[page.id]?.currentState?.captureBeforeEdit(
+        page,
+        region.intersect(Offset.zero & page.size),
+      );
+      final recorder = PictureRecorder();
+      final canvas = Canvas(recorder)
+        ..clipRect(region)
+        ..clipRect(Offset.zero & size);
+      final color = Color(paperDisplayColor(page.background));
+      void paintCurrent() {
+        canvas.drawRect(Offset.zero & size, Paint()..color = color);
+        if (current != null) {
+          canvas.drawPicture(current);
+        } else {
+          // Multiple commands can arrive before the target has built once.
+          NotePainter(
+            page: page,
+            media: widget.media,
+            inkCache: _cache,
+            inkViewport: region,
+            pdfPixels: _pdfPixelsFor(page),
+            allowBackgroundPreview: true,
+          ).paint(canvas, page.size);
+        }
+      }
+
+      if (earlier == null) {
+        paintCurrent();
+      } else {
+        canvas.drawRect(Offset.zero & size, Paint()..color = earlier.color);
+        canvas.drawPicture(earlier.picture);
+        canvas.saveLayer(
+          region,
+          Paint()..color = Colors.white.withValues(alpha: progress),
+        );
+        paintCurrent();
+        canvas.restore();
+      }
+      if (current != null) _releasePaperFrame(current);
+      frames[page.id] = _PaperResizeFrame(
+        recorder.endRecording(),
+        size,
+        earlier == null ? color : Color.lerp(earlier.color, color, progress)!,
+      );
+    }
+    _clearPaperResize();
+    _resizingPapers.addAll(frames);
+  }
+
+  Widget _resizingPaper(
+    int index, {
+    required Widget child,
+    required double progress,
+  }) {
+    final page = _layout.pages[index];
+    final frame = _resizingPapers[page.id];
+    if (frame == null) return child;
+    final size = Size.lerp(frame.size, page.size, progress)!;
+    return SizedBox(
+      key: ValueKey('paper-resize-${page.id}'),
+      width: size.width,
+      height: size.height,
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            CustomPaint(painter: _PaperFramePainter(frame)),
+            Opacity(
+              key: ValueKey('paper-resize-target-${page.id}'),
+              opacity: progress,
+              // Both frames are opaque across the interpolated paper, so
+              // source-over is an exact crossfade, never a fade via the desk.
+              child: ColoredBox(
+                color: Color(paperDisplayColor(page.background)),
+                child: OverflowBox(
+                  alignment: Alignment.topLeft,
+                  minWidth: page.width,
+                  maxWidth: page.width,
+                  minHeight: page.height,
+                  maxHeight: page.height,
+                  child: child,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  int _pdfPixelsFor(NotePage page) {
+    final demand = _pdfDemand(page);
+    return widget.focusDocument == null
+        ? math.min(pdfPreviewLimit, demand)
+        : demand;
+  }
+
+  int _pdfDemand(NotePage page) {
+    // Only PDFs are keyed by render resolution. Markdown is vector paper;
+    // bitmap assets have their own visible-image demand calculation.
+    if (page.background.kind != BackgroundKind.pdf) return 1600;
+    return pdfDisplayPixels(
+      pageSize: page.size,
+      crop: page.background.crop,
+      scale: viewport.scale,
+      devicePixelRatio: MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1,
+    );
+  }
 
   Map<String, ImagePixelDemand> _visibleImageDemands(List<NotePage> pages) {
     final result = <String, ImagePixelDemand>{};
     final dpr = MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1;
     final view = _documentViewport;
     for (final page in pages) {
-      final index = _layout.pages.indexWhere((p) => p.id == page.id);
+      final index = _layout.indexOf(page.id);
       final offset = !_continuous
           ? Offset.zero
           : index >= 0
@@ -1647,7 +1637,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         if (mounted) setState(() => _rasterViewSettled = true);
       });
     }
-    _audit.applied(_auditCanvas, viewport.snapshot);
+    if (_audit.enabled) _audit.applied(_auditCanvas, viewport.snapshot);
     _scheduleMedia(settle: true);
     if (!_continuous) return;
     final previous = _lastViewport;
@@ -1673,6 +1663,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _scheduleMedia({bool settle = false}) {
+    if (settle && widget.focusDocument == null) {
+      widget.media.suspendPdfViewport();
+    }
     // A document/asset edit wins over viewport-only requests in the same frame.
     _mediaNeedsImmediate = _mediaNeedsImmediate || !settle;
     if (_mediaScheduled) return;
@@ -1686,7 +1679,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       if (immediate) {
         _prepareVisibleMedia();
       } else {
-        // Defer the O(objects) demand scan as well as decoding. During a pinch,
+        // Defer image demand planning as well as decoding. During a pinch,
         // the already cached preview remains on screen and only this timer moves.
         _mediaResolutionTimer = Timer(
           const Duration(milliseconds: 140),
@@ -1718,53 +1711,68 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       for (final index in indices)
         if (_pageOpacity(index) > 0) editor.notebook.pages[index],
       for (final entry in _departingPages.values)
-        if (!_layout.pages.any((page) => page.id == entry.page.id)) entry.page,
+        if (!_layout.contains(entry.page.id)) entry.page,
       for (final index in nearby) editor.notebook.pages[index],
     ];
-    final resolutions = {
-      for (final page in pages)
-        page.id: nearby.any((i) => editor.notebook.pages[i].id == page.id)
-            ? math.min(1024, _pdfPixelsFor(page))
-            : _pdfPixelsFor(page),
-    };
-    final imageDemands = _visibleImageDemands(pages);
-    final imageIds = imageDemands.keys.toList()..sort();
-    final imageSignature = imageIds
-        .map(
-          (id) => '$id:${imageDemands[id]!.width}:${imageDemands[id]!.height}',
-        )
-        .join(',');
-    final pageSignature = pages
-        .map(
-          (page) =>
-              '${page.id}:${page.background.kind.name}:'
-              '${widget.media.backgroundKey(page, pixels: resolutions[page.id]!)}',
-        )
-        .join('|');
-    final signature = '$pageSignature|images:$imageSignature';
-    if (signature == _failedMediaSignature &&
-        _mediaRetryAfter != null &&
-        DateTime.now().isBefore(_mediaRetryAfter!)) {
-      return;
+    final resolutions = <String, int>{};
+    final tiles = <NotePage, Rect>{};
+    final view = _documentViewport;
+    final preview = widget.focusDocument == null;
+    for (final page in pages) {
+      final demand = _pdfDemand(page);
+      final index = _layout.indexOf(page.id);
+      resolutions[page.id] = nearby.contains(index)
+          ? math.min(1024, demand)
+          : preview
+          ? math.min(pdfPreviewLimit, demand)
+          : demand;
+      if (preview && demand > pdfPreviewLimit && indices.contains(index)) {
+        final offset = _continuous ? _layout.offsetOf(index) : Offset.zero;
+        final rect = view.shift(-offset).intersect(Offset.zero & page.size);
+        if (!rect.isEmpty) tiles[page] = rect;
+      }
     }
-    if (signature == _resourceSignature) return;
-    _resourceSignature = signature;
-    widget.media
-        .preparePages(
-          pages,
-          pdfPixelsByPage: resolutions,
-          imageDemandsByAsset: imageDemands,
-          pin: widget.focusDocument == null,
-        )
-        .catchError((Object error) {
-          if (mounted && signature == _resourceSignature) {
-            // A failed request must not permanently suppress retries for this zoom.
-            _resourceSignature = null;
-            _failedMediaSignature = signature;
-            _mediaRetryAfter = DateTime.now().add(const Duration(seconds: 2));
-            showNotice(context, '底稿加载失败：$error');
-          }
-        });
+    final imageDemands = _visibleImageDemands(pages);
+    final backgrounds = {
+      for (final page in pages)
+        page.id: widget.media.backgroundKey(
+          page,
+          pixels: resolutions[page.id]!,
+        ),
+    };
+    // Compare actual demand. There is no reason to sort asset IDs or encode
+    // dimensions as strings on every pointer and document notification.
+    final previous = _requestedMedia;
+    if (previous == null ||
+        !mapEquals(previous.pages, backgrounds) ||
+        !mapEquals(previous.images, imageDemands) ||
+        (_mediaRetryAfter != null &&
+            !DateTime.now().isBefore(_mediaRetryAfter!))) {
+      _requestedMedia = (pages: backgrounds, images: imageDemands);
+      _mediaRetryAfter = null;
+      widget.media
+          .preparePages(
+            pages,
+            pdfPixelsByPage: resolutions,
+            imageDemandsByAsset: imageDemands,
+            pin: widget.focusDocument == null,
+          )
+          .catchError((Object error) {
+            if (mounted && identical(_requestedMedia?.pages, backgrounds)) {
+              _mediaRetryAfter = DateTime.now().add(const Duration(seconds: 2));
+              showNotice(context, '底稿加载失败：$error');
+            }
+          });
+    }
+    // A pan can cross a tile boundary without changing any full-page key.
+    if (preview) {
+      unawaited(
+        widget.media.preparePdfViewport(
+          tiles,
+          viewport.scale * (MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1),
+        ),
+      );
+    }
   }
 
   void _scheduleFit({bool animate = false}) {
@@ -1893,6 +1901,42 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _viewAnimation.forward(from: 0);
   }
 
+  bool get _continuousMarkdownFit =>
+      _continuous &&
+      editor.page.background.kind == BackgroundKind.markdown &&
+      editor.page.background.markdownContinuous;
+
+  double _markdownFitTop() {
+    if (!_continuousMarkdownFit) return 0;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return 0;
+    // The entire editor slides in. The status inset belongs to the route,
+    // not to its transient screen position during the first frame.
+    final scaffold = context
+        .findAncestorStateOfType<ScaffoldState>()
+        ?.context
+        .findRenderObject();
+    final paneTop = scaffold == null
+        ? 0.0
+        : box.localToGlobal(Offset.zero, ancestor: scaffold).dy;
+    final safeTop = math.max(0.0, MediaQuery.paddingOf(context).top - paneTop);
+    var top = safeTop;
+    for (final global in widget.magnifierObstacles?.call() ?? const <Rect>[]) {
+      final obstacle = Rect.fromPoints(
+        box.globalToLocal(global.topLeft),
+        box.globalToLocal(global.bottomRight),
+      );
+      if (obstacle.width >= obstacle.height &&
+          obstacle.right > 0 &&
+          obstacle.left < viewportSize.width &&
+          obstacle.bottom > safeTop &&
+          obstacle.top < safeTop + 44) {
+        top = math.max(top, obstacle.bottom + 8);
+      }
+    }
+    return top;
+  }
+
   void _fit({bool animate = false}) {
     if (viewportSize.isEmpty) return;
     _stopNavigationRotation();
@@ -1919,7 +1963,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       final target = ViewportSnapshot(
         Offset(
               (viewportSize.width - page.width * scale) / 2,
-              _scratchpad ? (viewportSize.height - page.height * scale) / 2 : 0,
+              _scratchpad
+                  ? (viewportSize.height - page.height * scale) / 2
+                  : _markdownFitTop(),
             ) -
             _pageOffset * scale,
         scale,
@@ -2001,7 +2047,6 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     coordinator.cancelAll();
     editor.cancelTransaction();
     _clearGesture();
-    _finishHandle();
   }
 
   void _scheduleShapeHold() {
@@ -2026,11 +2071,11 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       )) {
         return;
       }
-      final brush = _strokeBrush ?? widget.brush;
+      final brush = _preview.brush;
       _preview.setShape(
         recognizeHeldShape(
           _preview.points,
-          holdStartTime: _lastMoveMicros / 1000,
+          holdStartTime: _preview.lastMoveMicros / 1000,
           color: brush.color,
           width: brush.width,
         )?.copyWith(opacity: brush.opacity),
@@ -2039,23 +2084,20 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   }
 
   void _clearGesture({bool keepBlankSelection = false}) {
+    _finishHandle();
     _lassoMagnifierPosition.value = null;
     if (!keepBlankSelection) _blankSelection = null;
     _adaptiveEraser.reset();
     _adaptiveEraseActive = false;
     _eraserIdleTimer?.cancel();
     _eraserAnimation.stop();
-    _preview.eraserRadius = null;
     _shapeHoldTimer?.cancel();
     _activePageId = null;
-    _strokeBrush = null;
     _dragStart = null;
     _selectionMoveSnap.reset();
     _selectionMoveAdmitted = false;
     _gestureText = null;
     _lassoDragAdmitted = false;
-    _lastSignificantMove = null;
-    _releaseMicros = null;
     _preview.clear();
   }
 
@@ -2071,7 +2113,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _mediaResolutionTimer?.cancel();
     _rasterSettleTimer?.cancel();
     _shapeHoldTimer?.cancel();
-    SchedulerBinding.instance.removeTimingsCallback(_auditFrame);
+    if (!kReleaseMode) {
+      SchedulerBinding.instance.removeTimingsCallback(_auditFrame);
+    }
     _audit.detach(_auditCanvas);
     _auditTouches.clear();
     _canvases[editor]?.remove(this);
@@ -2081,20 +2125,20 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _detachNavigation(coordinator);
     _navigationRotationTicker.dispose();
     _viewAnimation.dispose();
+    _clearPaperResize();
     _pageReorderAnimation.dispose();
     _rotationAnimation.dispose();
     if (widget.focusDocument == null) widget.media.unpinPage();
     _cache.dispose();
     _inkRasters.dispose();
-    _waitingInk.dispose();
-    _preview.dispose();
+    _feedback.dispose();
     _lassoMagnifierPosition.dispose();
     super.dispose();
   }
 
-  InkPoint _ink(PointerSample sample) => InkPoint(
-    sample.position.dx,
-    sample.position.dy,
+  InkPoint _ink(PointerSample sample, [Offset? local]) => InkPoint(
+    (local ?? sample.position).dx,
+    (local ?? sample.position).dy,
     time: sample.timeStamp.inMicroseconds / 1000,
     pressure: sample.pressure,
     tilt: sample.tilt,
@@ -2144,46 +2188,40 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _rejectAction(action, 'unmounted');
       return;
     }
-    if (_continuous && action.samples.isNotEmpty) {
-      action = GestureAction(
-        kind: action.kind,
-        tool: action.tool,
-        device: action.device,
-        delta: action.delta,
-        samples: action.samples
-            .map((sample) => sample.at(sample.position - _pageOffset))
-            .toList(),
-      );
-    }
+    // Gesture history stays in document space. Only the live cursor and
+    // single-page operations need a point relative to the focused sheet.
+    final sample = action.sample;
+    Offset localPosition(PointerSample point) =>
+        _continuous ? point.position - _pageOffset : point.position;
+
     switch (action.kind) {
       case GestureActionKind.undo:
         _retainFrame(null);
         _clearGesture();
-        _finishHandle();
         editor.undo();
         return;
       case GestureActionKind.redo:
         _retainFrame(null);
         _clearGesture();
-        _finishHandle();
         editor.redo();
         return;
       case GestureActionKind.cancel:
-        if (_pencilCapture != null) _invalidatePencilHistory();
+        _discardPencilCapture(_pencilCapture);
+        _pencilCapture = null;
         _retainFrame(null);
         _cancelGestureTransaction();
         _clearGesture();
-        _finishHandle();
         return;
       case GestureActionKind.begin:
         if (editor.hasTransaction) editor.cancelTransaction();
-        final origin = action.sample?.position;
+        final origin = sample == null ? null : localPosition(sample);
         if (origin != null && _pageAcceptsInput(editor.pageIndex)) {
           _clearBlankSelection(origin, reversible: true);
         }
         // Lasso geometry may start in the visible desk/gutter around the paper.
         // Keep the complete polygon; only selectable page objects are queried.
-        if (origin == null ||
+        if (sample == null ||
+            origin == null ||
             !_pageAcceptsInput(editor.pageIndex) ||
             (action.tool != InputTool.lasso &&
                 _handle == null &&
@@ -2203,82 +2241,71 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
             (action.device == InputDevice.touch ||
                 action.device == InputDevice.stylus) &&
             featureEnabled(widget.settings, 'adaptiveEraser');
-        if (_adaptiveEraseActive && action.sample != null) {
-          _adaptiveEraser.add(
-            action.sample!.position * viewport.scale,
-            action.sample!.timeStamp,
-          );
+        if (_adaptiveEraseActive) {
+          _adaptiveEraser.add(origin * viewport.scale, sample.timeStamp);
           _scheduleEraserIdle();
         }
-        _preview.clear();
-        _preview.eraserRadius = _baseEraserRadius;
-        _preview.tool = action.tool;
-        _strokeBrush = widget.brush.copyWith(inkVersion: currentInkVersion);
-        _preview.brush = _strokeBrush!;
         _activePageId = editor.page.id;
-        _lastSignificantMove = action.sample?.position;
-        _lastMoveMicros = action.sample?.timeStamp.inMicroseconds ?? 0;
-        _releaseMicros = null;
         _gestureFrame = _currentFrame;
         _gestureEdgeFrame = _edgeResizeFrame;
         _gestureText = _selectedText;
         if (action.tool == InputTool.lasso) _retainFrame(null);
-        _dragStart = action.sample?.position;
+        _dragStart = origin;
         _selectionMoveAdmitted = false;
-        _selectionMoveSnap.begin(action.sample?.timeStamp ?? Duration.zero);
+        _selectionMoveSnap.begin(sample.timeStamp);
         if (action.tool == InputTool.move || action.tool == InputTool.eraser) {
           editor.beginTransaction(
             action.tool == InputTool.move ? '变换对象' : '擦除笔迹',
           );
         }
-        if (action.sample case final sample?) _preview.add(_ink(sample));
+        _preview.begin(
+          action.tool,
+          widget.brush.copyWith(inkVersion: currentInkVersion),
+          _baseEraserRadius,
+          _ink(sample, origin),
+          _pageOffset,
+          sample,
+        );
         _scheduleShapeHold();
         if (action.tool == InputTool.eraser) {
-          _erase(action.samples.map((s) => s.position).toList());
+          _erase([origin]);
         }
-        _updateLassoMagnifier(action);
+        _updateLassoMagnifier(action, origin);
         return;
       case GestureActionKind.update:
-        if (action.sample == null || _activePageId != editor.page.id) return;
-        final sample = action.sample!;
+        if (sample == null || _activePageId != editor.page.id) return;
+        // A proxy up can jump or report zero pressure. Keep it in the
+        // fallback history, never in the live hardware preview.
+        if (_pencilCapture?.upMicros != null) return;
+        final point = localPosition(sample);
         final previous = _preview.points.lastOrNull?.offset;
         if (_adaptiveEraseActive) {
           _adaptiveEraser.add(
-            sample.position * viewport.scale,
+            point * viewport.scale,
             sample.timeStamp,
             maximum: eraserMaxMultiplier(widget.settings),
           );
           _targetEraserRadius(_baseEraserRadius * _adaptiveEraser.multiplier);
           _scheduleEraserIdle();
         }
-        final capture = _pencilCapture;
-        if (capture == null) {
-          _preview.add(_ink(sample));
-        } else {
-          _preview.addObserved(_ink(sample));
-        }
-        if (capture != null) _requestLiveInk(capture);
-        if (_lastSignificantMove == null ||
-            (sample.position - _lastSignificantMove!).distance >
-                _shapeHoldTolerance / viewport.scale) {
-          _lastSignificantMove = sample.position;
-          _lastMoveMicros = sample.timeStamp.inMicroseconds;
+        _preview.observe(sample, _ink(sample, point), _pageOffset);
+        if (_pencilCapture case final capture?) _requestLiveInk(capture);
+        if (_preview.movedBeyondHold(sample, viewport.scale)) {
           _scheduleShapeHold();
         }
         if (action.tool == InputTool.eraser) {
-          _erase([?previous, sample.position]);
+          _erase([?previous, point]);
         }
         if (action.tool == InputTool.move) {
-          if (_restoreTool == InputTool.lasso && !_lassoDragAdmitted) {
+          if (_lassoHandle && !_lassoDragAdmitted) {
             _lassoDragAdmitted =
-                (sample.position - (_dragStart ?? sample.position)).distance *
-                    viewport.scale >
+                (point - (_dragStart ?? point)).distance * viewport.scale >
                 coordinator.tapSlop;
             if (!_lassoDragAdmitted) return;
           }
-          _moveSelection(sample.position, sample.timeStamp);
+          _moveSelection(point, sample.timeStamp);
         }
-        _updateLassoMagnifier(action);
+        _updateLassoMagnifier(action, point);
         return;
       case GestureActionKind.commit:
         if (_activePageId != editor.page.id) {
@@ -2289,73 +2316,48 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
             editor.cancelTransaction();
           }
           _clearGesture();
-          _finishHandle();
           return;
         }
         if ((action.tool == InputTool.lasso ||
-                (action.tool == InputTool.move &&
-                    _restoreTool == InputTool.lasso)) &&
+                (action.tool == InputTool.move && _lassoHandle)) &&
             _isLassoTap(action.samples)) {
           if (action.tool == InputTool.move) editor.cancelTransaction();
-          _selectLassoPoint(action.samples.last.position);
+          _selectLassoPoint(action.samples.last.position - _pageOffset);
           _clearGesture();
-          _finishHandle();
           return;
         }
-        final points = action.samples.map(_ink).toList();
-        final endMicros = math.max(
-          _releaseMicros ?? 0,
-          action.sample?.timeStamp.inMicroseconds ?? 0,
-        );
-        if (_usingCompletePencilHistory && points.isNotEmpty) {
-          // Sparse Flutter preview can miss a loop or movement before a hold.
-          // Re-evaluate both the hold and shape from the authoritative path.
-          _preview.setShape(null);
-          var anchor = points.first.offset;
-          _lastMoveMicros = (points.first.time * 1000).round();
-          for (final point in points.skip(1)) {
-            if ((point.offset - anchor).distance >
-                _shapeHoldTolerance / viewport.scale) {
-              anchor = point.offset;
-              _lastMoveMicros = (point.time * 1000).round();
-            }
-          }
-        }
-        if (action.tool == InputTool.pen && points.isNotEmpty) {
-          final global = points.map((p) => p.translated(_pageOffset)).toList();
-          final fragments = _continuous
-              ? _layout.splitInk(global, allowedPageIds: _rotationPages)
-              : null;
-          // Intent belongs to the whole input gesture. Page clipping controls
-          // where it may edit ink, never which reversals the classifier sees.
-          if (!_tryScribbleErase(points, action.device, fragments: fragments)) {
-            if (fragments != null &&
-                (fragments.length != 1 ||
-                    fragments[editor.pageIndex]?.length != 1)) {
-              editor.addInkAcrossPages(fragments, _strokeBrush ?? widget.brush);
-            } else {
-              final clipped = fragments?[editor.pageIndex]?.single ?? points;
-              _commitInk(clipped, endMicros - _lastMoveMicros);
-            }
+        if (action.tool == InputTool.pen && action.samples.isNotEmpty) {
+          final capture = _pencilCapture;
+          if (capture == null) {
+            _finishInk(
+              action.samples,
+              action.device,
+              _preview,
+              editor.pageIndex,
+            );
+          } else {
+            _sealPencil(capture, action.samples);
           }
         } else if (action.tool == InputTool.lasso) {
+          final polygon = [
+            for (final sample in action.samples) sample.position,
+          ];
           if (_continuous) {
             editor.selectLassoAcrossPages(
-              points.map((p) => p.offset + _pageOffset).toList(),
+              polygon,
               allowedPageIds: _rotationPages,
             );
           } else {
-            editor.selectLasso(points.map((p) => p.offset).toList());
+            editor.selectLasso(polygon);
           }
         } else if (action.tool == InputTool.eraser ||
             action.tool == InputTool.move) {
           editor.commitTransaction();
         }
         _clearGesture();
-        _finishHandle();
         return;
       case GestureActionKind.tap:
-        final point = action.sample?.position;
+        final point = sample == null ? null : localPosition(sample);
         if (point != null && _pageAcceptsInput(editor.pageIndex)) {
           _clearBlankSelection(point);
         }
@@ -2365,33 +2367,161 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
                 !(Offset.zero & editor.page.size).contains(point))) {
           _rejectAction(action, 'invalid-tap-or-page');
           _clearGesture();
-          _finishHandle();
           return;
         }
         if (action.tool == InputTool.lasso ||
-            (action.tool == InputTool.move &&
-                _restoreTool == InputTool.lasso)) {
+            (action.tool == InputTool.move && _lassoHandle)) {
           _selectLassoPoint(point);
         } else if (action.tool == InputTool.pen) {
-          editor.addInk([_ink(action.sample!)], widget.brush);
+          editor.addInk([_ink(sample!, point)], widget.brush);
         } else if (action.tool == InputTool.eraser) {
           _erase([point]);
         }
         _clearGesture();
-        _finishHandle();
         return;
     }
   }
 
-  void _updateLassoMagnifier(GestureAction action) {
-    final point = action.sample?.position;
+  // Seams have an ownership rule even if just one endpoint touches them.
+  bool _onPaper(int index, Rect bounds) =>
+      _pageAcceptsInput(index) &&
+      bounds.left > 0 &&
+      bounds.top > 0 &&
+      bounds.right < editor.notebook.pages[index].width &&
+      bounds.bottom < editor.notebook.pages[index].height;
+
+  // Release the physical pointer now. History reads may overlap, but only
+  // completed strokes enter document history, in the order they were lifted.
+  void _sealPencil(_PencilCapture capture, List<PointerSample> observed) {
+    _pencilCapture = null;
+    final previous = _feedback.pending.lastOrNull?.committed;
+    _feedback.pending.add(capture);
+    _feedback.current = _Preview(_feedback.repaint);
+    final saved = _blankSelection;
+    final result = _readHistory(capture, capture.upMicros!);
+
+    Future<void> commit() async {
+      try {
+        if (previous != null) await previous;
+        final history = await result;
+        if (!mounted || capture.discarded) return;
+        if (history?.cancelled == true) {
+          if (saved != null &&
+              _activePageId == null &&
+              _feedback.pending.length == 1) {
+            _restoreBlankSelection(saved);
+          }
+          return;
+        }
+        final samples = history?.toPointerSamples(
+          pointer: capture.pointer,
+          toLocal: capture.toDocument,
+          capturedRotation: capture.rotation,
+        );
+        _finishInk(
+          samples ?? observed,
+          InputDevice.stylus,
+          capture.preview,
+          capture.page,
+          native: samples != null,
+          failed: capture.error != null,
+        );
+        if (capture.error != null && mounted) {
+          showNotice(context, '部分触控笔历史采样读取失败，已保留当前笔画。');
+        }
+      } finally {
+        _discardPencilCapture(capture);
+        if (_feedback.pending.remove(capture)) {
+          _feedback.repaint();
+          while (!hasPendingPencilInput && _deferredInput.isNotEmpty) {
+            _deferredInput.removeFirst()();
+          }
+        }
+      }
+    }
+
+    capture.committed = commit();
+  }
+
+  void _finishInk(
+    List<PointerSample> samples,
+    InputDevice device,
+    _Preview stroke,
+    int source, {
+    bool native = false,
+    bool failed = false,
+  }) {
+    final page = editor.notebook.pages[source];
+    final origin = _continuous ? _layout.offsetOf(source) : Offset.zero;
+    if (native) {
+      // The authoritative path can reveal a loop or movement before a hold.
+      stroke.setShape(null);
+      stroke._holdAnchor = samples.first;
+      for (final sample in samples.skip(1)) {
+        stroke.movedBeyondHold(sample, viewport.scale);
+      }
+    }
+    final region = stroke.bounds;
+    final inside = !_continuous || (region != null && _onPaper(source, region));
+    final local = inside && !native
+        ? stroke.takeLocalStroke(samples, origin)
+        : null;
+    final fragments = local != null
+        ? {
+            source: [local],
+          }
+        : _continuous
+        ? _layout.splitInk(samples.map(_ink), allowedPageIds: _rotationPages)
+        : {
+            source: [samples.map(_ink).toList()],
+          };
+    if (!failed &&
+        (device == InputDevice.stylus || device == InputDevice.touch) &&
+        featureEnabled(widget.settings, 'smartErase') &&
+        widget.recognizer != null &&
+        _audit.operation(
+          _auditCanvas,
+          GestureAuditOperation.scribblePipeline,
+          objectCount: () =>
+              editor.notebook.pages.fold(0, (n, p) => n + p.objects.length),
+          samples: samples.length,
+          run: () => _runScribbleErase(
+            samples,
+            fragments,
+            stroke,
+            origin,
+            local != null,
+          ),
+        )) {
+      return;
+    }
+    if (fragments.length != 1 || fragments[source]?.length != 1) {
+      editor.addInkAcrossPages(fragments, stroke.brush);
+      return;
+    }
+    final points = fragments[source]!.single;
+    final hold = samples.last.timeStamp.inMicroseconds - stroke.lastMoveMicros;
+    NoteObject? shape;
+    if (!failed &&
+        widget.settings['shapeAssist'] != false &&
+        (stroke.shape != null || hold >= 400000)) {
+      shape =
+          stroke.shape ??
+          recognizeHeldShape(
+            points,
+            holdStartTime: stroke.lastMoveMicros / 1000,
+            color: stroke.brush.color,
+            width: stroke.brush.width,
+          );
+    }
+    editor.addInk(points, stroke.brush, pageId: page.id, shape: shape);
+  }
+
+  void _updateLassoMagnifier(GestureAction action, Offset point) {
     final lasso =
         action.tool == InputTool.lasso ||
-        (action.tool == InputTool.move &&
-            _restoreTool == InputTool.lasso &&
-            _lassoDragAdmitted);
-    _lassoMagnifierPosition.value =
-        action.device == InputDevice.touch && lasso && point != null
+        (action.tool == InputTool.move && _lassoHandle && _lassoDragAdmitted);
+    _lassoMagnifierPosition.value = action.device == InputDevice.touch && lasso
         ? pageToScreen(point)
         : null;
   }
@@ -2465,9 +2595,12 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _retainFrame(explicitFrame);
     }
     _blankSelection = null;
+    if (saved != null) _restoreBlankSelection(saved);
+  }
+
+  void _restoreBlankSelection(_BlankSelection saved) {
     // A new page/explicit selection wins over an interrupted preview.
-    if (saved == null ||
-        editor.page.id != saved.pageId ||
+    if (editor.page.id != saved.pageId ||
         editor.selectionRevision != saved.revision ||
         editor.hasSelection) {
       return;
@@ -2476,61 +2609,26 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _retainFrame(saved.frame);
   }
 
-  bool _tryScribbleErase(
-    List<InkPoint> points,
-    InputDevice device, {
-    Map<int, List<List<InkPoint>>>? fragments,
-  }) {
-    if ((device != InputDevice.stylus && device != InputDevice.touch) ||
-        _forceObservedInk ||
-        !featureEnabled(widget.settings, 'smartErase') ||
-        widget.recognizer == null ||
-        points.isEmpty) {
-      return false;
-    }
-    return _audit.operation(
-      _auditCanvas,
-      GestureAuditOperation.scribblePipeline,
-      objectCount: () =>
-          editor.notebook.pages.fold(0, (n, p) => n + p.objects.length),
-      samples: points.length,
-      run: () => _runScribbleErase(points, fragments: fragments),
-    );
-  }
-
   bool _runScribbleErase(
-    List<InkPoint> points, {
-    Map<int, List<List<InkPoint>>>? fragments,
-  }) {
-    final path = points.map((p) => p.offset).toList();
-    final pagePaths = fragments == null
-        ? {
-            editor.pageIndex: [path],
-          }
-        : {
-            for (final entry in fragments.entries)
-              entry.key: entry.value
-                  .map((part) => part.map((p) => p.offset).toList())
-                  .toList(),
-          };
-    final hasTarget = pagePaths.entries.any((entry) {
-      final page = editor.notebook.pages[entry.key];
-      return entry.value.any((part) {
+    List<PointerSample> samples,
+    Map<int, List<List<InkPoint>>> fragments,
+    _Preview stroke,
+    Offset origin,
+    bool uncut,
+  ) {
+    final pagePaths = _offsetPaths(fragments);
+    final path = uncut
+        ? pagePaths.values.single.single
+        : [for (final sample in samples) sample.position - origin];
+    final hasTarget = pagePaths.entries.any(
+      (entry) => entry.value.any((part) {
         if (part.isEmpty) return false;
-        final bounds = boundsOfPoints(part).inflate(10);
-        final ids = entry.key == editor.pageIndex
-            ? editor.spatialIndex.query(bounds)
-            : null;
-        if (ids != null && ids.isEmpty) return false;
-        return page.objects.any(
-          (object) =>
-              object.type == ObjectType.ink &&
-              !object.locked &&
-              (ids == null || ids.contains(object.id)) &&
-              objectBounds(object).overlaps(bounds),
+        final bounds = (uncut ? stroke.bounds! : boundsOfPoints(part)).inflate(
+          10,
         );
-      });
-    });
+        return editor.hasEditableInk(entry.key, bounds);
+      }),
+    );
     final sensitivity = resolveScribbleSensitivity(
       widget.settings['scribbleSensitivity'],
     );
@@ -2542,7 +2640,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       run: () => widget.recognizer!.classify(
         path,
         hasInkTargets: hasTarget,
-        durationMs: points.last.time - points.first.time,
+        durationMs:
+            (samples.last.timeStamp - samples.first.timeStamp).inMicroseconds /
+            1000,
         sensitivity: sensitivity,
         hasOpposingInkContact: (axis) => hasOpposingScribbleInkContact([
           for (final entry in pagePaths.entries)
@@ -2557,7 +2657,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
             ScribbleRepeatPage(
               clip: Offset.zero & editor.notebook.pages[entry.key].size,
               offset: _continuous
-                  ? _layout.offsetOf(entry.key) - _pageOffset
+                  ? _layout.offsetOf(entry.key) - origin
                   : Offset.zero,
               objects: editor.notebook.pages[entry.key].objects,
             ),
@@ -2566,29 +2666,15 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     );
     if (!result.isErase) return false;
     final before = editor.notebook.pages;
-    final sourceIndex = editor.pageIndex;
-    final brush = _strokeBrush ?? widget.brush;
     final changed = _audit.operation(
       _auditCanvas,
       GestureAuditOperation.scribbleErase,
       objectCount: () =>
           editor.notebook.pages.fold(0, (n, p) => n + p.objects.length),
       samples: path.length,
-      run: () =>
-          pagePaths.length == 1 && pagePaths[editor.pageIndex]?.length == 1
-          ? editor.eraseScribble(pagePaths[editor.pageIndex]!.single)
-          : editor.eraseScribbleAcrossPages(pagePaths),
+      run: () => editor.eraseScribbleAcrossPages(pagePaths),
     );
-    if (changed) {
-      _showScribbleFade(
-        before,
-        fragments ??
-            {
-              sourceIndex: [points],
-            },
-        brush,
-      );
-    }
+    if (changed) _showScribbleFade(before, fragments, stroke.brush);
     return changed;
   }
 
@@ -2636,44 +2722,6 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         view._scribblePatches = patches;
       });
       view._scribbleFade.forward(from: 0);
-    }
-  }
-
-  void _commitInk(List<InkPoint> points, int holdMicros) {
-    if (_forceObservedInk) {
-      editor.addInk(points, _strokeBrush ?? widget.brush);
-      return;
-    }
-    final brush = _strokeBrush ?? widget.brush;
-    NoteObject? shape;
-    if (widget.settings['shapeAssist'] != false &&
-        (_preview.shape != null || holdMicros >= 400000)) {
-      shape =
-          _preview.shape ??
-          recognizeHeldShape(
-            points,
-            holdStartTime: _lastMoveMicros / 1000,
-            color: brush.color,
-            width: brush.width,
-          );
-    }
-    if (shape != null) {
-      // Two history entries let one undo restore the user's original trajectory.
-      final ink = editor.addInk(points, brush);
-      editor.updatePage(
-        editor.page.copyWith(
-          objects: [
-            for (final object in editor.page.objects)
-              if (object.id == ink.id)
-                shape.copyWith(opacity: brush.opacity)
-              else
-                object,
-          ],
-        ),
-        label: '规整图形',
-      );
-    } else {
-      editor.addInk(points, brush);
     }
   }
 
@@ -2728,7 +2776,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           pivot: pivot,
           axisRotation: shape.angle,
         );
-        final object = editor.selectedObjects.single;
+        final object = editor.selectionView.objects.single;
         final angle = _gestureFrame?.angle ?? 0;
         _retainFrame(
           SelectionFrame(
@@ -2778,8 +2826,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     bool allowMove = true,
   }) {
     if (widget.settings['objectSnap'] != false) {
-      final selected = editor.transactionObjects.where((o) => !o.locked);
-      final bounds = selectionBoundsOf(selected);
+      final bounds = editor.transactionSelection.editableBounds;
       if (bounds != null) {
         if (time != null) {
           delta = _selectionMoveSnap.update(
@@ -2804,11 +2851,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       }
     }
     if (!allowMove) return;
-    if (_continuous) {
-      editor.moveSelectionAcrossPages(delta, gap: _layout.gap);
-    } else {
-      editor.transformSelection(delta: delta, fromTransactionStart: true);
-    }
+    _transformHandle(delta: delta);
     _retainFrame(
       _canTransformSelection ? _gestureFrame?.transformed(delta: delta) : null,
     );
@@ -2857,45 +2900,38 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   void _performErase(List<Offset> path) {
     final radius = _effectiveEraserRadius;
     final whole = widget.settings['eraserMode'] == 'whole';
-    if (_continuous) {
-      final fragments = _layout.splitInk(
-        path
-            .map(
-              (point) => InkPoint(
-                point.dx + _pageOffset.dx,
-                point.dy + _pageOffset.dy,
-              ),
-            )
-            .toList(),
-        allowedPageIds: _rotationPages,
-      );
-      editor.eraseAcrossPages(
-        {
-          for (final entry in fragments.entries)
-            entry.key: entry.value
-                .map((part) => part.map((p) => p.offset).toList())
-                .toList(),
-        },
-        radius: radius,
-        wholeStroke: whole,
-      );
-    } else {
+    if (!_continuous || _onPaper(editor.pageIndex, boundsOfPoints(path))) {
       editor.erase(path, radius: radius, wholeStroke: whole);
+      return;
     }
-  }
-
-  PointerSample _routedSample(PointerEvent event, _PencilCapture? capture) {
-    final point = sample(event);
-    if (capture == null || !capture.freezeFlutter) return point;
-    // Queued proxy events use the same frozen frame as their native history.
-    // Reproject to the current screen once; the coordinator owns document space.
-    return point.copyWith(
-      position: viewport.documentToScreen(
-        capture.view.screenToDocument(point.position),
-      ),
-      orientation: point.orientation - capture.rotation + viewport.rotation,
+    final origin = _pageOffset;
+    final fragments = _layout.splitInk(
+      path.map((point) => InkPoint(point.dx + origin.dx, point.dy + origin.dy)),
+      allowedPageIds: _rotationPages,
+    );
+    editor.eraseAcrossPages(
+      _offsetPaths(fragments),
+      radius: radius,
+      wholeStroke: whole,
     );
   }
+
+  Map<int, List<List<Offset>>> _offsetPaths(
+    Map<int, List<List<InkPoint>>> fragments,
+  ) => {
+    for (final entry in fragments.entries)
+      entry.key: [
+        for (final part in entry.value)
+          [for (final point in part) point.offset],
+      ],
+  };
+
+  InputDevice _device(PointerEvent event) => switch (event.kind) {
+    PointerDeviceKind.stylus ||
+    PointerDeviceKind.invertedStylus => InputDevice.stylus,
+    PointerDeviceKind.mouse => InputDevice.mouse,
+    _ => InputDevice.touch,
+  };
 
   PointerSample sample(PointerEvent event) {
     final penAngles = _browserPenInput.match(event);
@@ -2903,12 +2939,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       pointer: event.pointer,
       position: event.localPosition,
       timeStamp: event.timeStamp,
-      device: switch (event.kind) {
-        PointerDeviceKind.stylus ||
-        PointerDeviceKind.invertedStylus => InputDevice.stylus,
-        PointerDeviceKind.mouse => InputDevice.mouse,
-        _ => InputDevice.touch,
-      },
+      device: _device(event),
       pressure: event.pressureMax > event.pressureMin
           ? ((event.pressure - event.pressureMin) /
                     (event.pressureMax - event.pressureMin))
@@ -2921,23 +2952,23 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     );
   }
 
-  void _down(PointerDownEvent event, [_PencilCapture? earlyCapture]) {
+  void _down(PointerDownEvent event) {
     var completed = false;
     _audit.inputBoundary(
       _auditCanvas,
       phase: 'down',
-      device: sample(event).device.name,
+      device: _device(event).name,
       pointer: event.pointer,
       eventMicros: event.timeStamp.inMicroseconds,
     );
     try {
-      _handleDown(event, earlyCapture);
+      _handleDown(event);
       completed = true;
     } finally {
       _audit.inputBoundary(
         _auditCanvas,
         phase: 'down-result',
-        device: sample(event).device.name,
+        device: _device(event).name,
         pointer: event.pointer,
         handlerCompleted: completed,
         blocked: _blockedPointers.contains(event.pointer),
@@ -2946,7 +2977,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     }
   }
 
-  void _handleDown(PointerDownEvent event, _PencilCapture? earlyCapture) {
+  void _handleDown(PointerDownEvent event) {
     if (event.kind == PointerDeviceKind.mouse &&
         event.buttons != kPrimaryMouseButton &&
         event.buttons != kSecondaryMouseButton &&
@@ -2959,7 +2990,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     } else {
       FocusManager.instance.primaryFocus?.unfocus();
     }
-    final pointer = _routedSample(event, earlyCapture);
+    final pointer = sample(event);
     final firstPointer = _pointers.isEmpty;
     _pointers.add(pointer.pointer);
     final peers = (_canvases[editor] ?? const <NoteCanvasState>{})
@@ -2968,6 +2999,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     if (peers.any(
       (canvas) =>
           canvas.coordinator.isPencilDown ||
+          canvas.hasPendingPencilInput ||
           (pointer.device == InputDevice.touch &&
               canvas.coordinator.fingerState != FingerState.idle),
     )) {
@@ -3005,7 +3037,6 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       coordinator.cancelAll();
       editor.cancelTransaction();
       _clearGesture();
-      _finishHandle();
     }
     final validHandleContact =
         (firstPointer || pointer.device != InputDevice.touch) &&
@@ -3045,11 +3076,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       _handle = _selectionHandleAt(screenToPage(pointer.position));
       if (_handle != null) {
         _handleBounds = _handle == 'body' ? null : _currentFrame!.rect;
-        _handleDevice = pointer.device;
-        _restoreTool = currentTool;
-        if (pointer.device == InputDevice.touch) {
-          coordinator.selectFingerTool(InputTool.move);
-        }
+        _lassoHandle = currentTool == InputTool.lasso;
       }
     }
     _auditTouch(event, 'down');
@@ -3059,10 +3086,9 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         coordinator.ownsPointer(pointer.pointer) &&
         _activePageId != null &&
         _preview.tool == InputTool.pen) {
-      final capture = earlyCapture ?? _claimPencil(event);
+      final capture = _claimPencil(event);
       _discardPencilCapture(_pencilCapture);
       _pencilCapture = capture;
-      _preview.syncNative(capture.live, _pageOffset);
       _requestLiveInk(capture);
     }
     if (coordinator.isSingleTouchNavigation) {
@@ -3076,180 +3102,41 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     }
   }
 
-  void _up(PointerUpEvent event) {
-    final capture = _pencilCapture;
-    if (capture != null &&
-        capture.pointer == event.pointer &&
-        !coordinator.isStaleTerminal(event.pointer, event.timeStamp)) {
-      _shapeHoldTimer?.cancel();
-      final generation = _pencilReadGeneration;
-      final pending = _finishPencilUp(event, capture, generation);
-      _pendingPencilRead = pending;
-      unawaited(
-        pending.then<void>(
-          (_) {
-            if (!identical(_pendingPencilRead, pending)) return;
-            _pendingPencilRead = null;
-            while (_pendingPencilRead == null &&
-                _pendingPointerCallbacks.isNotEmpty) {
-              _pendingPointerCallbacks.removeFirst()();
-            }
-          },
-          onError: (Object error, StackTrace stack) {
-            _invalidatePencilHistory();
-            FlutterError.reportError(
-              FlutterErrorDetails(
-                exception: error,
-                stack: stack,
-                library: 'Pencil input',
-                context: ErrorDescription('while completing a Pencil stroke'),
-              ),
-            );
-          },
-        ),
-      );
+  void _finishPointer(PointerEvent event, {bool cancelled = false}) {
+    final phase = cancelled ? 'cancel' : 'up';
+    _audit.inputBoundary(
+      _auditCanvas,
+      phase: phase,
+      device: _device(event).name,
+      pointer: event.pointer,
+      eventMicros: event.timeStamp.inMicroseconds,
+    );
+    if (coordinator.isStaleTerminal(event.pointer, event.timeStamp)) return;
+    _auditTouch(event, phase);
+    if (_blockedPointers.remove(event.pointer)) {
+      _pointers.remove(event.pointer);
       return;
     }
-    _finishPointerUp(event);
-  }
-
-  Future<void> _finishPencilUp(
-    PointerUpEvent event,
-    _PencilCapture capture,
-    int generation,
-  ) async {
-    List<PointerSample>? complete;
-    var cancelled = false;
+    final navigating = coordinator.fingerState == FingerState.navigating;
     try {
-      final history = await _readHistory(
-        capture,
-        event.timeStamp.inMicroseconds,
-      );
-      if (history != null && !capture.discarded) {
-        cancelled = history.cancelled;
-        if (!cancelled) {
-          complete = history.toPointerSamples(
-            pointer: event.pointer,
-            toLocal: capture.toCurrentScreen,
-            // Match position's frozen-down-view to current-screen reprojection
-            // before the coordinator converts both back to document space.
-            capturedRotation: capture.rotation,
-            currentRotation: viewport.rotation,
-          );
+      if (cancelled) {
+        coordinator.handleCancel(event.pointer, timeStamp: event.timeStamp);
+      } else {
+        final capture = _pencilCapture;
+        if (capture != null && capture.pointer == event.pointer) {
+          capture.upMicros = event.timeStamp.inMicroseconds;
         }
+        coordinator.handleUp(sample(event));
       }
-    } catch (error) {
-      capture.error = error;
-    } finally {
-      _discardPencilCapture(capture);
-    }
-    if (!mounted ||
-        generation != _pencilReadGeneration ||
-        !identical(_pencilCapture, capture) ||
-        !coordinator.ownsPointer(event.pointer)) {
-      return;
-    }
-    _pencilCapture = null;
-    if (cancelled) {
-      _cancelPointer(
-        PointerCancelEvent(
-          pointer: event.pointer,
-          timeStamp: event.timeStamp,
-          kind: event.kind,
-          position: event.position,
-        ),
-      );
-    } else {
-      _forceObservedInk = capture.error != null;
-      _usingCompletePencilHistory = complete != null;
-      try {
-        _finishPointerUp(
-          event,
-          completeStylusSamples: complete,
-          capture: capture,
-        );
-      } finally {
-        _forceObservedInk = false;
-        _usingCompletePencilHistory = false;
-      }
-      if (capture.error != null) {
-        showNotice(context, '部分触控笔历史采样读取失败，已保留当前笔画。');
-      }
-    }
-  }
-
-  void _finishPointerUp(
-    PointerUpEvent event, {
-    List<PointerSample>? completeStylusSamples,
-    _PencilCapture? capture,
-  }) {
-    _audit.inputBoundary(
-      _auditCanvas,
-      phase: 'up',
-      device: sample(event).device.name,
-      pointer: event.pointer,
-      eventMicros: event.timeStamp.inMicroseconds,
-    );
-    if (coordinator.isStaleTerminal(event.pointer, event.timeStamp)) return;
-    _auditTouch(event, 'up');
-    if (_blockedPointers.remove(event.pointer)) {
-      _pointers.remove(event.pointer);
-      return;
-    }
-    final wasNavigation = coordinator.fingerState == FingerState.navigating;
-    _releaseMicros = event.timeStamp.inMicroseconds;
-    try {
-      final terminal = _routedSample(event, capture ?? _pencilCapture);
-      coordinator.handleUp(
-        completeStylusSamples == null
-            ? terminal
-            : terminal.copyWith(position: completeStylusSamples.last.position),
-        completeStylusSamples: completeStylusSamples,
-      );
-    } finally {
-      // Pointer ownership must end even if synchronous stroke processing fails.
-      _pointers.remove(event.pointer);
-      if (_pointers.isEmpty) _audit.end(_auditCanvas, cancelled: false);
-      if (_pointers.isEmpty && !_navigationRotationTicker.isActive) {
-        _gestureStartPages = null;
-      }
-      if (_pointers.isEmpty && _activePageId == null) _finishHandle();
-      if (_pointers.isEmpty && (wasNavigation || _navigationPending)) {
-        _navigationPending = false;
-        _viewportChanged();
-      }
-    }
-  }
-
-  void _cancelPointer(PointerCancelEvent event) {
-    _audit.inputBoundary(
-      _auditCanvas,
-      phase: 'cancel',
-      device: sample(event).device.name,
-      pointer: event.pointer,
-      eventMicros: event.timeStamp.inMicroseconds,
-    );
-    if (coordinator.isStaleTerminal(event.pointer, event.timeStamp)) return;
-    _auditTouch(event, 'cancel');
-    if (_blockedPointers.remove(event.pointer)) {
-      _pointers.remove(event.pointer);
-      return;
-    }
-    try {
-      // UIKit cancelled this contact, not later Pencil lifecycles that may
-      // already be waiting behind it. Global interruption uses cancel().
-      if (_pencilCapture?.pointer == event.pointer) {
-        _discardPencilCapture(_pencilCapture);
-        _pencilCapture = null;
-      }
-      coordinator.handleCancel(event.pointer, timeStamp: event.timeStamp);
     } finally {
       _pointers.remove(event.pointer);
       if (_pointers.isEmpty) {
-        _audit.end(_auditCanvas, cancelled: true);
-        _gestureStartPages = null;
-        _finishHandle();
-        if (_navigationPending) {
+        _audit.end(_auditCanvas, cancelled: cancelled);
+        if (cancelled || !_navigationRotationTicker.isActive) {
+          _gestureStartPages = null;
+        }
+        if (cancelled || _activePageId == null) _finishHandle();
+        if (_navigationPending || (!cancelled && navigating)) {
           _navigationPending = false;
           _viewportChanged();
         }
@@ -3265,25 +3152,15 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
             tolerance: 8 / viewport.scale,
           ));
 
-  void _finishHandle({InteractionCoordinator? coordinatorOverride}) {
-    final restore = _restoreTool, device = _handleDevice;
+  void _finishHandle() {
     _handle = null;
     _handleBounds = null;
-    _restoreTool = null;
-    _handleDevice = null;
-    if (restore == null) return;
-    final owner = coordinatorOverride ?? coordinator;
-    if (device == InputDevice.touch) {
-      // selectFingerTool would cancel the second finger taking over navigation.
-      // The coordinator's surrounding dispatch notifies listeners afterwards.
-      if (owner.fingerTool == InputTool.move) owner.fingerTool = restore;
-    }
+    _lassoHandle = false;
   }
 
   VoidCallback _appearanceComplete(String pageId) =>
       () => _appearingPages.remove(pageId);
 
-  final _paperBudget = PaperRasterBudget();
   final _inkRasters = InkRasterCache();
   Timer? _rasterSettleTimer;
   bool _rasterViewSettled = true;
@@ -3334,30 +3211,17 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     Rect view,
     Offset origin, {
     int maxRuns = 128,
+    bool joinedPaper = false,
   }) {
-    const raster = bool.fromEnvironment('NOTE_WEB_PAPER_RASTER') && kIsWeb;
     final painter = NotePainter(
       page: page,
       media: widget.media,
       inkCache: _cache,
-      inkViewport: raster ? null : _inkPaintRegion(page, view, origin),
+      inkViewport: _inkPaintRegion(page, view, origin),
+      joinedPaper: joinedPaper,
       pdfPixels: _pdfPixelsFor(page),
       allowBackgroundPreview: true,
     );
-    final key = ValueKey('${page.id}:${identityHashCode(widget.media)}');
-    if (raster) {
-      return StaticPaperPaint(
-        key: key,
-        painter: painter,
-        budget: _paperBudget,
-        pixelScale: viewport.scale * View.of(context).devicePixelRatio,
-        rotation: viewport.rotation,
-        canBuild: () =>
-            _pointers.isEmpty &&
-            !coordinator.isPencilDown &&
-            !editor.hasTransaction,
-      );
-    }
     return RetainedPaperPaint(
       key: _paperKeys.putIfAbsent(
         page.id,
@@ -3391,13 +3255,36 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     Rect view,
     Offset origin, {
     required int maxRuns,
+    bool joinedPaper = false,
   }) {
     final patch = _scribblePatches[page.id];
+    final backgroundOnly = !kIsWeb && page.objects.isEmpty && patch == null;
+    final pixels = backgroundOnly && page.background.kind.hasSource
+        ? _pdfPixelsFor(page)
+        : 0;
+    if (backgroundOnly) {
+      final cached = _backgroundPapers[page.id];
+      if (cached != null &&
+          identical(cached.page, page) &&
+          identical(cached.media, widget.media) &&
+          cached.pixels == pixels &&
+          cached.joined == joinedPaper) {
+        return cached.child;
+      }
+    } else {
+      _backgroundPapers.remove(page.id);
+    }
     final region = patch?.bounds.intersect(view.shift(-origin).inflate(2));
-    return Stack(
+    final child = Stack(
       children: [
         RepaintBoundary(
-          child: _paperPaint(page, view, origin, maxRuns: maxRuns),
+          child: _paperPaint(
+            page,
+            view,
+            origin,
+            maxRuns: maxRuns,
+            joinedPaper: joinedPaper,
+          ),
         ),
         if (patch != null && region != null && !region.isEmpty)
           Positioned.fromRect(
@@ -3427,6 +3314,16 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           ),
       ],
     );
+    if (backgroundOnly) {
+      _backgroundPapers[page.id] = (
+        page: page,
+        media: widget.media,
+        pixels: pixels,
+        joined: joinedPaper,
+        child: child,
+      );
+    }
+    return child;
   }
 
   List<Widget> _pageWidgets() {
@@ -3469,7 +3366,15 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     // This canvas owns the cache. Content edits prune each page separately;
     // viewport updates only need global pruning when page membership changes.
     if (!setEquals(_retainedInkPages, retainedPages)) {
+      // Vector pages have no resolution to settle. Ask for the new page and
+      // its neighbours on entry, even during an uninterrupted scroll.
+      if (indices.any(
+        (i) => _layout.pages[i].background.kind == BackgroundKind.markdown,
+      )) {
+        _scheduleMedia();
+      }
       _cache.retainPages(retainedPages);
+      _backgroundPapers.removeWhere((id, _) => !retainedPages.contains(id));
       _retainedInkPages = retainedPages;
     }
     _paperKeys.removeWhere((_, key) => key.currentState == null);
@@ -3543,13 +3448,21 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
                     }
                     return Opacity(opacity: opacity, child: child);
                   },
-                  child: DecoratedBox(
-                    decoration: const BoxDecoration(boxShadow: [_paperShadow]),
-                    child: _paperWithScribbleFade(
-                      editor.notebook.pages[index],
-                      view,
-                      position(index),
-                      maxRuns: maxRuns,
+                  child: _decoratePaper(
+                    index,
+                    child: _resizingPaper(
+                      index,
+                      progress: progress,
+                      child: _paperWithScribbleFade(
+                        editor.notebook.pages[index],
+                        view,
+                        position(index),
+                        maxRuns: maxRuns,
+                        joinedPaper:
+                            _continuous &&
+                            (_layout.joinsNext(index - 1) ||
+                                _layout.joinsNext(index)),
+                      ),
                     ),
                   ),
                 ),
@@ -3558,6 +3471,20 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           ),
         ),
     ];
+  }
+
+  Widget _decoratePaper(int index, {required Widget child}) {
+    final paper = DecoratedBox(
+      decoration: const BoxDecoration(boxShadow: [_paperShadow]),
+      child: child,
+    );
+    final before = _continuous && _layout.joinsNext(index - 1);
+    final after = _continuous && _layout.joinsNext(index);
+    if (!before && !after) return paper;
+    return ClipRect(
+      clipper: ContinuousPaperClipper(joinsBefore: before, joinsAfter: after),
+      child: paper,
+    );
   }
 
   void _accessibleTransform({
@@ -3650,27 +3577,13 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       return Listener(
         key: const ValueKey('note-canvas'),
         behavior: HitTestBehavior.opaque,
-        onPointerDown: _routeDown,
+        onPointerDown: _pointer,
         onPointerPanZoomStart: _startTrackpad,
         onPointerPanZoomUpdate: _updateTrackpad,
         onPointerPanZoomEnd: _endTrackpad,
-        onPointerMove: (event) {
-          _trackWaiting(event);
-          _routePointer(() {
-            _auditTouch(event, 'move');
-            if (!_blockedPointers.contains(event.pointer)) {
-              coordinator.handleMove(_routedSample(event, _pencilCapture));
-            }
-          });
-        },
-        onPointerUp: (event) {
-          _trackWaiting(event);
-          _routePointer(() => _up(event));
-        },
-        onPointerCancel: (event) {
-          _trackWaiting(event);
-          _routePointer(() => _cancelPointer(event));
-        },
+        onPointerMove: _pointer,
+        onPointerUp: _pointer,
+        onPointerCancel: _pointer,
         onPointerSignal: (event) {
           if (event is PointerScrollEvent) {
             // Windows touch/driver compatibility signals must not cancel the
@@ -3773,16 +3686,10 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
                     Positioned.fill(
                       child: IgnorePointer(
                         child: RepaintBoundary(
-                          child: LivePaintLayer(
-                            canSeparate: _canPresentInkSeparately,
-                            hasContent: () =>
-                                _preview.points.isNotEmpty ||
-                                _preview.shape != null ||
-                                _waitingInk.strokes.any((s) => s.visible) ||
-                                _currentFrame != null,
+                          child: CustomPaint(
+                            key: const ValueKey('live-ink-overlay'),
                             painter: _OverlayPainter(
-                              preview: _preview,
-                              waiting: _waitingInk,
+                              feedback: _feedback,
                               controlOpacity: widget.controlOpacity,
                               viewport: viewport,
                               pageSize: editor.page.size,
@@ -3825,91 +3732,167 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   );
 }
 
-class _Preview extends ChangeNotifier {
+class _PaperResizeFrame {
+  const _PaperResizeFrame(this.picture, this.size, this.color);
+  final Picture picture;
+  final Size size;
+  final Color color;
+}
+
+class _PaperFramePainter extends CustomPainter {
+  const _PaperFramePainter(this.frame);
+  final _PaperResizeFrame frame;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = frame.color);
+    canvas.drawPicture(frame.picture);
+  }
+
+  @override
+  bool shouldRepaint(_PaperFramePainter oldDelegate) =>
+      oldDelegate.frame != frame;
+}
+
+enum _PageMotion { none, move, retargetDeletion }
+
+/// Physically completed previews stay visible until their own commit.
+class _InkFeedback extends ChangeNotifier {
+  late var current = _Preview(repaint);
+  final pending = <_PencilCapture>[];
+  void repaint() => notifyListeners();
+}
+
+class _Preview {
+  _Preview(this.repaint);
+  final VoidCallback repaint;
   double? _eraserRadius;
   double? get eraserRadius => _eraserRadius;
   set eraserRadius(double? value) {
     if (_eraserRadius == value) return;
     _eraserRadius = value;
-    notifyListeners();
+    repaint();
   }
 
   NoteObject? shape;
   void setShape(NoteObject? value) {
     if (shape == value) return;
     shape = value;
-    notifyListeners();
+    repaint();
   }
 
   final points = <InkPoint>[];
   final _observed = <InkPoint>[];
-  InkOutlineBuilder? _observedOutline;
-  InkGrainBuilder? _observedGrain;
+  ContinuousInkFragment? _ink, _observedInk;
   ContinuousInkPreview? _observedFragments;
-  int _observedRenderedCount = 0, _observedFragmentCount = 0;
   int get visibleSampleCount => points.length + _observed.length;
-  Path _path = Path();
-  InkOutlineBuilder? _inkOutline;
-  int _renderedSampleCount = 0;
-  int get renderedSampleCount => _renderedSampleCount + _observedRenderedCount;
+  int get renderedSampleCount => (_observedInk ?? _ink)?.pointCount ?? 0;
+  Path path = Path();
 
-  void _prepareInkGeometry() {
-    if (tool != InputTool.pen || _renderedSampleCount == points.length) return;
-    final outline = _inkOutline ??= InkOutlineBuilder(brush);
-    final grain = _inkGrain ??= InkGrainBuilder(brush);
-    // Input only appends raw samples. Derive each newly arrived point once at
-    // paint time, after the event burst has drained; never decimate storage or
-    // repeat earlier spline construction to make a frame look smooth.
-    while (_renderedSampleCount < points.length) {
-      final point = points[_renderedSampleCount++];
-      outline.add(point);
-      grain.add(point);
+  // Build geometry once per input burst. Native samples own the prefix;
+  // newer Flutter observations may extend it but never mutate it.
+  ContinuousInkFragment get ink {
+    final base = _ink ??= ContinuousInkFragment(brush, points.first);
+    while (base.pointCount < points.length) {
+      base.add(points[base.pointCount]);
     }
-  }
-
-  InkOutlineBuilder? get outline {
-    _prepareInkGeometry();
-    _prepareObservedGeometry();
-    return _observedOutline ?? _inkOutline;
-  }
-
-  Path get path {
-    return tool == InputTool.pen ? (outline?.path ?? _path) : _path;
+    if (_observed.isEmpty) return base;
+    final next = _observedInk ??= ContinuousInkFragment.previewContinuation(
+      base,
+    );
+    while (next.pointCount < visibleSampleCount) {
+      next.add(_observed[next.pointCount - points.length]);
+    }
+    return next;
   }
 
   Rect? _bounds, _observedBounds;
   Rect? get bounds => _observedBounds == null
       ? _bounds
       : _bounds?.expandToInclude(_observedBounds!) ?? _observedBounds;
-  int _revision = 0, _fragmentRevision = -1;
-  ContinuousPageLayout? _fragmentLayout;
   Offset? _fragmentOffset;
   ContinuousInkPreview? _fragmentPreview;
-  int _fragmentSampleCount = 0;
-  InkGrainBuilder? _inkGrain;
   InputTool tool = InputTool.pen;
   BrushPreset brush = const BrushPreset();
   int nativeCount = 0;
-  void syncNative(List<InkPoint> documentPoints, Offset origin) {
-    if (documentPoints.length <= nativeCount) return;
-    final latestTime = documentPoints.last.time;
-    final remaining = [
-      for (final point in nativeCount == 0 ? points : _observed)
-        if (point.time > latestTime) point,
-    ];
-    if (nativeCount == 0) clear();
-    // Borrowed prefixes expire before authoritative geometry changes. Only
-    // observations newer than the received hardware time remain provisional.
+
+  Offset? _origin;
+  PointerSample? _lastInput, _holdAnchor;
+  int get lastMoveMicros => _holdAnchor!.timeStamp.inMicroseconds;
+
+  bool movedBeyondHold(PointerSample sample, double scale) {
+    final anchor = _holdAnchor;
+    if (anchor != null &&
+        (sample.position - anchor.position).distance <= 20 / scale) {
+      return false;
+    }
+    _holdAnchor = sample;
+    return true;
+  }
+
+  void begin(
+    InputTool tool,
+    BrushPreset brush,
+    double radius,
+    InkPoint first,
+    Offset origin,
+    PointerSample input,
+  ) {
+    _resetPoints();
+    this.tool = tool;
+    this.brush = brush;
+    _eraserRadius = radius;
+    _origin = origin;
+    _holdAnchor = _lastInput = input;
+    add(first);
+  }
+
+  void observe(PointerSample sample, InkPoint point, Offset origin) {
+    if (_origin != origin || points.lastOrNull?.sameSampleAs(point) == true) {
+      _origin = null;
+    }
+    _lastInput = sample;
+    addObserved(point);
+  }
+
+  /// A normal commit detaches the same samples that drove this preview.
+  /// The coordinator can append one stationary hold without a move event.
+  List<InkPoint>? takeLocalStroke(List<PointerSample> samples, Offset origin) {
+    if (_origin != origin ||
+        nativeCount != 0 ||
+        points.isEmpty ||
+        samples.length < points.length ||
+        samples.length > points.length + 1 ||
+        !identical(samples[points.length - 1], _lastInput)) {
+      return null;
+    }
+    if (samples.length != points.length) {
+      if (samples.last.position != _lastInput!.position) return null;
+      points.add(
+        points.last.copyWith(
+          time: samples.last.timeStamp.inMicroseconds / 1000,
+        ),
+      );
+    }
+    return points;
+  }
+
+  // The confirmed prefix belongs to this preview. Never retain a second
+  // document-space copy of the same native samples in the platform claim.
+  void appendNative(Iterable<InkPoint> chunk) {
+    final pending = List.of(nativeCount == 0 ? points : _observed);
+    if (nativeCount == 0) _resetPoints();
     _resetObservedGeometry();
     _observed.clear();
     _observedBounds = null;
-    for (; nativeCount < documentPoints.length; nativeCount++) {
-      add(documentPoints[nativeCount].translated(-origin), notify: false);
+    for (final point in chunk) {
+      add(point, notify: false);
     }
-    for (final point in remaining) {
+    nativeCount = points.length;
+    for (final point in pending) {
       addObserved(point, notify: false);
     }
-    notifyListeners();
+    repaint();
   }
 
   void addObserved(InkPoint point, {bool notify = true}) {
@@ -3922,25 +3905,12 @@ class _Preview extends ChangeNotifier {
     final pointBounds = Rect.fromPoints(point.offset, point.offset);
     _observedBounds =
         _observedBounds?.expandToInclude(pointBounds) ?? pointBounds;
-    if (notify) notifyListeners();
-  }
-
-  void _prepareObservedGeometry() {
-    if (_observed.isEmpty || tool != InputTool.pen) return;
-    final outline = _observedOutline ??= _inkOutline!.previewContinuation();
-    final grain = _observedGrain ??= _inkGrain!.previewContinuation();
-    while (_observedRenderedCount < _observed.length) {
-      final point = _observed[_observedRenderedCount++];
-      outline.add(point);
-      grain.add(point);
-    }
+    if (notify) repaint();
   }
 
   void _resetObservedGeometry() {
-    _observedOutline = null;
-    _observedGrain = null;
+    _observedInk = null;
     _observedFragments = null;
-    _observedRenderedCount = _observedFragmentCount = 0;
   }
 
   void add(InkPoint point, {bool notify = true}) {
@@ -3953,86 +3923,68 @@ class _Preview extends ChangeNotifier {
         (previous.orientation - point.orientation).abs() < 0.03) {
       return;
     }
-    if (tool != InputTool.pen) {
+    if (tool == InputTool.lasso) {
       if (points.isEmpty) {
-        _path.moveTo(point.x, point.y);
+        path.moveTo(point.x, point.y);
       } else {
-        _path.lineTo(point.x, point.y);
+        path.lineTo(point.x, point.y);
       }
     }
     points.add(point);
     final pointBounds = Rect.fromPoints(point.offset, point.offset);
     _bounds = _bounds?.expandToInclude(pointBounds) ?? pointBounds;
-    _revision++;
-    if (notify) notifyListeners();
+    if (notify) repaint();
   }
 
   Map<int, List<ContinuousInkFragment>> pageOutlines(
     ContinuousPageLayout layout,
     Offset pageOffset,
   ) {
-    if (_fragmentPreview == null ||
-        !identical(_fragmentLayout, layout) ||
+    if (!identical(_fragmentPreview?.layout, layout) ||
         _fragmentOffset != pageOffset) {
       _fragmentPreview = ContinuousInkPreview(layout, brush);
-      _fragmentSampleCount = 0;
-      _fragmentRevision = -1;
-      _fragmentLayout = layout;
       _fragmentOffset = pageOffset;
       _observedFragments = null;
-      _observedFragmentCount = 0;
     }
-    if (_fragmentRevision != _revision) {
-      _observedFragments = null;
-      _observedFragmentCount = 0;
-      while (_fragmentSampleCount < points.length) {
-        _fragmentPreview!.add(
-          points[_fragmentSampleCount++].translated(pageOffset),
-        );
-      }
-      _fragmentRevision = _revision;
+    final base = _fragmentPreview!;
+    while (base.sampleCount < points.length) {
+      base.add(points[base.sampleCount].translated(pageOffset));
     }
-    if (_observed.isEmpty) return _fragmentPreview!.fragments;
-    final continuation = _observedFragments ??= _fragmentPreview!
-        .previewContinuation();
-    while (_observedFragmentCount < _observed.length) {
-      continuation.add(
-        _observed[_observedFragmentCount++].translated(pageOffset),
+    if (_observed.isEmpty) return base.fragments;
+    final next = _observedFragments ??= base.previewContinuation();
+    while (next.sampleCount < visibleSampleCount) {
+      next.add(
+        _observed[next.sampleCount - points.length].translated(pageOffset),
       );
     }
-    return continuation.fragments;
-  }
-
-  List<(Offset, double)> get grain {
-    _prepareInkGeometry();
-    _prepareObservedGeometry();
-    return (_observedGrain ?? _inkGrain)?.dots ?? const [];
+    return next.fragments;
   }
 
   void clear() {
+    _holdAnchor = null;
+    _resetPoints();
+    _eraserRadius = null;
+    repaint();
+  }
+
+  void _resetPoints() {
     nativeCount = 0;
+    _lastInput = null;
+    _origin = null;
     shape = null;
     points.clear();
     _observed.clear();
     _resetObservedGeometry();
-    _path = Path();
-    _inkOutline = null;
-    _renderedSampleCount = 0;
+    path = Path();
+    _ink = null;
     _bounds = _observedBounds = null;
-    _revision++;
     _fragmentPreview = null;
-    _fragmentSampleCount = 0;
-    _fragmentRevision = -1;
-    _fragmentLayout = null;
-    _inkGrain = null;
-    notifyListeners();
   }
 }
 
 class _OverlayPainter extends CustomPainter {
   _OverlayPainter({
-    required this.preview,
-    required this.waiting,
+    required this.feedback,
     required this.controlOpacity,
     required this.viewport,
     required this.pageSize,
@@ -4048,10 +4000,10 @@ class _OverlayPainter extends CustomPainter {
     required this.eraserRadius,
     // The canvas AnimatedBuilder already rebuilds this delegate for viewport
     // changes. A second repaint subscription also invalidates an empty overlay.
-  }) : super(repaint: Listenable.merge([preview, waiting, controlOpacity]));
+  }) : super(repaint: Listenable.merge([feedback, controlOpacity]));
   final Animation<double> controlOpacity;
-  final _Preview preview;
-  final _WaitingInk waiting;
+  final _InkFeedback feedback;
+  _Preview get preview => feedback.current;
   final ViewportController viewport;
   final Size pageSize;
   final PageBackground background;
@@ -4068,7 +4020,7 @@ class _OverlayPainter extends CustomPainter {
   bool get _hasContent =>
       preview.points.isNotEmpty ||
       preview.shape != null ||
-      waiting.strokes.any((stroke) => stroke.visible) ||
+      feedback.pending.isNotEmpty ||
       selection != null;
 
   @override
@@ -4078,6 +4030,15 @@ class _OverlayPainter extends CustomPainter {
     canvas.save();
     canvas.transform(viewport.matrix.storage);
     canvas.translate(pageOffset.dx, pageOffset.dy);
+    for (final stroke in feedback.pending) {
+      canvas.save();
+      canvas.translate(
+        stroke.origin.dx - pageOffset.dx,
+        stroke.origin.dy - pageOffset.dy,
+      );
+      _paintInk(canvas, stroke.preview, stroke.origin, stroke.pageSize);
+      canvas.restore();
+    }
     if (preview.shape case final rawShape?) {
       final shape = paperAppearanceObject(rawShape, background);
       canvas.save();
@@ -4110,16 +4071,6 @@ class _OverlayPainter extends CustomPainter {
         radius: preview.eraserRadius ?? eraserRadius,
         scale: viewport.scale,
       );
-    }
-    for (final stroke in waiting.strokes) {
-      if (!stroke.visible) continue;
-      canvas.save();
-      canvas.translate(
-        stroke.origin.dx - pageOffset.dx,
-        stroke.origin.dy - pageOffset.dy,
-      );
-      _paintInk(canvas, stroke.preview, stroke.origin, stroke.pageSize);
-      canvas.restore();
     }
     if (selection case final frame? when controlOpacity.value > 0) {
       final paint = Paint()
@@ -4158,21 +4109,10 @@ class _OverlayPainter extends CustomPainter {
         : layout!.pages[sourceIndex].background;
     BrushPreset displayBrush(PageBackground background) =>
         paperAppearanceBrush(preview.brush, background);
-    var brush = displayBrush(paper);
-    final opacity =
-        (preview.brush.opacity *
-                (preview.brush.kind == BrushKind.highlighter
-                    ? 0.38
-                    : preview.brush.kind == BrushKind.pencil
-                    ? 0.76
-                    : 1.0))
-            .clamp(0.0, 1.0);
-    final paint = Paint()
-      ..isAntiAlias = true
-      ..color = Color(brush.color).withValues(alpha: opacity);
-    final grainPaint = Paint()
-      ..isAntiAlias = true
-      ..color = Color(brush.color).withValues(alpha: opacity * .2);
+    void draw(ContinuousInkFragment fragment, BrushPreset brush) {
+      paintInkOutline(canvas, fragment.outline, brush, grain: fragment.grain);
+    }
+
     final bounds = preview.bounds;
     if (layout != null &&
         bounds != null &&
@@ -4188,36 +4128,18 @@ class _OverlayPainter extends CustomPainter {
           continue;
         }
         final offset = layout.offsetOf(entry.key) - pageOffset;
-        brush = displayBrush(layout.pages[entry.key].background);
-        paint.color = Color(brush.color).withValues(alpha: opacity);
-        grainPaint.color = Color(brush.color).withValues(alpha: opacity * .2);
+        final brush = displayBrush(layout.pages[entry.key].background);
         canvas.save();
         canvas.translate(offset.dx, offset.dy);
         canvas.clipRect(Offset.zero & layout.pages[entry.key].size);
         for (final fragment in entry.value) {
-          canvas.save();
-          if (usesInkTones(preview.brush)) {
-            paintInkOutline(canvas, fragment.outline, brush);
-          } else {
-            canvas.drawPath(fragment.outline.path, paint);
-          }
-          for (final dot in fragment.grain.dots) {
-            canvas.drawCircle(dot.$1, dot.$2, grainPaint);
-          }
-          canvas.restore();
+          draw(fragment, brush);
         }
         canvas.restore();
       }
-    } else {
+    } else if (preview.points.isNotEmpty) {
       canvas.clipRect(Offset.zero & pageSize);
-      if (usesInkTones(preview.brush) && preview.outline != null) {
-        paintInkOutline(canvas, preview.outline!, brush);
-      } else {
-        canvas.drawPath(preview.path, paint);
-      }
-      for (final dot in preview.grain) {
-        canvas.drawCircle(dot.$1, dot.$2, grainPaint);
-      }
+      draw(preview.ink, displayBrush(paper));
     }
     canvas.restore();
   }
@@ -4227,90 +4149,42 @@ class _OverlayPainter extends CustomPainter {
       _hasContent || oldDelegate._paintedContent;
 }
 
-class _WaitingStroke {
-  _WaitingStroke(
-    this.capture,
-    this.origin,
-    this.pageSize,
-    this.view,
-    BrushPreset brush,
-    PointerSample down,
-  ) : downTime = down.timeStamp {
-    preview.brush = brush;
-    append(down);
-  }
-  final _PencilCapture capture;
-  final Offset origin;
-  final Size pageSize;
-  final ViewportSnapshot view;
-  final Duration downTime;
-  final preview = _Preview();
-  PointerSample? last;
-  bool visible = true;
-  void append(PointerSample point) {
-    if (last != null && !point.isAfterOrDistinctFrom(last!)) return;
-    last = point;
-    final p = view.screenToDocument(point.position) - origin;
-    preview.addObserved(
-      InkPoint(
-        p.dx,
-        p.dy,
-        time: point.timeStamp.inMicroseconds / 1000,
-        pressure: point.pressure,
-        tilt: point.tilt,
-        orientation: point.orientation - view.rotation,
-      ),
-    );
-  }
-}
-
-class _WaitingInk extends ChangeNotifier {
-  final strokes = <_WaitingStroke>[];
-  void add(_WaitingStroke stroke) {
-    strokes.add(stroke);
-    notifyListeners();
-  }
-
-  void remove(_WaitingStroke stroke) {
-    strokes.remove(stroke);
-    stroke.preview.dispose();
-    notifyListeners();
-  }
-
-  void hide(_WaitingStroke stroke) {
-    stroke.visible = false;
-    notifyListeners();
-  }
-
-  void repaint() => notifyListeners();
-  void clear() {
-    if (strokes.isEmpty) return;
-    for (final stroke in strokes) {
-      stroke.preview.dispose();
-    }
-    strokes.clear();
-    notifyListeners();
-  }
-}
-
 class _PencilCapture {
   _PencilCapture({
     required this.pointer,
-    required this.toCurrentScreen,
     required this.toDocument,
     required this.rotation,
-    required this.view,
+    required this.origin,
+    required this.page,
+    required this.pageSize,
+    required this.preview,
   });
   final Offset Function(Offset) toDocument;
   final double rotation;
-  final ViewportSnapshot view;
-  bool freezeFlutter = false;
-  final live = <InkPoint>[];
+  final Offset origin;
+  final int page;
+  final Size pageSize;
+  final _Preview preview;
+
+  Iterable<InkPoint> decode(List<double> bytes) sync* {
+    for (var i = 0; i < bytes.length; i += 6) {
+      final p = toDocument(Offset(bytes[i], bytes[i + 1])) - origin;
+      yield InkPoint(
+        p.dx,
+        p.dy,
+        time: bytes[i + 2] / 1000,
+        pressure: bytes[i + 3],
+        tilt: bytes[i + 4],
+        orientation: bytes[i + 5] - rotation,
+      );
+    }
+  }
+
   bool liveUnavailable = false, readingPreview = false, needsPreview = false;
   final int pointer;
-  final Offset Function(Offset) toCurrentScreen;
   late final Future<PencilStrokeClaim?> claim;
-  Future<PencilStrokeHistory?>? history;
+  int? upMicros;
+  late final Future<void> committed;
   Object? error;
   bool discarded = false;
 }

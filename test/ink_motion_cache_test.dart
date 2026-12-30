@@ -182,8 +182,9 @@ void main() {
     for (var i = 1; i <= 8; i++) {
       editor.moveSelectionAcrossPages(Offset(i.toDouble(), i.toDouble()));
     }
-    editor.finishCrossPageMove();
+    final projected = editor.notebook;
     editor.commitTransaction();
+    expect(editor.notebook, same(projected));
     expect(editor.undoCount, 1);
     expect(editor.page.objects.map((o) => o.id), objects.map((o) => o.id));
     for (var i = 0; i < objects.length; i++) {

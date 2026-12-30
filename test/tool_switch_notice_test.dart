@@ -1,10 +1,10 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
@@ -14,21 +14,8 @@ import 'package:lightweight_notes/ui/tool_switch_notice.dart';
 void main() {
   for (final brightness in Brightness.values) {
     testWidgets('notice frames $brightness', (tester) async {
-      tester.view.physicalSize = const Size(390, 320);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.runAsync(() async {
-        for (final font in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-        }.entries) {
-          await (FontLoader(
-            font.key,
-          )..addFont(loadFontFixture(font.value))).load();
-        }
-      });
+      tester.useView(const Size(390, 320));
+      await tester.runAsync(loadTestFonts);
       final shown = ValueNotifier<IconData?>(null);
       final capture = GlobalKey();
       await tester.pumpWidget(

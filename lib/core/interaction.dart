@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -147,7 +148,7 @@ class TemporaryEraserController extends ChangeNotifier {
   InputTool _preferredTool;
   InputTool _lastNonEraserTool;
   bool _temporary = false;
-  bool _activeStroke = false;
+  int _activeStrokes = 0;
   bool _temporaryStroke = false;
   bool _pending = false;
   Timer? _restoreTimer;
@@ -170,7 +171,7 @@ class TemporaryEraserController extends ChangeNotifier {
 
   void doubleTap() {
     if (!enabled) return;
-    if (_activeStroke) {
+    if (_activeStrokes > 0) {
       _pending = !_pending;
     } else {
       _switchTool();
@@ -193,13 +194,14 @@ class TemporaryEraserController extends ChangeNotifier {
 
   InputTool beginStroke() {
     _cancelRestore();
-    _activeStroke = true;
+    _activeStrokes++;
     _temporaryStroke = _temporary;
     return tool;
   }
 
   void endStroke() {
-    _activeStroke = false;
+    if (_activeStrokes > 0) _activeStrokes--;
+    if (_activeStrokes != 0) return;
     final restore = _temporaryStroke && _temporary;
     final pending = _pending;
     _temporaryStroke = false;
@@ -217,6 +219,12 @@ class TemporaryEraserController extends ChangeNotifier {
   }
 
   void cancel() {
+    // A second pane may already be handling the next physical stroke while
+    // its predecessor is waiting for native Pencil history.
+    if (_activeStrokes > 1) {
+      _activeStrokes--;
+      return;
+    }
     // Drop queued switches, but release a temporary eraser that was already
     // used. Canceling before its first stroke leaves it armed.
     final restore = _temporary && (_temporaryStroke || _restoreTimer != null);
@@ -257,7 +265,7 @@ class _Contact {
 /// One transaction owns one pointer sequence. A second finger cancels a
 /// single-finger edit before viewport navigation starts. While a stylus is down,
 /// touch navigation is frozen and touch pointers remain ignored until their up.
-class InteractionCoordinator extends ChangeNotifier {
+class InteractionCoordinator {
   InteractionCoordinator({
     required this.viewport,
     required this.onAction,
@@ -274,9 +282,7 @@ class InteractionCoordinator extends ChangeNotifier {
   }) : _ownsTemporaryEraser = temporaryEraser == null,
        temporaryEraser =
            temporaryEraser ??
-           TemporaryEraserController(initialTool: pencilTool) {
-    this.temporaryEraser.addListener(notifyListeners);
-  }
+           TemporaryEraserController(initialTool: pencilTool);
 
   final ViewportController viewport;
   final void Function(GestureAction action) onAction;
@@ -305,7 +311,7 @@ class InteractionCoordinator extends ChangeNotifier {
 
   final Map<int, _Contact> _fingers = {};
   final Set<int> _ignored = {};
-  final List<PointerSample> _path = [];
+  List<PointerSample> _path = [];
   PointerSample? _pencil;
   Duration? _pencilStartedAt;
   double _pencilMaxDistance = 0;
@@ -377,7 +383,6 @@ class InteractionCoordinator extends ChangeNotifier {
       _resetFingers();
     }
     fingerTool = tool;
-    notifyListeners();
   }
 
   void pencilDoubleTap() => temporaryEraser.doubleTap();
@@ -439,58 +444,12 @@ class InteractionCoordinator extends ChangeNotifier {
         // Ownership has already been reset regardless of UI cleanup failure.
       }
     }
-    notifyListeners();
   }
 
   void handleDown(PointerSample sample, {bool dragSelection = false}) =>
       _dispatch(() => _handleDown(sample, dragSelection: dragSelection));
   void handleMove(PointerSample sample) => _dispatch(() => _handleMove(sample));
-  void handleUp(
-    PointerSample sample, {
-    List<PointerSample>? completeStylusSamples,
-  }) => _dispatch(() {
-    if (completeStylusSamples != null) {
-      if (_pencil?.pointer != sample.pointer ||
-          sample.device != InputDevice.stylus ||
-          _activeTool != InputTool.pen ||
-          _singlePan ||
-          isStaleTerminal(sample.pointer, sample.timeStamp)) {
-        return;
-      }
-      if (completeStylusSamples.isEmpty) {
-        throw ArgumentError('完整触控笔采样不能为空');
-      }
-      PointerSample? previous;
-      for (final point in completeStylusSamples) {
-        if (!_valid(point) ||
-            !point.pressure.isFinite ||
-            point.pressure < 0 ||
-            point.pressure > 1 ||
-            !point.tilt.isFinite ||
-            !point.orientation.isFinite ||
-            point.timeStamp.isNegative ||
-            point.pointer != sample.pointer ||
-            point.device != InputDevice.stylus ||
-            point.timeStamp >
-                sample.timeStamp + const Duration(microseconds: 1) ||
-            (previous != null && point.timeStamp < previous.timeStamp)) {
-          throw ArgumentError('完整触控笔采样不属于当前笔画');
-        }
-        previous = point;
-      }
-      // Historical points precede the latest Flutter move. Replace the final
-      // authoritative path atomically, rather than feeding them through the
-      // stale-move filter or appending duplicated main-event samples.
-      _path
-        ..clear()
-        ..addAll(completeStylusSamples.map(_document));
-      // A Flutter up may carry a different position or zero pressure. Never
-      // append that proxy endpoint to a sealed native stroke.
-      _handleUp(completeStylusSamples.last);
-      return;
-    }
-    _handleUp(sample);
-  });
+  void handleUp(PointerSample sample) => _dispatch(() => _handleUp(sample));
 
   void _handleDown(PointerSample sample, {required bool dragSelection}) {
     if (!_valid(sample)) return;
@@ -541,7 +500,6 @@ class InteractionCoordinator extends ChangeNotifier {
       if (_isEditingTool(_activeTool) && !_singlePan) {
         _emit(GestureActionKind.begin, sample.device, samples: [_path.first]);
       }
-      notifyListeners();
       return;
     }
     if (_pencil != null || sample.radius >= palmRadius) {
@@ -557,7 +515,9 @@ class InteractionCoordinator extends ChangeNotifier {
       _didNavigate = false;
       _fingerReleased = false;
       _fingerState = FingerState.singlePending;
-      _activeTool = fingerTool;
+      // A handle borrows movement for this contact only. The toolbar's
+      // choice survives cancellation, takeover and navigation unchanged.
+      _activeTool = dragSelection ? InputTool.move : fingerTool;
       _path
         ..clear()
         ..add(_document(sample));
@@ -600,7 +560,6 @@ class InteractionCoordinator extends ChangeNotifier {
     } else if (_fingers.length > 3) {
       _tapEligible = false;
     }
-    notifyListeners();
   }
 
   bool _isEditingTool(InputTool tool) =>
@@ -628,15 +587,7 @@ class InteractionCoordinator extends ChangeNotifier {
           sample.position.dy - _focalStart.dy,
         );
       } else if (_isEditingTool(_activeTool)) {
-        final point = _document(sample);
-        final delta = point.position - _path.last.position;
-        _path.add(point);
-        _emit(
-          GestureActionKind.update,
-          sample.device,
-          samples: [point],
-          delta: delta,
-        );
+        _appendSample(sample);
       }
       return;
     }
@@ -674,15 +625,7 @@ class InteractionCoordinator extends ChangeNotifier {
         _fingerState = FingerState.singleActive;
         _emit(GestureActionKind.begin, sample.device, samples: [_path.first]);
       }
-      final point = _document(sample);
-      final delta = point.position - _path.last.position;
-      _path.add(point);
-      _emit(
-        GestureActionKind.update,
-        sample.device,
-        samples: [point],
-        delta: delta,
-      );
+      _appendSample(sample);
     }
   }
 
@@ -845,6 +788,42 @@ class InteractionCoordinator extends ChangeNotifier {
     return start != null && timeStamp < start;
   }
 
+  void _appendSample(PointerSample sample) {
+    final point = _document(sample);
+    final delta = point.position - _path.last.position;
+    _path.add(point);
+    _emit(
+      GestureActionKind.update,
+      sample.device,
+      samples: [point],
+      delta: delta,
+    );
+  }
+
+  void _commitStroke(PointerSample sample) {
+    if (_valid(sample) && sample.timeStamp >= _path.last.timeStamp) {
+      if (_path.last.position != _document(sample).position) {
+        handleMove(sample);
+      } else if (sample.timeStamp > _path.last.timeStamp) {
+        // Keep the hold duration without emitting another preview update.
+        _path.add(_path.last.copyWith(timeStamp: sample.timeStamp));
+      }
+    }
+    _emitCommit(sample.device);
+  }
+
+  void _emitCommit(InputDevice device) {
+    // Detach before invoking the consumer. The next contact, a cancel or
+    // reentrant cleanup can no longer mutate the published sample sequence.
+    final completed = _path;
+    _path = [];
+    _emit(
+      GestureActionKind.commit,
+      device,
+      samples: UnmodifiableListView(completed),
+    );
+  }
+
   void _handleUp(PointerSample sample) {
     if (isStaleTerminal(sample.pointer, sample.timeStamp)) return;
     if (_ignored.remove(sample.pointer)) return;
@@ -852,21 +831,7 @@ class InteractionCoordinator extends ChangeNotifier {
       final usesTemporaryEraser = _usesTemporaryEraser(_pencil!);
       try {
         if (_isEditingTool(_activeTool) && !_singlePan) {
-          if (_valid(sample) &&
-              sample.timeStamp >= _path.last.timeStamp &&
-              _path.last.position != _document(sample).position) {
-            handleMove(sample);
-          } else if (_valid(sample) &&
-              sample.timeStamp > _path.last.timeStamp) {
-            // A stationary lift still carries the hold duration and final
-            // pressure. Preserve it without emitting a duplicate preview update.
-            _path.add(_path.last.copyWith(timeStamp: sample.timeStamp));
-          }
-          _emit(
-            GestureActionKind.commit,
-            sample.device,
-            samples: List.unmodifiable(_path),
-          );
+          _commitStroke(sample);
         } else if (!(_pencil!.device == InputDevice.mouse &&
                 _pencil!.buttons == kMiddleMouseButton) &&
             _valid(sample) &&
@@ -893,7 +858,6 @@ class InteractionCoordinator extends ChangeNotifier {
         _path.clear();
         _singlePan = false;
         if (usesTemporaryEraser) temporaryEraser.endStroke();
-        notifyListeners();
       }
       return;
     }
@@ -913,25 +877,12 @@ class InteractionCoordinator extends ChangeNotifier {
     }
     if (!_multiSession) {
       if (_singleEditing) {
-        if (fresh && _path.last.position != _document(sample).position) {
-          handleMove(sample);
-        } else if (fresh && sample.timeStamp > _path.last.timeStamp) {
-          _path.add(_path.last.copyWith(timeStamp: sample.timeStamp));
-        }
-        _emit(
-          GestureActionKind.commit,
-          sample.device,
-          samples: List.unmodifiable(_path),
-        );
+        _commitStroke(sample);
       } else if (_tapEligible &&
           sample.timeStamp - _sessionStart <= tapTimeout) {
         if (_activeTool == InputTool.pen || _activeTool == InputTool.eraser) {
           _emit(GestureActionKind.begin, sample.device, samples: [_path.first]);
-          _emit(
-            GestureActionKind.commit,
-            sample.device,
-            samples: List.unmodifiable(_path),
-          );
+          _emitCommit(sample.device);
         } else {
           _emit(
             GestureActionKind.tap,
@@ -960,7 +911,6 @@ class InteractionCoordinator extends ChangeNotifier {
         _navigationPair.contains(sample.pointer)) {
       _rebaseNavigation();
     }
-    notifyListeners();
   }
 
   /// A system cancellation aborts the whole gesture, so remaining fingers
@@ -991,7 +941,6 @@ class InteractionCoordinator extends ChangeNotifier {
       if (pencil != null && _usesTemporaryEraser(pencil)) {
         temporaryEraser.cancel();
       }
-      notifyListeners();
     }
   }
 
@@ -1041,10 +990,7 @@ class InteractionCoordinator extends ChangeNotifier {
     ),
   );
 
-  @override
   void dispose() {
-    temporaryEraser.removeListener(notifyListeners);
     if (_ownsTemporaryEraser) temporaryEraser.dispose();
-    super.dispose();
   }
 }

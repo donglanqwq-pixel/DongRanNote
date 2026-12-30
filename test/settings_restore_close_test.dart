@@ -1,3 +1,5 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:io';
@@ -11,7 +13,7 @@ import 'package:flutter/services.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as base;
+import 'package:lightweight_notes/ui/settings_screen.dart' as base;
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
@@ -44,22 +46,8 @@ void main() {
       testWidgets('restore glass ${brightness.name} $width large text', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        tester.useView(Size(width, 900));
+        await tester.runAsync(loadTestFonts);
         final source = await LibraryRepository.open(
           store: MemoryKeyValueStore(),
         );
@@ -128,17 +116,10 @@ void main() {
         expect(rect.bottom, lessThanOrEqualTo(880));
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/list-panels/restore-${brightness.name}-$width.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(data!.buffer.asUint8List());
-          image.dispose();
         });
         final radioTheme = Theme.of(
           tester.element(find.byType(Radio<bool>).first),

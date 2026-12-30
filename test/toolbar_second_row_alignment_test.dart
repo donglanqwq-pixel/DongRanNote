@@ -1,10 +1,8 @@
-import 'dart:io';
-import 'dart:ui' as ui;
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
@@ -14,10 +12,7 @@ const _extent = 44.0;
 
 void main() {
   setUpAll(() async {
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
 
   for (final dock in ['top', 'bottom', 'left', 'right']) {
@@ -103,16 +98,14 @@ Future<void> _pumpToolbar(
   required GlobalKey boundary,
   bool tightPadding = false,
 }) async {
-  tester.view.physicalSize = Size(width, height);
-  tester.view.devicePixelRatio = 1;
-  tester.view.padding = FakeViewPadding(
-    top: tightPadding ? 24 : 44,
-    bottom: tightPadding ? 16 : 34,
+  tester.useView(
+    Size(width, height),
+    safeArea: FakeViewPadding(
+      top: tightPadding ? 24 : 44,
+      bottom: tightPadding ? 16 : 34,
+    ),
+    textScale: 1.6,
   );
-  tester.view.viewPadding = tester.view.padding;
-  tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-  addTearDown(tester.view.reset);
-  addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
   await tester.pumpWidget(
     MaterialApp(
       debugShowCheckedModeBanner: false,
@@ -246,27 +239,11 @@ Future<void> _capture(
   String name,
 ) async {
   await tester.runAsync(() async {
-    final image =
-        await (boundary.currentContext!.findRenderObject()!
-                as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final rgba = (await image.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      ))!;
-      final pixels = img.Image.fromBytes(
-        width: image.width,
-        height: image.height,
-        bytes: rgba.buffer,
-        bytesOffset: rgba.offsetInBytes,
-        numChannels: 4,
-        order: img.ChannelOrder.rgba,
-      );
-      final file = File('$_out/$name');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(img.encodeJpg(pixels, quality: 85));
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      boundary,
+      '$_out/$name',
+      jpegQuality: 85,
+      rawRgba: true,
+    );
   });
 }

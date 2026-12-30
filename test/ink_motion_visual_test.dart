@@ -13,30 +13,19 @@ import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   for (final dark in [false, true]) {
     for (final width in [390.0, 1180.0]) {
       testWidgets('selection extent $dark $width', (tester) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
-        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 24);
-        tester.platformDispatcher.textScaleFactorTestValue = 1.5;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          Size(width, 844),
+          safeArea: const FakeViewPadding(top: 24, bottom: 24),
+          textScale: 1.5,
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final empty = await repo.createNotebook('选择边界');
         final note = empty.copyWith(

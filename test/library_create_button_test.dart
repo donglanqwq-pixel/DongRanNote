@@ -1,5 +1,4 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -8,6 +7,7 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
 import 'library_card_context_menu_test.dart' show capture;
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/editor_navigation.dart';
 
@@ -18,21 +18,8 @@ void main() {
     ('tablet-light', const Size(834, 1112), Brightness.light, 1.0),
   ]) {
     testWidgets('create primary button $name', (tester) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(top: 28, bottom: 24);
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        for (final entry in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-        }.entries) {
-          await (FontLoader(
-            entry.key,
-          )..addFont(loadFontFixture(entry.value))).load();
-        }
-      });
+      tester.useView(size, padding: const FakeViewPadding(top: 28, bottom: 24));
+      await tester.runAsync(loadTestFonts);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       for (var i = 0; i < 16; i++) {
         await repo.createNotebook('课堂笔记 $i');

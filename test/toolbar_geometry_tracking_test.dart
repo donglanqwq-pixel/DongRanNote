@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
@@ -45,9 +46,7 @@ void main() {
   testWidgets('surface bounds and sibling relayout follow every moving frame', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(900, 700);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(900, 700));
     final geometry = FloatingToolbarGeometry();
     final rootKey = GlobalKey();
     var notifications = 0;

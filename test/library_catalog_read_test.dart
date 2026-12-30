@@ -100,6 +100,69 @@ Future<void> _seed(
 }
 
 void main() {
+  test('metadata changes retain cold exchange pages without reopening ink', () async {
+    final raw = _Reads();
+    await _seed(raw);
+    final repo = await LibraryRepository.openCatalog(store: raw);
+    final first = await repo.exchangeInventory();
+    raw.reads.clear();
+    await repo.renameNotebook('a', 'edited');
+    final next = await repo.exchangeInventory();
+    expect(next.versions['notebook/a'], isNot(first.versions['notebook/a']));
+    expect(next.versions['page/a/a-first'], first.versions['page/a/a-first']);
+    expect(raw.reads.where((key) => key.startsWith('page/')), isEmpty);
+    expect(repo.notebooks, isEmpty);
+    await repo.close();
+  });
+
+  test('only committed changes notify library and sync observers', () async {
+    final raw = _Reads();
+    await _seed(raw);
+    final repo = await LibraryRepository.openCatalog(store: raw);
+    final titles = <String>[];
+    repo.addListener(() => titles.add(repo.catalogEntry('a')!.title));
+    await repo.exportBackup();
+    await repo.checkIntegrity();
+    await repo.noteSnapshots('a');
+    expect(repo.lastSaved, isNull);
+    final write = repo.renameNotebook('a', 'Published');
+    expect(repo.isSaving, isTrue);
+    await write;
+    expect(repo.isSaving, isFalse);
+    await repo.renameNotebook('a', 'Published');
+    expect(titles, ['Published']);
+    await repo.close();
+  });
+
+  test('one catalog validation covers a cold backup in catalog order', () async {
+    final raw = _Reads();
+    await _seed(raw, assets: true);
+    final repo = await LibraryRepository.openCatalog(store: raw);
+    raw.reads.clear();
+    final bytes = await repo.exportBackup();
+    expect(raw.reads.where((k) => k == 'catalog'), hasLength(1));
+    expect(raw.reads.where((k) => k.startsWith('asset/')), hasLength(1));
+    final restored = repo.archiveCodec.decode(bytes, expectBackup: true).snapshot;
+    expect(restored.notebooks.map((n) => n.id), ['a', 'b']);
+    expect(restored.assetBytes.values.single, [1, 2, 3]);
+    await repo.close();
+  });
+
+  test('failed bulk validation publishes no partial cold notebooks', () async {
+    final raw = _Validated();
+    await _seed(raw);
+    final repo = await LibraryRepository.openCatalog(store: raw);
+    raw.failValidation = true;
+    await expectLater(repo.exportBackup(), throwsA(isA<StoreConflictException>()));
+    expect(repo.notebooks, isEmpty);
+    raw.failValidation = false;
+    await repo.loadNotebook('b');
+    final bytes = await repo.exportBackup();
+    final restored = repo.archiveCodec.decode(bytes, expectBackup: true).snapshot;
+    expect(restored.notebooks.map((n) => n.id), ['a', 'b']);
+    await repo.close();
+  });
+
   test(
     'moving a cold note does not wait for the browser drag prefetch',
     () async {
@@ -425,8 +488,10 @@ void main() {
     await repo.purgeTrashedItems(noteIds: ['a']);
     expect(repo.catalogEntries.single.id, 'b');
     expect(repo.assets.length, 1);
+    expect(repo.notebooks, isEmpty, reason: 'purge must not open the surviving note');
     expect(await repo.collectUnusedAssets(), 0);
     expect((await repo.checkIntegrity()).isValid, isTrue);
+    expect(repo.notebooks, isEmpty, reason: 'maintenance must not retain the library');
     await repo.close();
     final reopened = await LibraryRepository.open(
       store: await PageBlockStore.open(raw),

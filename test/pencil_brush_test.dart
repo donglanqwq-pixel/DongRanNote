@@ -9,6 +9,7 @@ import 'package:image/image.dart' as image;
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/ui/brush_popover.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -25,10 +26,7 @@ void main() {
   testWidgets(
     'brush glass keeps pen types, one recent row, HSL rails and immediate edits',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(390, 844));
       final capture = GlobalKey();
       final changes = <BrushPreset>[];
       await tester.pumpWidget(

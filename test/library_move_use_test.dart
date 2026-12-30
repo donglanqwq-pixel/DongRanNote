@@ -1,10 +1,5 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:material_ui/material_ui.dart';
-import 'package:image/image.dart' as img;
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -16,6 +11,8 @@ import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -28,10 +25,7 @@ void main() {
     GlobalKey? boundary,
     TargetPlatform platform = TargetPlatform.windows,
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(size);
     await tester.pumpWidget(
       RepaintBoundary(
         key: boundary,
@@ -60,16 +54,11 @@ void main() {
     GlobalKey key,
     String name,
   ) => tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    final data = await image.toByteData(format: ui.ImageByteFormat.png);
-    final file = File('artifacts/reports/verification/library-flow/$name.jpg');
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(
-      img.encodeJpg(img.decodePng(data!.buffer.asUint8List())!, quality: 88),
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/library-flow/$name.jpg',
+      jpegQuality: 88,
     );
-    image.dispose();
   });
 
   setUpAll(() async {
@@ -78,10 +67,7 @@ void main() {
             ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
           .load();
     }
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
   for (final phone in [false, true]) {
     testWidgets('selection, favorites and folder picker phone=$phone', (

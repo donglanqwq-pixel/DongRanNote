@@ -1,7 +1,6 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -16,18 +15,14 @@ import 'package:lightweight_notes/ui/reusable_content_dialog.dart';
 import 'package:lightweight_notes/ui/note_painter.dart';
 import 'package:lightweight_notes/ui/note_menu.dart' show NoteGlassSurface;
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    await (FontLoader(
-      'sans-serif',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.genericSans, FixtureFont.lucide]);
   });
 
   test('blank templates keep guides locked through insertion, serialization and undo', () {
@@ -119,10 +114,10 @@ void main() {
     testWidgets(
       'examples search, preview and pick ${variant.$1.width} dark=${variant.$2}',
       (tester) async {
-        tester.view.physicalSize = variant.$1;
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        addTearDown(tester.view.reset);
+        tester.useView(
+          variant.$1,
+          padding: const FakeViewPadding(top: 24, bottom: 20),
+        );
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveNotebook(
           Notebook(
@@ -179,19 +174,10 @@ void main() {
             await tester.pumpAndSettle();
           }
           await tester.runAsync(() async {
-            final image =
-                await (boundary.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final bytes = (await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            ))!.buffer.asUint8List();
-            final file = File(
+            await saveTestFrame(
+              boundary,
               'artifacts/reports/verification/builtin-templates/${variant.$1.width.toInt()}-${variant.$2 ? "dark" : "light"}-$name.png',
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(bytes);
-            image.dispose();
           });
         }
 
@@ -391,17 +377,10 @@ void main() {
       expect(photoReady, isTrue);
       expect(tester.takeException(), isNull);
       await tester.runAsync(() async {
-        final image =
-            await (photoBoundary.currentContext!.findRenderObject()
-                    as RenderRepaintBoundary)
-                .toImage();
-        final bytes = (await image.toByteData(format: ui.ImageByteFormat.png))!
-            .buffer
-            .asUint8List();
-        await File(
+        await saveTestFrame(
+          photoBoundary,
           'artifacts/reports/verification/builtin-templates/snow-night-inserted.png',
-        ).writeAsBytes(bytes);
-        image.dispose();
+        );
       });
       editor.undo();
       expect(editor.notebook.pages, hasLength(1));

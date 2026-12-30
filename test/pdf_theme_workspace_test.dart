@@ -1,11 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:pdf/pdf.dart' as pdf;
 import 'package:pdfrx/pdfrx.dart';
@@ -18,6 +15,8 @@ import 'package:lightweight_notes/ui/note_screenshot.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/host_pdfium.dart';
 
@@ -39,21 +38,12 @@ Future<void> _capture(
   String name,
 ) async {
   await tester.runAsync(() async {
-    final frame =
-        await (capture.currentContext!.findRenderObject()
-                as RenderRepaintBoundary)
-            .toImage();
-    final data = (await frame.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-    final image = img.Image.fromBytes(
-      width: frame.width,
-      height: frame.height,
-      bytes: data.buffer,
-      numChannels: 4,
+    await saveTestFrame(
+      capture,
+      'artifacts/reports/verification/markdown-flow/$name.jpg',
+      jpegQuality: 88,
+      rawRgba: true,
     );
-    final path = File('artifacts/reports/verification/markdown-flow/$name.jpg');
-    await path.parent.create(recursive: true);
-    await path.writeAsBytes(img.encodeJpg(image, quality: 88));
-    frame.dispose();
   });
 }
 
@@ -87,10 +77,7 @@ void main() {
             ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
           .load();
     }
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
   for (final spec in [
     (width: 1024.0, height: 768.0, dark: true, text: 1.0),
@@ -104,13 +91,11 @@ void main() {
       final name =
           '$kind-${spec.width.toInt()}-${spec.dark ? 'dark' : 'light'}';
       testWidgets('scope menu $name', (tester) async {
-        tester.view.physicalSize = Size(spec.width, spec.height);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.platformDispatcher.textScaleFactorTestValue = spec.text;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          Size(spec.width, spec.height),
+          safeArea: const FakeViewPadding(top: 24, bottom: 20),
+          textScale: spec.text,
+        );
         final repo = await tester.runAsync(
           () => LibraryRepository.open(store: MemoryKeyValueStore()),
         );

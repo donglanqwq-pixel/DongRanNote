@@ -1,10 +1,5 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/editor_controller.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -22,46 +17,24 @@ import 'package:lightweight_notes/ui/note_square_palette.dart';
 import 'package:lightweight_notes/ui/paper_style_controls.dart';
 import 'package:lightweight_notes/ui/utility_section.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 const output = 'artifacts/reports/verification/color-picker-reuse';
 
 Future<void> capture(WidgetTester tester, GlobalKey key, String name) =>
     tester.runAsync(() async {
-      final raster =
-          await (key.currentContext!.findRenderObject()!
-                  as RenderRepaintBoundary)
-              .toImage();
-      try {
-        final bytes = (await raster.toByteData(
-          format: ui.ImageByteFormat.rawRgba,
-        ))!;
-        final pixels = image.Image.fromBytes(
-          width: raster.width,
-          height: raster.height,
-          bytes: bytes.buffer,
-          numChannels: 4,
-        );
-        final file = File('$output/$name.jpg');
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(image.encodeJpg(pixels, quality: 88));
-      } finally {
-        raster.dispose();
-      }
+      await saveTestFrame(
+        key,
+        '$output/$name.jpg',
+        jpegQuality: 88,
+        rawRgba: true,
+      );
     });
 
 void main() {
-  Future<void> fonts(WidgetTester tester) => tester.runAsync(() async {
-    for (final entry in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(loadFontFixture(entry.value))).load();
-    }
-  });
+  Future<void> fonts(WidgetTester tester) => tester.runAsync(loadTestFonts);
 
   testWidgets('retained HSL controls leave no orphaned slider portals', (
     tester,
@@ -228,13 +201,11 @@ void main() {
       testWidgets(
         'actual picker renders ${narrow ? 'narrow-large' : 'wide'} ${dark ? 'dark' : 'light'}',
         (tester) async {
-          tester.view.devicePixelRatio = 1;
-          tester.view.physicalSize = Size(narrow ? 320 : 1100, 900);
-          tester.view.padding = const FakeViewPadding(top: 32, bottom: 24);
-          tester.view.viewPadding = const FakeViewPadding(top: 32, bottom: 24);
-          tester.platformDispatcher.textScaleFactorTestValue = narrow ? 1.8 : 1;
-          addTearDown(tester.view.reset);
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          tester.useView(
+            Size(narrow ? 320 : 1100, 900),
+            safeArea: const FakeViewPadding(top: 32, bottom: 24),
+            textScale: narrow ? 1.8 : 1,
+          );
           await fonts(tester);
           final repo = await LibraryRepository.open(
             store: MemoryKeyValueStore(),
@@ -436,13 +407,11 @@ void main() {
     testWidgets(
       'editor selection opens shared picker and keeps one drag undo narrow=$narrow',
       (tester) async {
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = Size(narrow ? 320 : 1100, 900);
-        tester.view.padding = const FakeViewPadding(top: 32, bottom: 24);
-        tester.view.viewPadding = const FakeViewPadding(top: 32, bottom: 24);
-        tester.platformDispatcher.textScaleFactorTestValue = narrow ? 1.8 : 1;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          Size(narrow ? 320 : 1100, 900),
+          safeArea: const FakeViewPadding(top: 32, bottom: 24),
+          textScale: narrow ? 1.8 : 1,
+        );
         await fonts(tester);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': narrow ? 'dark' : 'light'});

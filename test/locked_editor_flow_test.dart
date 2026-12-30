@@ -12,6 +12,8 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 // Repository writes yield through zero-delay timers in the widget fake zone.
@@ -35,23 +37,13 @@ void main() {
   testWidgets(
     'locked44 editor locks selected image and admits first Pencil stroke',
     (tester) async {
-      tester.view.physicalSize = const Size(1180, 844);
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
-      tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 24);
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        for (final font in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-          'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-        }.entries) {
-          await (FontLoader(
-            font.key,
-          )..addFont(loadFontFixture(font.value))).load();
-        }
-      });
+      tester.useView(
+        const Size(1180, 844),
+        safeArea: const FakeViewPadding(top: 24, bottom: 24),
+      );
+      await tester.runAsync(
+        () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+      );
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await _driveStorage(
         tester,
@@ -249,25 +241,14 @@ void main() {
       'locked45 editor majority lasso unlocks all and undo restores $variant',
       (tester) async {
         final size = narrow ? const Size(390, 844) : const Size(1180, 844);
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
-        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 24);
-        tester.platformDispatcher.textScaleFactorTestValue = narrow ? 1.6 : 1;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-            'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          size,
+          safeArea: const FakeViewPadding(top: 24, bottom: 24),
+          textScale: narrow ? 1.6 : 1,
+        );
+        await tester.runAsync(
+          () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+        );
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await _driveStorage(
           tester,
@@ -335,29 +316,12 @@ void main() {
             tester.getTopLeft(canvasFinder) + state.pageToScreen(point);
         Future<void> capture(String stage) async {
           await tester.runAsync(() async {
-            final rendered =
-                await (boundary.currentContext!.findRenderObject()!
-                        as RenderRepaintBoundary)
-                    .toImage();
-            try {
-              final bytes = await rendered.toByteData(
-                format: ui.ImageByteFormat.rawRgba,
-              );
-              final image = img.Image.fromBytes(
-                width: rendered.width,
-                height: rendered.height,
-                bytes: bytes!.buffer,
-                numChannels: 4,
-                order: img.ChannelOrder.rgba,
-              );
-              final file = File(
-                'artifacts/reports/verification/locked45/$variant-$stage.jpg',
-              );
-              await file.parent.create(recursive: true);
-              await file.writeAsBytes(img.encodeJpg(image, quality: 85));
-            } finally {
-              rendered.dispose();
-            }
+            await saveTestFrame(
+              boundary,
+              'artifacts/reports/verification/locked45/$variant-$stage.jpg',
+              jpegQuality: 85,
+              rawRgba: true,
+            );
           });
         }
 

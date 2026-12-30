@@ -1,8 +1,6 @@
 import 'dart:io';
 import 'dart:convert';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +8,8 @@ import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -20,10 +20,7 @@ void main() {
             ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
           .load();
     }
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
   for (final variant in [
     (const Size(1180, 900), false),
@@ -34,17 +31,16 @@ void main() {
     final size = variant.$1;
     final tag = '${size.width.toInt()}-${variant.$2 ? 'dark' : 'light'}';
     testWidgets('manager menu animation rename and trash $tag', (tester) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(
-        top: 24,
-        bottom: 20,
-        left: 12,
-        right: 12,
+      tester.useView(
+        size,
+        padding: const FakeViewPadding(
+          top: 24,
+          bottom: 20,
+          left: 12,
+          right: 12,
+        ),
+        textScale: 1.6,
       );
-      tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': variant.$2 ? 'dark' : 'light'});
       await repo.saveNotebook(
@@ -148,19 +144,10 @@ void main() {
           );
         }
         await tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            boundary,
             'artifacts/reports/verification/reusable-content/menu/$tag-$stage.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(bytes);
-          image.dispose();
         });
       }
 

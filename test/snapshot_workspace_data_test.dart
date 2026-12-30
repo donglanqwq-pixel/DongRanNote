@@ -78,6 +78,25 @@ void main() {
     repo = await LibraryRepository.open(store: store);
   });
 
+  test('one verified index serves a selection and its originals', () async {
+    final asset = await repo.putAsset(
+      Uint8List.fromList([1, 2, 3]),
+      filename: 'original',
+    );
+    await repo.saveNotebook(
+      _note([_page('a', asset: asset.id), _page('b'), _page('c')]),
+    );
+    final version = (await repo.noteSnapshots('n')).single;
+    await repo.saveNotebook(_note([_page('c')]));
+    raw.reads.clear();
+    await repo.recoverNoteSnapshotPages('n', version.id, {'a', 'b'});
+    final key = '${PageBlockCodec.prefix}snapshot/${version.id}';
+    expect(raw.reads.where((read) => read == key), hasLength(1));
+    final pages = repo.notebook('n')!.pages;
+    expect(pages.map((p) => p.id), ['a', 'b', 'c']);
+    expect(pages.first.objects.single.assetId, asset.id);
+  });
+
   test('sample reuse expires on commit and failed copy stays atomic', () async {
     await repo.saveNotebook(_note([_page('p')]));
     final version = (await repo.noteSnapshots('n')).single;

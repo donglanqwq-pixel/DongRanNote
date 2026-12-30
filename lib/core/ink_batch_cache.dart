@@ -19,34 +19,33 @@ class InkBatchCache {
   }
 
   final int chunkSize, maxChunks, maxSamples;
-  final Map<(String, String), _Batch> _entries = {};
-  // Only admitted pictures own membership. Keep it across repaints so a
-  // local edit need not re-hash every visible stroke on each pointer move.
-  final Map<String, Map<String, String>> _groups = {};
+  // A page owns its admitted plan and each member's optional leaf picture.
+  // Cold/overflow objects live only in the current operation's ordered chunks.
+  final Map<String, _PagePlan> _pages = {};
+  int _entryCount = 0;
   int _samples = 0;
   int hits = 0, recordings = 0, bypassedStrokes = 0;
-  int get entryCount => _entries.length;
+  int get entryCount => _entryCount;
   int get sampleCount => _samples;
 
   /// Whether this page's admitted parent chunks already own the ink record.
   bool containsObject(String pageId, String objectId) =>
-      _groups[pageId]?.containsKey(objectId) == true;
+      _pages[pageId]?.members[objectId]?.owner != null;
   // Retain the original per-stroke records owned by admitted chunks. A first
   // mixed drag can rebuild the ordered parent chunks from these records without
   // regenerating material. These are additional bounded Picture handles, not
   // extra parent slots or sample admission; empty strokes still cost one unit.
-  final Map<(String, String), _StrokePicture> _strokePictures = {};
+  int _strokePictureCount = 0;
   int _strokeSamples = 0;
   // Only changed parent membership or newly recorded leaves can create orphans.
   // Keep pruning at the operation boundary, including failed recordings.
-  bool _strokeMembershipChanged = false;
-  int get strokePictureCount => _strokePictures.length;
+  int get strokePictureCount => _strokePictureCount;
   int get strokeSampleCount => _strokeSamples;
 
   /// Parent membership does not imply a separate reusable stroke picture.
   /// Short-stroke pages can exhaust the handle limit before the sample budget.
   bool hasStrokePicture(String pageId, String objectId) =>
-      _strokePictures.containsKey((pageId, objectId));
+      _pages[pageId]?.members[objectId]?.stroke != null;
   int get maxStrokePictures => maxChunks * chunkSize;
 
   /// Compare a shared translation with only double-rounding tolerance.
@@ -69,7 +68,7 @@ class InkBatchCache {
   /// A retained compositing run may use the original world-space record even
   /// when another run from this page is drawn by a different render object.
   bool paintRecordedStroke(Canvas canvas, String pageId, NoteObject object) {
-    final previous = _strokePictures[(pageId, object.id)];
+    final previous = _pages[pageId]?.members[object.id]?.stroke;
     if (previous == null || !_Batch._sameLocalFrame(previous.object, object)) {
       return false;
     }
@@ -94,7 +93,7 @@ class InkBatchCache {
     if (objects.isEmpty) return false;
     final batches = <_Batch>[];
     for (var start = 0; start < objects.length;) {
-      final batch = _entries[(pageId, objects[start].id)];
+      final batch = _pages[pageId]?.entries[objects[start].id];
       if (batch == null || !batch.matchesRecordedAt(objects, start)) {
         return false;
       }
@@ -107,23 +106,31 @@ class InkBatchCache {
     return true;
   }
 
-  void _removeStroke((String, String) key) {
-    final old = _strokePictures.remove(key);
+  void _removeStroke(_PagePlan page, String id) {
+    final member = page.members[id];
+    final old = member?.stroke;
     if (old != null) {
+      member!.stroke = null;
       _strokeSamples -= old.samples;
+      _strokePictureCount--;
       old.picture.dispose();
     }
+    if (member?.owner == null) page.members.remove(id);
   }
 
-  void _pruneStrokePictures() {
-    if (!_strokeMembershipChanged) return;
-    _strokeMembershipChanged = false;
-    for (final key
-        in _strokePictures.keys
-            .where((key) => _groups[key.$1]?.containsKey(key.$2) != true)
-            .toList()) {
-      _removeStroke(key);
+  void _pruneStrokePictures(String pageId) {
+    final page = _pages[pageId];
+    if (page == null) return;
+    if (page.membershipChanged) {
+      page.membershipChanged = false;
+      for (final id
+          in page.members.keys
+              .where((id) => page.members[id]!.owner == null)
+              .toList()) {
+        _removeStroke(page, id);
+      }
     }
+    if (page.entries.isEmpty) _pages.remove(pageId);
   }
 
   void _paintStroke(
@@ -134,13 +141,13 @@ class InkBatchCache {
     required bool mayRecord,
     void Function(Canvas, NoteObject)? drawUncached,
   }) {
-    final key = (pageId, object.id);
-    final previous = _strokePictures[key];
+    final page = _pages[pageId]!;
+    final previous = page.members[object.id]?.stroke;
     if (paintRecordedStroke(canvas, pageId, object)) return;
-    if (previous != null) _removeStroke(key);
+    if (previous != null) _removeStroke(page, object.id);
     final samples = math.max(1, object.points.length);
     if (!mayRecord ||
-        _strokePictures.length >= maxStrokePictures ||
+        _strokePictureCount >= maxStrokePictures ||
         _strokeSamples + samples > maxSamples) {
       (drawUncached ?? draw)(canvas, object);
       return;
@@ -153,58 +160,83 @@ class InkBatchCache {
       rethrow;
     }
     final picture = recorder.endRecording();
-    _strokePictures[key] = _StrokePicture(object, picture, samples);
-    _strokeMembershipChanged = true;
+    (page.members[object.id] ??= _Member()).stroke = _StrokePicture(
+      object,
+      picture,
+      samples,
+    );
+    page.membershipChanged = true;
+    _strokePictureCount++;
     _strokeSamples += samples;
     canvas.drawPicture(picture);
   }
 
-  void _remove((String, String) key) {
-    final old = _entries.remove(key);
-    if (old != null) {
-      _strokeMembershipChanged = true;
-      final groups = _groups[key.$1]!;
-      for (final object in old.objects) {
-        if (groups[object.id] == key.$2) groups.remove(object.id);
-      }
-      if (groups.isEmpty) _groups.remove(key.$1);
-      _samples -= old.samples;
-      old.picture.dispose();
+  void _remove(_PagePlan page, String id) {
+    final old = page.entries.remove(id);
+    if (old == null) return;
+    page.membershipChanged = true;
+    for (final object in old.objects) {
+      final member = page.members[object.id];
+      if (identical(member?.owner, old)) member!.owner = null;
     }
+    _entryCount--;
+    _samples -= old.samples;
+    old.picture.dispose();
   }
 
-  void _admit((String, String) key, _Batch batch) {
-    _entries[key] = batch;
-    final groups = _groups[key.$1] ??= {};
+  void _admit(_PagePlan page, _Batch batch) {
+    page.entries[batch.objects.first.id] = batch;
     for (final object in batch.objects) {
-      groups[object.id] = key.$2;
+      (page.members[object.id] ??= _Member()).owner = batch;
     }
+    _entryCount++;
     _samples += batch.samples;
     recordings++;
   }
 
+  void clearPage(String pageId) {
+    final page = _pages.remove(pageId);
+    if (page == null) return;
+    for (final batch in page.entries.values) {
+      _entryCount--;
+      _samples -= batch.samples;
+      batch.picture.dispose();
+    }
+    for (final member in page.members.values) {
+      final stroke = member.stroke;
+      if (stroke == null) continue;
+      _strokePictureCount--;
+      _strokeSamples -= stroke.samples;
+      stroke.picture.dispose();
+    }
+  }
+
   /// Keep admitted chunks for visible pages and release offscreen budgets.
   void retainPages(Set<String> pageIds) {
-    for (final key
-        in _entries.keys.where((key) => !pageIds.contains(key.$1)).toList()) {
-      _remove(key);
+    for (final pageId
+        in _pages.keys.where((id) => !pageIds.contains(id)).toList()) {
+      clearPage(pageId);
     }
-    _pruneStrokePictures();
   }
 
   /// Strokes without an individual picture may use an existing secondary
   /// material cache, including strokes inside an admitted parent chunk. Without
   /// [drawUncached], callers retain the original direct-drawing contract.
+  /// A null canvas admits reusable pictures without painting cold overflow.
   void paint(
-    Canvas canvas,
+    Canvas? canvas,
     String pageId,
     List<NoteObject> objects,
     void Function(Canvas, NoteObject) draw, {
     bool Function(NoteObject)? mayPaintInk,
     void Function(Canvas, NoteObject)? drawUncached,
+    Object? appearance,
   }) {
+    if (_pages[pageId]?.appearance != appearance) clearPage(pageId);
+    final page = _pages.putIfAbsent(pageId, () => _PagePlan(appearance));
     try {
       _paint(
+        page,
         canvas,
         pageId,
         objects,
@@ -213,7 +245,7 @@ class InkBatchCache {
         drawUncached: drawUncached ?? draw,
       );
     } finally {
-      _pruneStrokePictures();
+      _pruneStrokePictures(pageId);
     }
   }
 
@@ -226,22 +258,17 @@ class InkBatchCache {
     void Function(Canvas, NoteObject) draw, {
     bool Function(NoteObject)? mayPaintInk,
     void Function(Canvas, NoteObject)? drawUncached,
-  }) {
-    try {
-      _paint(
-        null,
-        pageId,
-        objects,
-        draw,
-        mayPaintInk: mayPaintInk,
-        drawUncached: drawUncached ?? draw,
-      );
-    } finally {
-      _pruneStrokePictures();
-    }
-  }
+  }) => paint(
+    null,
+    pageId,
+    objects,
+    draw,
+    mayPaintInk: mayPaintInk,
+    drawUncached: drawUncached,
+  );
 
   void _paint(
+    _PagePlan page,
     Canvas? canvas,
     String pageId,
     List<NoteObject> objects,
@@ -249,33 +276,37 @@ class InkBatchCache {
     bool Function(NoteObject)? mayPaintInk,
     required void Function(Canvas, NoteObject) drawUncached,
   }) {
-    // Visibility is a pure object query. Reuse it while forming homogeneous
-    // runs and packing, rather than remeasuring geometry at every comparison.
-    if (mayPaintInk != null) {
-      final query = mayPaintInk;
-      final visible = Map<NoteObject, bool>.identity();
-      mayPaintInk = (object) =>
-          visible.putIfAbsent(object, () => query(object));
-    }
     // Retain admitted chunk membership across edits. Array-index keys shift
     // every later chunk after a deletion near the front of a page. Stable
     // object IDs let those later display lists survive without retaining an
     // unbounded, separate membership table for uncached pages/objects.
-    final previousGroups = _groups[pageId] ?? const <String, String>{};
-    final chunks = <(int, List<NoteObject>)>[];
+    final members = page.members;
+    final chunks = <_Chunk>[];
+    _Chunk chunkAt(int start, List<NoteObject> values) {
+      final retained = page.entries[values.first.id];
+      return _Chunk(
+        start,
+        values,
+        mayPaintInk == null || mayPaintInk(values.first),
+        identical(retained?.objects, values)
+            ? retained!.samples
+            : values.fold<int>(0, (sum, object) => sum + object.points.length),
+      );
+    }
+
     for (var i = 0; i < objects.length;) {
       if (objects[i].type != ObjectType.ink) {
         i++;
         continue;
       }
       final start = i;
-      final group = previousGroups[objects[i].id];
-      final retained = _entries[(pageId, objects[i].id)];
+      final group = members[objects[i].id]?.owner;
+      final retained = page.entries[objects[i].id];
       if (retained != null &&
           retained.matchesAt(objects, start) &&
           (mayPaintInk == null ||
               retained.objects.every(
-                (object) => mayPaintInk!(object) == mayPaintInk(objects[start]),
+                (object) => mayPaintInk(object) == mayPaintInk(objects[start]),
               ))) {
         final end = start + retained.objects.length;
         // A short tail can absorb newly appended ink; leave it to the
@@ -283,18 +314,16 @@ class InkBatchCache {
         if (retained.objects.length >= chunkSize ||
             end == objects.length ||
             objects[end].type != ObjectType.ink ||
-            previousGroups[objects[end].id] != null) {
-          chunks.add((start, retained.objects));
+            members[objects[end].id]?.owner != null) {
+          chunks.add(chunkAt(start, retained.objects));
           i = end;
           continue;
         }
       }
-      final previousSize = group == null
-          ? 0
-          : _entries[(pageId, group)]!.objects.length;
+      final previousSize = group?.objects.length ?? 0;
       i++;
       while (i < objects.length && objects[i].type == ObjectType.ink) {
-        final nextGroup = previousGroups[objects[i].id];
+        final nextGroup = members[objects[i].id]?.owner;
         // Do not seal visible ink together with a fully offscreen prefix.
         // Splitting at this boundary lets the latter release its sample budget.
         if (mayPaintInk != null &&
@@ -320,7 +349,7 @@ class InkBatchCache {
       if (retained != null) {
         final runs = retained.translationRuns(objects, start, i);
         if (runs != null) {
-          chunks.addAll(runs);
+          chunks.addAll(runs.map((run) => chunkAt(run.$1, run.$2)));
           continue;
         }
         final old = retained.objects;
@@ -341,23 +370,26 @@ class InkBatchCache {
             right++;
           }
           if (left > 0) {
-            chunks.add((start, objects.sublist(start, start + left)));
+            chunks.add(chunkAt(start, objects.sublist(start, start + left)));
           }
-          chunks.add((start + left, objects.sublist(start + left, i - right)));
-          if (right > 0) chunks.add((i - right, objects.sublist(i - right, i)));
+          chunks.add(
+            chunkAt(start + left, objects.sublist(start + left, i - right)),
+          );
+          if (right > 0) {
+            chunks.add(chunkAt(i - right, objects.sublist(i - right, i)));
+          }
           continue;
         }
       }
-      chunks.add((start, objects.sublist(start, i)));
+      chunks.add(chunkAt(start, objects.sublist(start, i)));
     }
-    var live = {for (final chunk in chunks) (pageId, chunk.$2.first.id)};
+    var live = {for (final chunk in chunks) chunk.objects.first.id};
     // Normal deserialization rejects duplicate object IDs. If a programmatic
     // caller violates that contract, duplicate chunk keys must never reuse the
     // wrong picture: fall back to direct, ordered drawing for this page.
     if (live.length != chunks.length) {
-      for (final key
-          in _entries.keys.where((key) => key.$1 == pageId).toList()) {
-        _remove(key);
+      for (final id in page.entries.keys.toList()) {
+        _remove(page, id);
       }
       if (canvas != null) {
         for (final object in objects) {
@@ -367,80 +399,57 @@ class InkBatchCache {
       }
       return;
     }
-    if (mayPaintInk != null) {
-      final visibleIds = {
-        for (final object in objects)
-          if (object.type == ObjectType.ink && mayPaintInk(object)) object.id,
-      };
-      for (final key
-          in _strokePictures.keys
-              .where((key) => key.$1 == pageId && !visibleIds.contains(key.$2))
-              .toList()) {
-        _removeStroke(key);
-      }
-    }
-    _packStablePrefix(pageId, chunks, mayPaintInk);
-    live = {for (final chunk in chunks) (pageId, chunk.$2.first.id)};
-    for (final key
-        in _entries.keys
-            .where((key) => key.$1 == pageId && !live.contains(key))
-            .toList()) {
-      _remove(key);
+    _packStablePrefix(page, chunks);
+    live = {for (final chunk in chunks) chunk.objects.first.id};
+    for (final id
+        in page.entries.keys.where((id) => !live.contains(id)).toList()) {
+      _remove(page, id);
     }
     // Invalidate changed chunks before admission so deleted/replaced geometry
     // releases its budget even when its replacement occurs late in the page.
+    final offscreen = <String>[];
     for (final chunk in chunks) {
-      final key = (pageId, chunk.$2.first.id);
-      final old = _entries[key];
+      final key = chunk.objects.first.id;
+      final old = page.entries[key];
       if (old != null &&
-          !old.matches(chunk.$2) &&
-          !old.reuseTranslation(chunk.$2)) {
-        _remove(key);
+          !old.matches(chunk.objects) &&
+          !old.reuseTranslation(chunk.objects)) {
+        _remove(page, key);
+      }
+      if (!chunk.visible) {
+        for (final object in chunk.objects) {
+          _removeStroke(page, object.id);
+        }
+        if (page.entries.containsKey(key)) offscreen.add(key);
       }
     }
     var nextObject = 0;
-    var releasedOffscreen = false;
-    void releaseOffscreen() {
-      if (releasedOffscreen || mayPaintInk == null) return;
-      releasedOffscreen = true;
-      for (final key
-          in _entries.keys.where((key) => key.$1 == pageId).toList()) {
-        final batch = _entries[key]!;
-        if (!batch.objects.any(mayPaintInk)) {
-          // Release the leaf budget too, before recording the newly visible
-          // chunk. Other invalidated leaves survive until this paint finishes
-          // so mixed translation runs can reuse them.
-          for (final object in batch.objects) {
-            _removeStroke((pageId, object.id));
-          }
-          _remove(key);
-        }
-      }
-    }
-
     for (final chunk in chunks) {
-      while (nextObject < chunk.$1) {
+      while (nextObject < chunk.start) {
         final object = objects[nextObject++];
         if (canvas != null) draw(canvas, object);
       }
-      nextObject = chunk.$1 + chunk.$2.length;
+      nextObject = chunk.start + chunk.objects.length;
       // Skip only complete, offscreen groups. A retained picture always
       // contains its full group, so revealing more of it never shows holes.
-      if (mayPaintInk != null && !chunk.$2.any(mayPaintInk)) continue;
-      final key = (pageId, chunk.$2.first.id);
-      var batch = _entries[key];
+      if (!chunk.visible) continue;
+      final key = chunk.objects.first.id;
+      var batch = page.entries[key];
       if (batch != null) {
         hits++;
       } else {
-        final samples = chunk.$2.fold<int>(0, (n, o) => n + o.points.length);
-        if (_entries.length >= maxChunks || _samples + samples > maxSamples) {
-          releaseOffscreen();
+        final samples = chunk.samples;
+        if (_entryCount >= maxChunks || _samples + samples > maxSamples) {
+          for (final id in offscreen) {
+            _remove(page, id);
+          }
+          offscreen.clear();
         }
-        if (_entries.length < maxChunks && _samples + samples <= maxSamples) {
+        if (_entryCount < maxChunks && _samples + samples <= maxSamples) {
           final recorder = PictureRecorder();
           final recordingCanvas = Canvas(recorder);
           try {
-            for (final object in chunk.$2) {
+            for (final object in chunk.objects) {
               _paintStroke(
                 recordingCanvas,
                 pageId,
@@ -450,19 +459,19 @@ class InkBatchCache {
                 drawUncached: drawUncached,
               );
             }
-            batch = _Batch(chunk.$2, recorder.endRecording(), samples);
+            batch = _Batch(chunk.objects, recorder.endRecording(), samples);
           } catch (_) {
             recorder.endRecording().dispose();
             rethrow;
           }
-          _admit(key, batch);
+          _admit(page, batch);
         }
       }
       if (batch != null) {
         if (canvas != null) batch.paint(canvas);
       } else if (canvas != null) {
-        bypassedStrokes += chunk.$2.length;
-        for (final object in chunk.$2) {
+        bypassedStrokes += chunk.objects.length;
+        for (final object in chunk.objects) {
           _paintStroke(canvas, pageId, object, drawUncached, mayRecord: false);
         }
       }
@@ -476,39 +485,28 @@ class InkBatchCache {
   // Reclaim display-list slots, not sample budget. Never compete with other
   // visible pages, and leave an ordinary small tail for the next append. On a
   // warm page joining two Pictures does not invoke the stroke renderer at all.
-  void _packStablePrefix(
-    String pageId,
-    List<(int, List<NoteObject>)> chunks,
-    bool Function(NoteObject)? mayPaintInk,
-  ) {
-    var otherChunks = 0;
-    var otherSamples = 0;
-    for (final entry in _entries.entries) {
-      if (entry.key.$1 == pageId) continue;
-      otherChunks++;
-      otherSamples += entry.value.samples;
-    }
-    final slots = maxChunks - otherChunks;
+  void _packStablePrefix(_PagePlan page, List<_Chunk> chunks) {
+    final slots = maxChunks - (_entryCount - page.entries.length);
     if (slots < 2 || chunks.length <= slots) return;
+    final otherSamples =
+        _samples -
+        page.entries.values.fold<int>(0, (sum, batch) => sum + batch.samples);
     final pageSamples = chunks.fold<int>(
       0,
-      (sum, chunk) =>
-          sum + chunk.$2.fold<int>(0, (n, o) => n + o.points.length),
+      (sum, chunk) => sum + chunk.samples,
     );
     // An oversized page can still retain its already admitted prefix when a
     // mixed selection splits it. Only coalesce inherited members in that case:
     // metadata packing must not promote cold overflow or enlarge sample limits.
     final overSamples = otherSamples + pageSamples > maxSamples;
-    final admittedIds = overSamples ? _groups[pageId]?.keys.toSet() : null;
-    if (overSamples && (admittedIds == null || admittedIds.isEmpty)) return;
     final inherited = Map<List<NoteObject>, bool>.identity();
     bool owns(List<NoteObject> values) => inherited.putIfAbsent(
       values,
-      () => values.every((object) => admittedIds!.contains(object.id)),
+      () => values.every((object) => page.members[object.id]?.owner != null),
     );
 
     _Batch? retained(List<NoteObject> objects) {
-      final batch = _entries[(pageId, objects.first.id)];
+      final batch = page.entries[objects.first.id];
       return batch != null && batch.matches(objects) ? batch : null;
     }
 
@@ -519,16 +517,17 @@ class InkBatchCache {
       // Excluding the last chunk keeps appending independent of packed size.
       for (var i = 0; i + 2 < chunks.length; i++) {
         final a = chunks[i], b = chunks[i + 1];
-        if (a.$1 + a.$2.length != b.$1) continue; // Non-ink separator.
-        if (mayPaintInk != null &&
-            mayPaintInk(a.$2.first) != mayPaintInk(b.$2.first)) {
+        if (a.start + a.objects.length != b.start) {
+          continue; // Non-ink separator.
+        }
+        if (a.visible != b.visible) {
           continue;
         }
-        if (overSamples && (!owns(a.$2) || !owns(b.$2))) continue;
-        final left = retained(a.$2), right = retained(b.$2);
+        if (overSamples && (!owns(a.objects) || !owns(b.objects))) continue;
+        final left = retained(a.objects), right = retained(b.objects);
         // Never redraw a retained prefix merely to absorb an uncached group.
         if ((left == null) != (right == null)) continue;
-        final length = a.$2.length + b.$2.length;
+        final length = a.objects.length + b.objects.length;
         final warm = left != null;
         if (best < 0 ||
             (warm && !bestRetained) ||
@@ -540,8 +539,8 @@ class InkBatchCache {
       }
       if (best < 0) return;
       final a = chunks[best], b = chunks[best + 1];
-      final joined = [...a.$2, ...b.$2];
-      final left = retained(a.$2), right = retained(b.$2);
+      final joined = [...a.objects, ...b.objects];
+      final left = retained(a.objects), right = retained(b.objects);
       if (left != null && right != null) {
         final recorder = PictureRecorder();
         final canvas = Canvas(recorder);
@@ -549,32 +548,46 @@ class InkBatchCache {
         right.paint(canvas);
         final picture = recorder.endRecording();
         final samples = left.samples + right.samples;
-        _remove((pageId, a.$2.first.id));
-        _remove((pageId, b.$2.first.id));
-        _admit((pageId, joined.first.id), _Batch(joined, picture, samples));
+        _remove(page, a.objects.first.id);
+        _remove(page, b.objects.first.id);
+        _admit(page, _Batch(joined, picture, samples));
       }
       if (overSamples) inherited[joined] = true;
-      chunks[best] = (a.$1, joined);
+      chunks[best] = _Chunk(a.start, joined, a.visible, a.samples + b.samples);
       chunks.removeAt(best + 1);
     }
   }
 
   void clear() {
-    for (final batch in _entries.values) {
-      batch.picture.dispose();
+    for (final pageId in _pages.keys.toList()) {
+      clearPage(pageId);
     }
-    _entries.clear();
-    _groups.clear();
-    _samples = 0;
-    for (final stroke in _strokePictures.values) {
-      stroke.picture.dispose();
-    }
-    _strokePictures.clear();
-    _strokeSamples = 0;
-    _strokeMembershipChanged = false;
   }
 
   void dispose() => clear();
+}
+
+class _Chunk {
+  const _Chunk(this.start, this.objects, this.visible, this.samples);
+  final int start, samples;
+  final List<NoteObject> objects;
+  final bool visible;
+}
+
+// Membership and leaf lifetime have the same owner. A temporarily detached
+// leaf survives only until the current plan is committed, allowing split runs
+// to reuse its original material before obsolete members are released.
+class _PagePlan {
+  _PagePlan(this.appearance);
+  final Object? appearance;
+  final Map<String, _Batch> entries = {};
+  final Map<String, _Member> members = {};
+  bool membershipChanged = false;
+}
+
+class _Member {
+  _Batch? owner;
+  _StrokePicture? stroke;
 }
 
 class _Batch {
@@ -664,18 +677,20 @@ class _Batch {
         (objects.length == other.length && matchesAt(other, 0));
   }
 
-  bool matchesAt(List<NoteObject> other, int start) {
-    if (objects.length > other.length - start) return false;
-    for (var i = 0; i < objects.length; i++) {
-      if (!identical(objects[i], other[start + i])) return false;
-    }
-    return true;
-  }
+  bool matchesAt(List<NoteObject> other, int start) =>
+      _matchesAt(objects, other, start);
 
-  bool matchesRecordedAt(List<NoteObject> other, int start) {
-    if (_recordedObjects.length > other.length - start) return false;
-    for (var i = 0; i < _recordedObjects.length; i++) {
-      if (!identical(_recordedObjects[i], other[start + i])) return false;
+  bool matchesRecordedAt(List<NoteObject> other, int start) =>
+      _matchesAt(_recordedObjects, other, start);
+
+  static bool _matchesAt(
+    List<NoteObject> source,
+    List<NoteObject> other,
+    int start,
+  ) {
+    if (source.length > other.length - start) return false;
+    for (var i = 0; i < source.length; i++) {
+      if (!identical(source[i], other[start + i])) return false;
     }
     return true;
   }

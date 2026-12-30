@@ -1,17 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -20,35 +19,19 @@ void main() {
       testWidgets('real editor full glyphs and rounded axis caps $width dark=$dark', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(
-          left: 12,
-          top: 44,
-          right: 18,
-          bottom: 34,
+        tester.useView(
+          Size(width, 844),
+          safeArea: const FakeViewPadding(
+            left: 12,
+            top: 44,
+            right: 18,
+            bottom: 34,
+          ),
+          textScale: 1.6,
         );
-        tester.view.viewPadding = const FakeViewPadding(
-          left: 12,
-          top: 44,
-          right: 18,
-          bottom: 34,
+        await tester.runAsync(
+          () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
         );
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-            'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': dark ? 'dark' : 'light'});
         await repo.createNotebook('圆头逐帧验证');
@@ -203,21 +186,11 @@ void main() {
           });
           if (index % 2 == 0) {
             await tester.runAsync(() async {
-              final image =
-                  await (boundary.currentContext!.findRenderObject()!
-                          as RenderRepaintBoundary)
-                      .toImage();
-              final png = (await image.toByteData(
-                format: ui.ImageByteFormat.png,
-              ))!.buffer.asUint8List();
-              final file = File(
+              await saveTestFrame(
+                boundary,
                 'artifacts/reports/verification/toolbar-motion-grid-latest/editor-envelope-${width.toInt()}-${dark ? 'dark' : 'light'}-$phase-${index.toString().padLeft(2, '0')}.jpg',
+                jpegQuality: 86,
               );
-              await file.parent.create(recursive: true);
-              await file.writeAsBytes(
-                img.encodeJpg(img.decodePng(png)!, quality: 86),
-              );
-              image.dispose();
             });
           }
           expect(tester.takeException(), isNull);

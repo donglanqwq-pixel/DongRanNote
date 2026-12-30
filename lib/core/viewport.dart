@@ -44,7 +44,6 @@ class AngleSnap {
   double _offset = 0;
 
   bool get isSnapped => _locked != null;
-  double? get snappedAngle => _locked;
 
   void reset() {
     _locked = null;

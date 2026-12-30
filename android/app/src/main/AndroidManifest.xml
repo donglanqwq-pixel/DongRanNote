@@ -66,11 +66,6 @@
                 <data android:mimeType="*/*"/>
             </intent-filter>
         </activity>
-        <service android:name=".NotesLocalEnrollmentService" android:enabled="false" android:exported="true">
-            <intent-filter>
-                <action android:name="dev.globalsend.sdk.action.LOCAL_ENROLLMENT_V1" />
-            </intent-filter>
-        </service>
         <provider android:name=".NotesDragProvider"
             android:authorities="${applicationId}.drag"
             android:exported="false"
@@ -95,9 +90,6 @@
          In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
     <queries>
         <package android:name="dev.globalsend.globalsend" />
-        <intent>
-            <action android:name="dev.globalsend.sdk.action.LOCAL_ENROLLMENT_V1" />
-        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>

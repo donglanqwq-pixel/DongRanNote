@@ -3,9 +3,13 @@ import 'dart:ui' as ui;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/ui/ink_raster_cache.dart';
 
+import 'ink_raster_progressive_test.dart' show drain;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  test('oversized upgrade keeps the usable previous raster', () {
+  testWidgets('oversized upgrade keeps the usable previous raster', (
+    tester,
+  ) async {
     final cache = InkRasterCache();
     final r = ui.PictureRecorder();
     final c = ui.Canvas(r);
@@ -22,13 +26,37 @@ void main() {
       },
     );
     expect(paint(1), true);
+    expect(
+      cache.builds,
+      0,
+      reason: 'painting never synchronously creates pixels',
+    );
+    await drain(tester, cache);
+    final originalGeneration = cache.generationFor('run');
+    final originalScale = cache.pixelScaleFor('run')!;
+    final beforeUpgradeDraws = draws;
     expect(paint(12), true);
     expect(cache.contains('run'), true);
-    expect(draws, 1);
+    expect(cache.generationFor('run'), originalGeneration);
+    expect(
+      draws,
+      beforeUpgradeDraws,
+      reason:
+          'the usable image covers refinement without another vector replay',
+    );
+    await drain(tester, cache);
+    expect(cache.contains('run'), true);
+    expect(cache.pixelScaleFor('run'), greaterThanOrEqualTo(originalScale));
+    expect(
+      cache.bytes + cache.reservedBytes,
+      lessThanOrEqualTo(cache.maxBytes),
+    );
     r.endRecording().dispose();
     cache.dispose();
   });
-  test('view rotation alone does not regenerate source pixels', () {
+  testWidgets('view rotation alone does not regenerate source pixels', (
+    tester,
+  ) async {
     final cache = InkRasterCache();
     final r = ui.PictureRecorder();
     final c = ui.Canvas(r);
@@ -41,6 +69,7 @@ void main() {
         rotation: i * .02,
         draw: (c) => c.drawCircle(const ui.Offset(30, 30), 10, ui.Paint()),
       );
+      await drain(tester, cache);
     }
     expect(cache.builds, 1);
     r.endRecording().dispose();

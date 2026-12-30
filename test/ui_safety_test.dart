@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
@@ -143,10 +144,7 @@ void main() {
   testWidgets('restoring previous library closes the obsolete editor', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1300, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1300, 1000));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.createNotebook('恢复前笔记');
     final bytes = const SafeArchiveCodec().encode(

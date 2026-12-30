@@ -20,6 +20,7 @@ import 'package:lightweight_notes/ui/crop_dialog.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 class _Clipboard {
@@ -69,21 +70,9 @@ void main() {
     bool visual = false,
     bool shapeAssist = true,
   }) async {
-    tester.view.physicalSize = Size(width, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(Size(width, 900));
     if (visual) {
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      await tester.runAsync(loadTestFonts);
     }
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     if (!shapeAssist) await repo.saveSettings({'shapeAssist': false});

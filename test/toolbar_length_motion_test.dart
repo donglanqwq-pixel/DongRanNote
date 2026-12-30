@@ -1,8 +1,9 @@
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -103,15 +104,8 @@ void main() {
     bool property = false,
     double width = 1100,
   }) async {
-    tester.view.physicalSize = Size(width, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-    await tester.runAsync(() async {
-      await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-            rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-          ))
-          .load();
-    });
+    tester.useView(Size(width, 900));
+    await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
     final key = GlobalKey<_HarnessState>();
     await tester.pumpWidget(
       RepaintBoundary(

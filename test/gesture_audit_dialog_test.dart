@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'dart:convert';
 import 'dart:io';
@@ -102,15 +103,8 @@ void main() {
   testWidgets(
     'narrow dark and light large text diagnostic UI remains scrollable',
     (tester) async {
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-      });
-      tester.view.physicalSize = const Size(320, 640);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
+      tester.useView(const Size(320, 640));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       for (final brightness in Brightness.values) {
         final capture = GlobalKey();

@@ -199,9 +199,16 @@ class InkPoint {
 /// An unmodifiable view alone is not immutable: its caller may still own and
 /// mutate the backing list. Only this private, defensively copied collection
 /// is safe to share between transform snapshots and undo history.
-class _ImmutableInkPoints extends UnmodifiableListView<InkPoint> {
-  _ImmutableInkPoints(List<InkPoint> source) : super(List<InkPoint>.of(source));
+class _FrozenList<T> extends UnmodifiableListView<T> {
+  _FrozenList(List<T> source) : super(List<T>.of(source, growable: false));
+  _FrozenList.append(List<T> base, List<T> additions)
+    : super([...base, ...additions]);
+  _FrozenList.replace(List<T> base, int index, T value)
+    : super(List<T>.of(base, growable: false)..[index] = value);
 }
+
+List<T> _freeze<T>(List<T> values) =>
+    values is _FrozenList<T> ? values : _FrozenList<T>(values);
 
 class BrushPreset {
   const BrushPreset({
@@ -320,9 +327,7 @@ class NoteObject {
     this.crop = const Rect.fromLTWH(0, 0, 1, 1),
     this.imageBorder = false,
   }) : rotation = normalizeRotation(rotation),
-       points = points is _ImmutableInkPoints
-           ? points
-           : _ImmutableInkPoints(points);
+       points = _freeze(points);
   final String id;
   final ObjectType type;
   final Offset position;
@@ -365,13 +370,16 @@ class NoteObject {
   /// Local ink rendering ignores document placement and selection metadata.
   /// Samples are immutable, so identity also preserves timing and sensor data.
   bool hasSameInkAppearance(NoteObject other) =>
+      color == other.color &&
+      opacity == other.opacity &&
+      hasSameInkGeometry(other);
+
+  bool hasSameInkGeometry(NoteObject other) =>
       type == ObjectType.ink &&
       other.type == ObjectType.ink &&
       identical(points, other.points) &&
       brush == other.brush &&
-      color == other.color &&
       strokeWidth == other.strokeWidth &&
-      opacity == other.opacity &&
       pressureEnabled == other.pressureEnabled &&
       speedEnabled == other.speedEnabled &&
       tiltEnabled == other.tiltEnabled &&
@@ -488,7 +496,11 @@ class NoteObject {
         groupId: groupId,
         locked: false,
       );
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson() =>
+      toJsonFields(points: points.map((p) => p.toJson()).toList());
+
+  /// Omit points for split records; preserve field order for streaming JSON.
+  Map<String, dynamic> toJsonFields({List<List<double>>? points}) => {
     'id': id,
     'type': type.name,
     'position': [position.dx, position.dy],
@@ -504,7 +516,7 @@ class NoteObject {
     'opacity': opacity,
     'color': color,
     'strokeWidth': strokeWidth,
-    'points': points.map((p) => p.toJson()).toList(),
+    'points': ?points,
     if (inkCompacted) 'inkCompacted': true,
     'brush': brush.name,
     'pressureEnabled': pressureEnabled,
@@ -620,17 +632,20 @@ class PageBackground {
     this.color = 0xfffffefa,
     this.theme = PaperTheme.original,
     this.pdfBrightnessInverted = false,
+    this.pdfNotesHidden = false,
     this.assetId,
     this.sourcePage = 0,
     this.markdownRange,
     this.markdownStart,
     this.markdownEnd,
+    this.markdownContinuous = false,
     this.crop = const Rect.fromLTWH(0, 0, 1, 1),
   });
   final BackgroundKind kind;
   final int color;
   final PaperTheme theme;
   final bool pdfBrightnessInverted;
+  final bool pdfNotesHidden;
   final String? assetId;
 
   /// Inclusive block bounds and the last line's exclusive end in Markdown.
@@ -641,6 +656,9 @@ class PageBackground {
   /// text laid out in the first/last block, one offset per table cell.
   final List<int>? markdownStart, markdownEnd;
 
+  /// Newly imported Markdown sheets share a continuous paper surface.
+  final bool markdownContinuous;
+
   /// Zero-based index in the preserved source document.
   final int sourcePage;
   final Rect crop;
@@ -649,18 +667,26 @@ class PageBackground {
     int? color,
     PaperTheme? theme,
     bool? pdfBrightnessInverted,
+    bool? pdfNotesHidden,
     Object? assetId = _notProvided,
     int? sourcePage,
+    bool? markdownContinuous,
     Rect? crop,
   }) => PageBackground(
     kind: kind ?? this.kind,
     color: color ?? this.color,
     theme: theme ?? this.theme,
     pdfBrightnessInverted: pdfBrightnessInverted ?? this.pdfBrightnessInverted,
+    pdfNotesHidden:
+        (kind ?? this.kind) == BackgroundKind.pdf &&
+        (pdfNotesHidden ?? this.pdfNotesHidden),
     assetId: identical(assetId, _notProvided)
         ? this.assetId
         : assetId as String?,
     sourcePage: sourcePage ?? this.sourcePage,
+    markdownContinuous:
+        (kind ?? this.kind) == BackgroundKind.markdown &&
+        (markdownContinuous ?? this.markdownContinuous),
     markdownRange: (kind ?? this.kind) == BackgroundKind.markdown
         ? markdownRange
         : null,
@@ -677,8 +703,11 @@ class PageBackground {
     'color': color,
     if (theme != PaperTheme.original) 'theme': theme.name,
     if (pdfBrightnessInverted) 'pdfBrightnessInverted': true,
+    if (pdfNotesHidden) 'pdfNotesHidden': true,
     'assetId': assetId,
     'sourcePage': sourcePage,
+    if (kind == BackgroundKind.markdown && markdownContinuous)
+      'markdownContinuous': true,
     if (markdownRange case final r?)
       'markdownRange': [r.firstBlock, r.firstLine, r.lastBlock, r.endLine],
     if (markdownStart != null) 'markdownStart': markdownStart,
@@ -724,9 +753,12 @@ class PageBackground {
       markdownRange: range,
       markdownStart: offsets('markdownStart'),
       markdownEnd: offsets('markdownEnd'),
+      markdownContinuous:
+          kind == BackgroundKind.markdown && j['markdownContinuous'] == true,
       color: j['color'] as int? ?? 0xfffffefa,
       theme: _enumValue(PaperTheme.values, j['theme'], PaperTheme.original),
       pdfBrightnessInverted: j['pdfBrightnessInverted'] as bool? ?? false,
+      pdfNotesHidden: kind == BackgroundKind.pdf && j['pdfNotesHidden'] == true,
       assetId: j['assetId'] as String?,
       sourcePage: sourcePage,
       crop: cropFromJson(j['crop']),
@@ -837,7 +869,7 @@ class NotePage {
     this.bookmarked = false,
     this.label = '',
     this.automaticBlank = false,
-  }) : objects = List.unmodifiable(objects);
+  }) : objects = _freeze(objects);
   final String id;
   final double width, height;
   final PageBackground background;
@@ -850,6 +882,36 @@ class NotePage {
   final bool automaticBlank;
   Size get size => Size(width, height);
   bool get isBlank => objects.isEmpty && !background.kind.hasSource;
+
+  // Only immutable references. Normal writing reuses this index instead of
+  // scanning all earlier pen strokes for image placement and attachments.
+  ({List<NoteObject> images, Set<String> assets})? _media;
+  List<NoteObject> get images => (_media ??= _indexMedia()).images;
+  Set<String> get assetIds => (_media ??= _indexMedia()).assets;
+
+  ({List<NoteObject> images, Set<String> assets}) _indexMedia() {
+    final images = <NoteObject>[];
+    final assets = <String>{?background.assetId};
+    for (final object in objects) {
+      if (object.type == ObjectType.image) images.add(object);
+      if (object.assetId case final id?) assets.add(id);
+    }
+    return (
+      images: List.unmodifiable(images),
+      assets: Set.unmodifiable(assets),
+    );
+  }
+
+  NotePage appendObjects(List<NoteObject> additions) {
+    final next = copyWith(objects: _FrozenList.append(objects, additions));
+    if (additions.every(
+      (o) => o.assetId == null && o.type != ObjectType.image,
+    )) {
+      next._media = _media;
+    }
+    return next;
+  }
+
   NotePage copyWith({
     String? id,
     double? width,
@@ -859,16 +921,24 @@ class NotePage {
     bool? bookmarked,
     String? label,
     bool? automaticBlank,
-  }) => NotePage(
-    id: id ?? this.id,
-    width: width ?? this.width,
-    height: height ?? this.height,
-    background: background ?? this.background,
-    objects: objects ?? this.objects,
-    bookmarked: bookmarked ?? this.bookmarked,
-    label: label ?? this.label,
-    automaticBlank: automaticBlank ?? this.automaticBlank,
-  );
+  }) {
+    final next = NotePage(
+      id: id ?? this.id,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      background: background ?? this.background,
+      objects: objects ?? this.objects,
+      bookmarked: bookmarked ?? this.bookmarked,
+      label: label ?? this.label,
+      automaticBlank: automaticBlank ?? this.automaticBlank,
+    );
+    if (identical(next.objects, this.objects) &&
+        next.background.assetId == this.background.assetId) {
+      next._media = _media;
+    }
+    return next;
+  }
+
   NotePage clone() {
     final groups = <String, String>{};
     return copyWith(
@@ -887,12 +957,16 @@ class NotePage {
     );
   }
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson() =>
+      toJsonFields(objects: objects.map((o) => o.toJson()).toList());
+
+  /// Omit objects for split records; preserve field order for streaming JSON.
+  Map<String, dynamic> toJsonFields({List<Map<String, dynamic>>? objects}) => {
     'id': id,
     'width': width,
     'height': height,
     'background': background.toJson(),
-    'objects': objects.map((o) => o.toJson()).toList(),
+    'objects': ?objects,
     'bookmarked': bookmarked,
     'label': label,
     if (automaticBlank) 'automaticBlank': true,
@@ -931,7 +1005,7 @@ class NoteChapter {
     required this.pageId,
     this.manual = false,
     List<NoteChapter> children = const [],
-  }) : children = List.unmodifiable(children) {
+  }) : children = _freeze(children) {
     if (id.trim().isEmpty || title.trim().isEmpty || pageId.trim().isEmpty) {
       throw const FormatException('章节标识、标题和页面不能为空');
     }
@@ -962,6 +1036,9 @@ class NoteChapter {
     if (children.isNotEmpty)
       'children': children.map((c) => c.toJson()).toList(),
   };
+
+  /// Already typed outlines are validated in place on save. Only a reader of
+  /// JSON needs to construct a new tree.
   static List<NoteChapter> parseList(Object? value, Set<String> pageIds) {
     final ids = <String>{};
     var count = 0;
@@ -970,28 +1047,39 @@ class NoteChapter {
       if (raw is! List || depth > 64) {
         throw const FormatException('章节结构无效或嵌套过深');
       }
-      return List.unmodifiable(
-        raw.map((item) {
-          if (++count > 10000 || item is! Map) {
-            throw const FormatException('章节数量或结构无效');
-          }
-          final id = item['id'], title = item['title'], pageId = item['pageId'];
-          if (id is! String ||
-              title is! String ||
-              pageId is! String ||
-              !ids.add(id) ||
-              !pageIds.contains(pageId)) {
-            throw const FormatException('章节标识重复或目标页面无效');
-          }
-          return NoteChapter(
+      void claim(String id, String pageId) {
+        if (++count > 10000) throw const FormatException('章节数量或结构无效');
+        if (!ids.add(id) || !pageIds.contains(pageId)) {
+          throw const FormatException('章节标识重复或目标页面无效');
+        }
+      }
+
+      if (raw is List<NoteChapter>) {
+        for (final chapter in raw) {
+          claim(chapter.id, chapter.pageId);
+          if (chapter.children.isNotEmpty) parse(chapter.children, depth + 1);
+        }
+        return _freeze(raw);
+      }
+      final parsed = <NoteChapter>[];
+      for (final item in raw) {
+        if (item is! Map) throw const FormatException('章节数量或结构无效');
+        final id = item['id'], title = item['title'], pageId = item['pageId'];
+        if (id is! String || title is! String || pageId is! String) {
+          throw const FormatException('章节标识重复或目标页面无效');
+        }
+        claim(id, pageId);
+        parsed.add(
+          NoteChapter(
             id: id,
             title: title,
             pageId: pageId,
             manual: item['manual'] == true,
             children: parse(item['children'], depth + 1),
-          );
-        }),
-      );
+          ),
+        );
+      }
+      return _freeze(parsed);
     }
 
     return parse(value, 0);
@@ -1009,8 +1097,9 @@ enum NotebookKind {
   );
 }
 
-class Notebook {
-  Notebook({
+/// Shared document identity and outline, independent of which pages are loaded.
+abstract class NotebookHeader {
+  NotebookHeader({
     required this.id,
     required this.title,
     this.kind = NotebookKind.note,
@@ -1018,7 +1107,6 @@ class Notebook {
     this.folderId,
     DateTime? createdAt,
     DateTime? updatedAt,
-    List<NotePage> pages = const [],
     List<NoteChapter> chapters = const [],
     this.chaptersCleared = false,
     this.pinned = false,
@@ -1026,16 +1114,16 @@ class Notebook {
     this.deletedAt,
     this.schemaVersion = documentSchemaVersion,
     this.newPageStyle,
-  }) : createdAt = createdAt ?? DateTime.now().toUtc(),
+    double? pageGap,
+  }) : pageGap = _parsePageGap(pageGap),
+       createdAt = createdAt ?? DateTime.now().toUtc(),
        updatedAt = updatedAt ?? DateTime.now().toUtc(),
-       pages = List.unmodifiable(pages),
-       chapters = List.unmodifiable(chapters);
+       chapters = _freeze(chapters);
   final String id, title;
   final NotebookKind kind;
   final bool scratchpadMode;
   final String? folderId;
   final DateTime createdAt, updatedAt;
-  final List<NotePage> pages;
   final List<NoteChapter> chapters;
   // An explicit empty list records that an outline was deliberately cleared.
   // Older PDFs imported before outline support have no such field.
@@ -1044,6 +1132,115 @@ class Notebook {
   final DateTime? deletedAt;
   final int schemaVersion;
   final PaperStyle? newPageStyle;
+
+  /// Null follows the automatic spacing of each adjacent page pair.
+  final double? pageGap;
+
+  static double? _parsePageGap(Object? value) {
+    if (value == null) return null;
+    if (value is! num || !value.isFinite || value < 0 || value > 120) {
+      throw const FormatException('页面间距必须在 0–120 pt 之间');
+    }
+    return value.toDouble();
+  }
+
+  NotebookHeader.fromMetadata(
+    Map<String, dynamic> metadata,
+    Set<String> pageIds,
+  ) : pageGap = _parsePageGap(metadata['pageGap']),
+      schemaVersion = metadata['schemaVersion'] as int? ?? 1,
+      id = metadata['id'] as String,
+      title = metadata['title'] as String,
+      kind = metadata.containsKey('kind')
+          ? NotebookKind.parse(metadata['kind'])
+          : NotebookKind.note,
+      scratchpadMode = metadata['scratchpadMode'] as bool? ?? false,
+      folderId = metadata['folderId'] as String?,
+      createdAt = DateTime.parse(metadata['createdAt'] as String).toUtc(),
+      updatedAt = DateTime.parse(metadata['updatedAt'] as String).toUtc(),
+      deletedAt = metadata['deletedAt'] == null
+          ? null
+          : DateTime.parse(metadata['deletedAt'] as String).toUtc(),
+      pinned = metadata['pinned'] as bool? ?? false,
+      favorite = metadata['favorite'] as bool? ?? false,
+      newPageStyle = metadata['newPageStyle'] == null
+          ? null
+          : PaperStyle.fromJson(
+              Map<String, dynamic>.from(metadata['newPageStyle'] as Map),
+            ),
+      chaptersCleared = (metadata['chapters'] as List?)?.isEmpty == true,
+      chapters = _freeze(NoteChapter.parseList(metadata['chapters'], pageIds)) {
+    if (schemaVersion != documentSchemaVersion) {
+      throw FormatException('不支持的笔记格式版本 $schemaVersion，请升级应用');
+    }
+  }
+
+  NotebookHeader.copy(
+    NotebookHeader source, {
+    String? title,
+    NotebookKind? kind,
+    bool? scratchpadMode,
+    Object? folderId = _notProvided,
+    DateTime? updatedAt,
+    bool? pinned,
+    bool? favorite,
+    Object? deletedAt = _notProvided,
+  }) : id = source.id,
+       title = title ?? source.title,
+       kind = kind ?? source.kind,
+       scratchpadMode = scratchpadMode ?? source.scratchpadMode,
+       folderId = identical(folderId, _notProvided)
+           ? source.folderId
+           : folderId as String?,
+       createdAt = source.createdAt.toUtc(),
+       updatedAt = (updatedAt ?? source.updatedAt).toUtc(),
+       deletedAt = identical(deletedAt, _notProvided)
+           ? source.deletedAt?.toUtc()
+           : (deletedAt as DateTime?)?.toUtc(),
+       pinned = pinned ?? source.pinned,
+       favorite = favorite ?? source.favorite,
+       pageGap = source.pageGap,
+       newPageStyle = source.newPageStyle,
+       chapters = source.chapters,
+       chaptersCleared = source.chaptersCleared,
+       schemaVersion = source.schemaVersion;
+}
+
+class Notebook extends NotebookHeader {
+  Notebook({
+    required super.id,
+    required super.title,
+    super.kind,
+    super.scratchpadMode,
+    super.folderId,
+    super.createdAt,
+    super.updatedAt,
+    List<NotePage> pages = const [],
+    super.chapters,
+    super.chaptersCleared,
+    super.pinned,
+    super.favorite,
+    super.deletedAt,
+    super.schemaVersion,
+    super.newPageStyle,
+    super.pageGap,
+  }) : pages = _freeze(pages);
+
+  /// The header already validated the complete outline. A partial opening must
+  /// retain chapters on pages whose bodies have not yet been loaded.
+  Notebook.withPages(super.header, List<NotePage> pages)
+    : pages = _freeze(pages),
+      super.copy();
+
+  final List<NotePage> pages;
+
+  void validateMetadata() {
+    if (schemaVersion != documentSchemaVersion) {
+      throw FormatException('不支持的笔记格式版本 $schemaVersion，请升级应用');
+    }
+    NoteChapter.parseList(chapters, _pageIds(pages));
+  }
+
   factory Notebook.blank({
     String title = '窗边一页',
     String? folderId,
@@ -1066,6 +1263,9 @@ class Notebook {
       ),
     ],
   );
+  Notebook withPage(int index, NotePage page) =>
+      copyWith(pages: _FrozenList.replace(pages, index, page));
+
   Notebook copyWith({
     String? id,
     String? title,
@@ -1080,6 +1280,7 @@ class Notebook {
     bool? favorite,
     Object? deletedAt = _notProvided,
     Object? newPageStyle = _notProvided,
+    Object? pageGap = _notProvided,
   }) => Notebook(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -1101,14 +1302,22 @@ class Notebook {
         ? this.deletedAt
         : deletedAt as DateTime?,
     schemaVersion: schemaVersion,
+    pageGap: identical(pageGap, _notProvided)
+        ? this.pageGap
+        : NotebookHeader._parsePageGap(pageGap),
     newPageStyle: identical(newPageStyle, _notProvided)
         ? this.newPageStyle
         : newPageStyle as PaperStyle?,
   );
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson() =>
+      toJsonFields(pages: pages.map((p) => p.toJson()).toList());
+
+  /// Omit pages for split records; preserve field order for streaming JSON.
+  Map<String, dynamic> toJsonFields({List<Map<String, dynamic>>? pages}) => {
     'schemaVersion': schemaVersion,
     if (kind != NotebookKind.note) 'kind': kind.name,
     if (scratchpadMode) 'scratchpadMode': true,
+    if (pageGap != null) 'pageGap': pageGap,
     if (chapters.isNotEmpty || chaptersCleared)
       'chapters': chapters.map((c) => c.toJson()).toList(),
     if (newPageStyle != null) 'newPageStyle': newPageStyle!.toJson(),
@@ -1117,7 +1326,7 @@ class Notebook {
     'folderId': folderId,
     'createdAt': createdAt.toIso8601String(),
     'updatedAt': updatedAt.toIso8601String(),
-    'pages': pages.map((p) => p.toJson()).toList(),
+    'pages': ?pages,
     'pinned': pinned,
     'favorite': favorite,
     'deletedAt': deletedAt?.toIso8601String(),
@@ -1126,52 +1335,26 @@ class Notebook {
     final pages = (j['pages'] as List? ?? [])
         .map((p) => NotePage.fromJson(Map<String, dynamic>.from(p as Map)))
         .toList();
-    return Notebook.fromMetadata({
-      ...j,
-      'pageIds': pages.map((p) => p.id).toList(),
-    }, pages);
+    return Notebook._read(j, pages, _pageIds(pages));
   }
 
   /// Metadata and already decoded immutable pages share one validation path.
   /// Incremental storage must not serialize all points just to rebuild metadata.
   factory Notebook.fromMetadata(Map<String, dynamic> j, List<NotePage> pages) {
-    final version = j['schemaVersion'] as int? ?? 1;
-    if (version != documentSchemaVersion) {
-      throw FormatException('不支持的笔记格式版本 $version，请升级应用');
-    }
-    if (pages.isEmpty ||
-        pages.map((p) => p.id).toSet().length != pages.length) {
+    final loaded = _pageIds(pages);
+    final all = (j['pageIds'] as List?)?.cast<String>().toSet();
+    return Notebook._read(j, pages, all ?? loaded);
+  }
+
+  Notebook._read(super.metadata, List<NotePage> loaded, super.ids)
+    : pages = _freeze(loaded),
+      super.fromMetadata();
+
+  static Set<String> _pageIds(List<NotePage> pages) {
+    final ids = pages.map((p) => p.id).toSet();
+    if (pages.isEmpty || ids.length != pages.length) {
       throw const FormatException('笔记需要至少一页且页面 ID 不能重复');
     }
-    return Notebook(
-      id: j['id'] as String,
-      title: j['title'] as String,
-      kind: j.containsKey('kind')
-          ? NotebookKind.parse(j['kind'])
-          : NotebookKind.note,
-      scratchpadMode: j['scratchpadMode'] as bool? ?? false,
-      folderId: j['folderId'] as String?,
-      createdAt: DateTime.parse(j['createdAt'] as String).toUtc(),
-      updatedAt: DateTime.parse(j['updatedAt'] as String).toUtc(),
-      pages: pages,
-      chaptersCleared: (j['chapters'] as List?)?.isEmpty == true,
-      chapters: NoteChapter.parseList(
-        j['chapters'],
-        (j['pageIds'] as List? ?? pages.map((p) => p.id).toList())
-            .cast<String>()
-            .toSet(),
-      ),
-      pinned: j['pinned'] as bool? ?? false,
-      favorite: j['favorite'] as bool? ?? false,
-      deletedAt: j['deletedAt'] == null
-          ? null
-          : DateTime.parse(j['deletedAt'] as String).toUtc(),
-      schemaVersion: version,
-      newPageStyle: j['newPageStyle'] == null
-          ? null
-          : PaperStyle.fromJson(
-              Map<String, dynamic>.from(j['newPageStyle'] as Map),
-            ),
-    );
+    return ids;
   }
 }

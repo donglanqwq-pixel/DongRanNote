@@ -121,7 +121,11 @@ void main() {
           NotePage(
             id: 'typed',
             objects: [
-              NoteObject(id: 'typed-text', type: ObjectType.text, text: 'needle'),
+              NoteObject(
+                id: 'typed-text',
+                type: ObjectType.text,
+                text: 'needle',
+              ),
             ],
           ),
           _page(),
@@ -142,10 +146,15 @@ void main() {
       rasterize: (_, _) async => Uint8List(1),
     );
     store.reads.clear();
-    final updates = await NoteSearch(repo, media, ocr: ocr)
-        .library('needle', shouldContinue: () => true)
-        .toList();
-    expect(updates.where((u) => u.issue != null).single.issue, contains('第 1 页'));
+    final updates = await NoteSearch(
+      repo,
+      media,
+      ocr: ocr,
+    ).library('needle', shouldContinue: () => true).toList();
+    expect(
+      updates.where((u) => u.issue != null).single.issue,
+      contains('第 1 页'),
+    );
     final hits = updates.expand((u) => u.hits);
     expect(hits.map((hit) => hit.pageId), ['typed', 'page', 'page']);
     expect(hits.last.source, NoteSearchSource.ocr);
@@ -156,7 +165,10 @@ void main() {
       'page/book/page',
     ]);
     expect(repo.notebooks, isEmpty);
-    final opened = await repo.openNotebookPage('book', initialPageId: hits.first.pageId);
+    final opened = await repo.openNotebookPage(
+      'book',
+      initialPageId: hits.first.pageId,
+    );
     expect(opened.notebook.pages.single.objects.single.text, 'needle');
     await expectLater(repo.loadNotebook('book'), throwsFormatException);
   });
@@ -538,6 +550,54 @@ void main() {
     await read('root-2');
     expect(engine.calls, 3);
   });
+  test(
+    'warm OCR validates assets before loading or rendering a committed page',
+    () async {
+      final backing = _Store();
+      final repo = await LibraryRepository.open(
+        store: await PageBlockStore.open(backing),
+      );
+      addTearDown(repo.close);
+      final media = MediaService(repo);
+      addTearDown(media.dispose);
+      final engine = _Ocr();
+      final service = NoteOcrIndex(
+        repo,
+        media,
+        system: engine,
+        rasterize: (_, _) async => Uint8List(1),
+      );
+      var loads = 0;
+      Future<NoteOcrText?> find() => service.readPage(
+        () async {
+          loads++;
+          return _page(
+            background: const PageBackground(
+              kind: BackgroundKind.image,
+              assetId: 'photo',
+            ),
+          );
+        },
+        hasPdfText: false,
+        shouldContinue: () => true,
+        committedKey: 'page/n/p',
+        committedVersion: 'root',
+      );
+      final first = await find();
+      expect(first!.text, contains('needle'));
+      expect((await find())!.text, first.text);
+      expect(loads, 1);
+      const key = 'ocr/page/n/p';
+      final (version, data) = backing.derivedCache.rows[key]!;
+      final row = decodeJsonMap(data);
+      row['assets'] = {'photo': 'different'};
+      backing.derivedCache.rows[key] = (version, encodeJson(row));
+      expect((await find())!.text, first.text);
+      expect(loads, 2);
+      expect(engine.calls, 2);
+    },
+  );
+
   test('system failures remain errors and can be retried', () async {
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     addTearDown(repo.close);

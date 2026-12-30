@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../core/models.dart';
@@ -25,69 +23,44 @@ Future<void> showNotebookExport(
   Axis axis = Axis.horizontal,
 }) async {
   final epoch = repo.restoreEpoch;
-  await showExportDialog(
-    context,
-    notebook,
-    currentPage,
-    anchor: anchor,
-    axis: axis,
-    toolbar: toolbar,
-    preferences: ExportPreferences.fromJson(
-      repo.settings[ExportPreferences.settingsKey],
-    ),
-    preview: (page, options) async {
-      final cache = MediaService(repo, pixelBudget: 12 * 1024 * 1024);
-      cache.pinPages([page], pixels: 800);
-      try {
-        return await ExportService(cache).renderImage(
-          page,
-          ExportOptions(
-            format: options.format == ExportFormat.jpg
-                ? ExportFormat.jpg
-                : ExportFormat.png,
-            scale: math.min(
-              options.scale,
-              800 / math.max(page.width, page.height),
-            ),
-            quality: options.quality,
-            includeBackground: options.includeBackground,
-            watermark: options.watermark,
-            watermarkText: options.watermarkText,
-            watermarkSize: options.watermarkSize,
-            watermarkMargin: options.watermarkMargin,
-            watermarkOpacity: options.watermarkOpacity,
-            paperTheme: options.paperTheme,
-            adaptInkLightness: options.adaptInkLightness,
-            adjustPdfBackground: options.adjustPdfBackground,
-          ),
+  await media.withExportCache(
+    (cache) => showExportDialog(
+      context,
+      notebook,
+      currentPage,
+      anchor: anchor,
+      axis: axis,
+      toolbar: toolbar,
+      preferences: ExportPreferences.fromJson(
+        repo.settings[ExportPreferences.settingsKey],
+      ),
+      preview: (page, options) =>
+          ExportService(cache).renderImage(page, options, maxEdge: 800),
+      prepare: (request) async {
+        final note = settleInput == null ? notebook : await settleInput();
+        if (!context.mounted || repo.restoreEpoch != epoch) return null;
+        if (note == null) return null;
+        final result = await ExportService(media).export(note, request.options);
+        if (!context.mounted || repo.restoreEpoch != epoch) return null;
+        final warnings = [...result.warnings];
+        try {
+          await repo.saveSettings({
+            ExportPreferences.settingsKey: request.preferences.toJson(),
+          });
+        } catch (_) {
+          warnings.add('导出选项未记住');
+        }
+        if (!context.mounted || repo.restoreEpoch != epoch) return null;
+        if (warnings.isNotEmpty) {
+          showNotice(context, warnings.join('；'));
+        }
+        return PreparedNoteFile(
+          bytes: result.bytes,
+          filename: '${request.filename}.${result.extension}',
+          mimeType: result.mimeType,
         );
-      } finally {
-        cache.dispose();
-      }
-    },
-    prepare: (request) async {
-      final note = settleInput == null ? notebook : await settleInput();
-      if (!context.mounted || repo.restoreEpoch != epoch) return null;
-      if (note == null) return null;
-      final result = await ExportService(media).export(note, request.options);
-      if (!context.mounted || repo.restoreEpoch != epoch) return null;
-      final warnings = [...result.warnings];
-      try {
-        await repo.saveSettings({
-          ExportPreferences.settingsKey: request.preferences.toJson(),
-        });
-      } catch (_) {
-        warnings.add('导出选项未记住');
-      }
-      if (!context.mounted || repo.restoreEpoch != epoch) return null;
-      if (warnings.isNotEmpty) {
-        showNotice(context, warnings.join('；'));
-      }
-      return PreparedNoteFile(
-        bytes: result.bytes,
-        filename: '${request.filename}.${result.extension}',
-        mimeType: result.mimeType,
-      );
-    },
+      },
+    ),
+    preview: true,
   );
 }

@@ -1,7 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../core/serial_queue.dart';
 import '../core/models.dart' show newId;
 import '../data/note_sync_profile.dart';
 import '../data/store_contract.dart';
@@ -53,7 +53,7 @@ class NoteSyncProfileStore {
     }
   }
 
-  static final _writers = <String, Future<void>>{};
+  static final _writers = DirectoryQueue();
   File get _profile => File('${directory.path}/profile.json');
 
   Future<NoteSyncProfile?> read() async {
@@ -72,50 +72,41 @@ class NoteSyncProfileStore {
   Future<void> markKeyPrepared(NoteSyncProfile profile) =>
       _write(profile, true);
 
-  Future<void> _write(NoteSyncProfile profile, bool prepareKey) async {
-    final key = directory.absolute.path;
-    final previous = _writers[key] ?? Future<void>.value();
-    final settled = Completer<void>();
-    _writers[key] = settled.future;
-    RandomAccessFile? lock;
-    File? staged;
-    try {
-      await previous;
-      await directory.create(recursive: true);
-      lock = await File('${directory.path}/profile.lock')
-          .open(mode: FileMode.append);
-      await lock.lock(FileLock.blockingExclusive);
-      final existing = await read();
-      if (existing != null) {
-        if (!existing.matches(profile)) {
-          throw StateError('本机设备安装或中心信任已绑定，原配置保持不变');
-        }
-        if (!prepareKey || existing.keyPrepared) return;
-      } else if (prepareKey) {
-        throw StateError('设备安装意图尚未保存');
-      }
-      staged = File('${directory.path}/${newId('profile-stage')}.json');
-      await staged.writeAsString(
-        jsonEncode({
-          ...profile.toJson(),
-          'keyPrepared': prepareKey || profile.keyPrepared,
-        }),
-        encoding: utf8,
-        flush: true,
-      );
-      await staged.rename(_profile.path);
-      staged = null;
-    } finally {
-      try {
-        if (staged != null && await staged.exists()) await staged.delete();
-      } finally {
+  Future<void> _write(NoteSyncProfile profile, bool prepareKey) =>
+      _writers.run(directory.absolute.path, () async {
+        RandomAccessFile? lock;
+        File? staged;
         try {
-          await lock?.close();
+          await directory.create(recursive: true);
+          lock = await File('${directory.path}/profile.lock')
+              .open(mode: FileMode.append);
+          await lock.lock(FileLock.blockingExclusive);
+          final existing = await read();
+          if (existing != null) {
+            if (!existing.matches(profile)) {
+              throw StateError('本机设备安装或中心信任已绑定，原配置保持不变');
+            }
+            if (!prepareKey || existing.keyPrepared) return;
+          } else if (prepareKey) {
+            throw StateError('设备安装意图尚未保存');
+          }
+          staged = File('${directory.path}/${newId('profile-stage')}.json');
+          await staged.writeAsString(
+            jsonEncode({
+              ...profile.toJson(),
+              'keyPrepared': prepareKey || profile.keyPrepared,
+            }),
+            encoding: utf8,
+            flush: true,
+          );
+          await staged.rename(_profile.path);
+          staged = null;
         } finally {
-          settled.complete();
-          if (identical(_writers[key], settled.future)) _writers.remove(key);
+          try {
+            if (staged != null && await staged.exists()) await staged.delete();
+          } finally {
+            await lock?.close();
+          }
         }
-      }
-    }
-  }
+      });
 }

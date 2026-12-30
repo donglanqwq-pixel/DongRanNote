@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -22,9 +23,7 @@ void main() {
         (tester) async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
           addTearDown(() => debugDefaultTargetPlatformOverride = null);
-          tester.view.physicalSize = const ui.Size(1600, 1600);
-          tester.view.devicePixelRatio = 2;
-          addTearDown(tester.view.reset);
+          tester.useView(const ui.Size(1600, 1600), pixelRatio: 2);
           final pending = Completer<Map<String, Object>>();
           final initial = Completer<Map<String, Object>>();
           final delayInitial = smoothing == .8 && rotation == 0;
@@ -236,9 +235,7 @@ void main() {
       (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        tester.view.physicalSize = const Size(1600, 1600);
-        tester.view.devicePixelRatio = 2;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1600, 1600), pixelRatio: 2);
         final raw = Float64List.fromList([
           200, 260, 100000, .3, .1, .2,
           212, 304, 103000, .9, .025, .3,
@@ -368,9 +365,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const ui.Size(1600, 1600);
-      tester.view.devicePixelRatio = 2;
-      addTearDown(tester.view.reset);
+      tester.useView(const ui.Size(1600, 1600), pixelRatio: 2);
       final firstEnd = Completer<Map<String, Object>>();
       final secondPreview = Completer<Map<String, Object>>();
       final messenger =
@@ -450,9 +445,7 @@ void main() {
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    tester.view.physicalSize = const Size(1600, 1600);
-    tester.view.devicePixelRatio = 2;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1600, 1600), pixelRatio: 2);
     final stale = Completer<Map<String, Object>>();
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

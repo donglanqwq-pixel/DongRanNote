@@ -25,6 +25,7 @@ class _SnapshotContinuousPreviewState extends State<_SnapshotContinuousPreview>
     with SingleTickerProviderStateMixin {
   final _view = TransformationController();
   final _sizes = <String, Size>{};
+  final _backgrounds = <String, PageBackground>{};
   final _held = <_ReadyPage>{};
   final _jumpOrigins = <_ReadyPage>{};
   late final _motion =
@@ -133,6 +134,15 @@ class _SnapshotContinuousPreviewState extends State<_SnapshotContinuousPreview>
     _viewport = viewport;
     for (final ready in widget.pages.values) {
       final size = ready.page.size;
+      final background = ready.page.background;
+      final previous = _backgrounds[ready.page.id];
+      if (previous?.kind != background.kind ||
+          previous?.assetId != background.assetId ||
+          previous?.sourcePage != background.sourcePage ||
+          previous?.markdownContinuous != background.markdownContinuous) {
+        changed = true;
+      }
+      _backgrounds[ready.page.id] = background;
       _fallback ??= size;
       if (_sizes[ready.page.id] != size) {
         _sizes[ready.page.id] = size;
@@ -156,6 +166,7 @@ class _SnapshotContinuousPreviewState extends State<_SnapshotContinuousPreview>
           id: id,
           width: (_sizes[id] ?? fallback).width,
           height: (_sizes[id] ?? fallback).height,
+          background: _backgrounds[id] ?? const PageBackground(),
         ),
     ];
     // Preserve the fitted page's 12px viewport margin without allowing a
@@ -424,6 +435,25 @@ class _SnapshotContinuousPreviewState extends State<_SnapshotContinuousPreview>
       _retain({...readyPages.values, ..._jumpOrigins});
       final foreground = NoteGlassSurface.foregroundOf(context);
       final fit = _fit(_fallback ?? const Size(595, 842));
+      BorderRadius radius(int index) => BorderRadius.vertical(
+        top: layout.joinsNext(index - 1)
+            ? Radius.zero
+            : const Radius.circular(6),
+        bottom: layout.joinsNext(index)
+            ? Radius.zero
+            : const Radius.circular(6),
+      );
+      Border border(int index) {
+        final side = BorderSide(color: foreground.withValues(alpha: .12));
+        final hidden = side.copyWith(style: BorderStyle.none);
+        return Border(
+          left: side,
+          right: side,
+          top: layout.joinsNext(index - 1) ? hidden : side,
+          bottom: layout.joinsNext(index) ? hidden : side,
+        );
+      }
+
       return ClipRect(
         child: Stack(
           fit: StackFit.expand,
@@ -448,30 +478,39 @@ class _SnapshotContinuousPreviewState extends State<_SnapshotContinuousPreview>
                       Positioned.fromRect(
                         key: ObjectKey(entry.value),
                         rect: layout.bounds[entry.key],
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: foreground.withValues(alpha: .12),
-                            ),
-                            boxShadow: const [
-                              BoxShadow(
-                                color: Color(0x1f000000),
-                                blurRadius: 12,
-                                offset: Offset(0, 4),
-                              ),
-                            ],
+                        child: ClipRect(
+                          clipBehavior:
+                              layout.joinsNext(entry.key - 1) ||
+                                  layout.joinsNext(entry.key)
+                              ? Clip.hardEdge
+                              : Clip.none,
+                          clipper: ContinuousPaperClipper(
+                            joinsBefore: layout.joinsNext(entry.key - 1),
+                            joinsAfter: layout.joinsNext(entry.key),
                           ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(6),
-                            child: RepaintBoundary(
-                              child: CustomPaint(
-                                size: entry.value.page.size,
-                                painter: NotePainter(
-                                  page: entry.value.page,
-                                  media: entry.value.media,
-                                  inkCache: entry.value.ink,
-                                  pdfPixels: 1200,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: radius(entry.key),
+                              border: border(entry.key),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Color(0x1f000000),
+                                  blurRadius: 12,
+                                  offset: Offset(0, 4),
+                                ),
+                              ],
+                            ),
+                            child: ClipRRect(
+                              borderRadius: radius(entry.key),
+                              child: RepaintBoundary(
+                                child: CustomPaint(
+                                  size: entry.value.page.size,
+                                  painter: NotePainter(
+                                    page: entry.value.page,
+                                    media: entry.value.media,
+                                    inkCache: entry.value.ink,
+                                    pdfPixels: 1200,
+                                  ),
                                 ),
                               ),
                             ),

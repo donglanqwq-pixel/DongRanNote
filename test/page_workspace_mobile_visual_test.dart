@@ -1,10 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -12,6 +6,8 @@ import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/page_jump_control.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -22,20 +18,8 @@ void main() {
           testWidgets('mobile workspace $width dark=$dark scale=$scale', (
             tester,
           ) async {
-            tester.view.physicalSize = Size(width, 844);
-            tester.view.devicePixelRatio = 1;
-            addTearDown(tester.view.reset);
-            await tester.runAsync(() async {
-              for (final font in {
-                'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-                'packages/lucide_icons_flutter/Lucide':
-                    'packages/lucide_icons_flutter/assets/lucide.ttf',
-              }.entries) {
-                await (FontLoader(
-                  font.key,
-                )..addFont(loadFontFixture(font.value))).load();
-              }
-            });
+            tester.useView(Size(width, 844));
+            await tester.runAsync(loadTestFonts);
             final repo = await LibraryRepository.open(
               store: MemoryKeyValueStore(),
             );
@@ -118,21 +102,11 @@ void main() {
             expect(nav.width, greaterThan(44));
             expect(nav.height, greaterThanOrEqualTo(44 - 1e-6));
             Future<void> shot(String phase) => tester.runAsync(() async {
-              final frame =
-                  await (capture.currentContext!.findRenderObject()
-                          as RenderRepaintBoundary)
-                      .toImage();
-              final png = (await frame.toByteData(
-                format: ui.ImageByteFormat.png,
-              ))!.buffer.asUint8List();
-              final file = File(
+              await saveTestFrame(
+                capture,
                 'artifacts/reports/verification/full-page-navigation-20261117/$width-$dark-$scale-$phase.jpg',
+                jpegQuality: 84,
               );
-              file.parent.createSync(recursive: true);
-              file.writeAsBytesSync(
-                img.encodeJpg(img.decodePng(png)!, quality: 84),
-              );
-              frame.dispose();
             });
             await shot('open');
             expect(find.byTooltip('关闭笔记与页面').hitTestable(), findsOneWidget);

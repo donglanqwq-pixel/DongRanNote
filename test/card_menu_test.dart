@@ -1,18 +1,18 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/card_menu.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lightweight_notes/ui/setting_choice.dart';
-import 'package:lightweight_notes/ui/settings_base.dart';
+import 'package:lightweight_notes/ui/settings_screen.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 dynamic geometry(WidgetTester tester) =>
@@ -30,24 +30,12 @@ dynamic geometry(WidgetTester tester) =>
 
 Future<void> capture(WidgetTester tester, GlobalKey key, String name) async {
   await tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-      final raster = img.Image.fromBytes(
-        width: image.width,
-        height: image.height,
-        bytes: bytes!.buffer,
-        numChannels: 4,
-        order: img.ChannelOrder.rgba,
-      );
-      final file = File('artifacts/reports/verification/card-menu-20261125/$name.jpg');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(img.encodeJpg(raster, quality: 88));
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/card-menu-20261125/$name.jpg',
+      jpegQuality: 88,
+      rawRgba: true,
+    );
   });
 }
 
@@ -77,20 +65,8 @@ void main() {
     testWidgets('actual settings value menus escape panel at $width', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(width, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        for (final font in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-        }.entries) {
-          await (FontLoader(
-            font.key,
-          )..addFont(loadFontFixture(font.value))).load();
-        }
-      });
+      tester.useView(Size(width, 900));
+      await tester.runAsync(loadTestFonts);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final key = GlobalKey();
       final panelWidth = width < 600 ? 280.0 : 340.0;
@@ -176,20 +152,8 @@ void main() {
     testWidgets('whole value button $name scales before global menu', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              loadFontFixture(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      tester.useView(size);
+      await tester.runAsync(loadTestFonts);
       final root = GlobalKey();
       var selected = '';
       await tester.pumpWidget(

@@ -1,10 +1,10 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/gestures.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'package:flutter/services.dart';
@@ -47,20 +47,8 @@ class _Picker extends FilePicker {
 
 void main() {
   testWidgets('workspace image crop and files overlap probe', (tester) async {
-    tester.view.physicalSize = const Size(390, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-    await tester.runAsync(() async {
-      for (final font in {
-        'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-        'packages/lucide_icons_flutter/Lucide':
-            'packages/lucide_icons_flutter/assets/lucide.ttf',
-      }.entries) {
-        await (FontLoader(
-          font.key,
-        )..addFont(loadFontFixture(font.value))).load();
-      }
-    });
+    tester.useView(const Size(390, 1000));
+    await tester.runAsync(loadTestFonts);
     final picture = img.Image(width: 240, height: 160);
     img.fill(picture, color: img.ColorRgb8(42, 78, 120));
     img.fillRect(
@@ -99,19 +87,11 @@ void main() {
       ),
     );
     Future<void> shot(String phase) => tester.runAsync(() async {
-      final frame =
-          await (capture.currentContext!.findRenderObject()
-                  as RenderRepaintBoundary)
-              .toImage();
-      final bytes = (await frame.toByteData(format: ui.ImageByteFormat.png))!
-          .buffer
-          .asUint8List();
-      final file = File(
+      await saveTestFrame(
+        capture,
         'artifacts/reports/verification/embedded-page-workspace-20261117/overlay-$phase.jpg',
+        jpegQuality: 85,
       );
-      file.parent.createSync(recursive: true);
-      file.writeAsBytesSync(img.encodeJpg(img.decodePng(bytes)!, quality: 85));
-      frame.dispose();
     });
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byTooltip('更多工具'));

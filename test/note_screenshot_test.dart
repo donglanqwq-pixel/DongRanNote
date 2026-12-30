@@ -16,6 +16,7 @@ import 'package:lightweight_notes/ui/region_selection_painter.dart';
 import 'package:lightweight_notes/ui/note_menu.dart' show NoteGlassSurface;
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 // ignore: depend_on_referenced_packages
@@ -86,10 +87,7 @@ Future<void> _open(
   FileController? controller,
   bool asRoute = false,
 }) async {
-  tester.view.devicePixelRatio = 1;
-  tester.view.physicalSize = size;
-  addTearDown(tester.view.resetDevicePixelRatio);
-  addTearDown(tester.view.resetPhysicalSize);
+  tester.useView(size);
   Widget dialog = RepaintBoundary(
     key: const ValueKey('screenshot-evidence'),
     child: NoteScreenshotDialog(image: image),
@@ -169,10 +167,7 @@ void main() {
     SharePlatform.instance = sharePlatform;
     final font = await loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf');
     await (FontLoader('sans-serif')..addFont(Future.value(font))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
   tearDownAll(() => SharePlatform.instance = previousSharePlatform);
   setUp(() {
@@ -386,10 +381,7 @@ void main() {
     const size = Size(1080, 2376);
     final image = (await tester.runAsync(() => _image(1080, 2376)))!;
     addTearDown(image.dispose);
-    tester.view.devicePixelRatio = dpr;
-    tester.view.physicalSize = size;
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
+    tester.useView(size, pixelRatio: dpr);
     await tester.pumpWidget(
       MaterialApp(home: NoteScreenshotDialog(image: image)),
     );

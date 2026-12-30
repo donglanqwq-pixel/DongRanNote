@@ -108,28 +108,38 @@ class PageJumpControl extends StatefulWidget {
     required this.count,
     required this.onJump,
     this.onNextAtEnd,
+    this.pageNumbers,
   });
 
   final int page, count;
   final ValueChanged<int> onJump;
   final VoidCallback? onNextAtEnd;
 
+  /// Physical page numbers when the navigation omits blank sheets.
+  final List<int>? pageNumbers;
+
+  String get _currentLabel =>
+      pageNumbers?.contains(page) == false ? '' : '$page';
+
   @override
   State<PageJumpControl> createState() => _PageJumpControlState();
 }
 
 class _PageJumpControlState extends State<PageJumpControl> {
-  late final _controller = TextEditingController(text: '${widget.page}');
+  late final _controller = TextEditingController(text: widget._currentLabel);
   final _focus = FocusNode();
 
   @override
   void didUpdateWidget(PageJumpControl oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.page != widget.page) _syncInput(widget.page);
+    // Writing on the current blank page promotes it without a page turn.
+    if (oldWidget.page != widget.page ||
+        oldWidget._currentLabel != widget._currentLabel) {
+      _syncInput(widget._currentLabel);
+    }
   }
 
-  void _syncInput(int page) {
-    final text = '$page';
+  void _syncInput(String text) {
     _controller.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -137,14 +147,20 @@ class _PageJumpControlState extends State<PageJumpControl> {
   }
 
   void _jump(int page) {
-    _syncInput(page);
+    _syncInput('$page');
     _focus.unfocus();
     widget.onJump(page);
   }
 
   void _submit(String text) {
     final page = int.tryParse(text.trim());
-    if (page != null && page >= 1 && page <= widget.count) _jump(page);
+    final numbers = widget.pageNumbers;
+    if (page != null &&
+        (numbers?.contains(page) ?? (page >= 1 && page <= widget.count))) {
+      _jump(page);
+    } else {
+      _syncInput(widget._currentLabel);
+    }
   }
 
   @override
@@ -157,6 +173,21 @@ class _PageJumpControlState extends State<PageJumpControl> {
     final totalStyle = Theme.of(context).textTheme.bodyMedium!
         .copyWith(color: secondary);
     final scaler = MediaQuery.textScalerOf(context);
+    int? previousPage;
+    int? nextPage;
+    final numbers = widget.pageNumbers;
+    if (numbers == null) {
+      if (widget.page > 1) previousPage = widget.page - 1;
+      if (widget.page < widget.count) nextPage = widget.page + 1;
+    } else {
+      for (final number in numbers) {
+        if (number < widget.page) previousPage = number;
+        if (number > widget.page) {
+          nextPage = number;
+          break;
+        }
+      }
+    }
 
     double textWidth(String text, TextStyle style) {
       final painter = TextPainter(
@@ -184,6 +215,7 @@ class _PageJumpControlState extends State<PageJumpControl> {
           keyboardType: TextInputType.number,
           textInputAction: TextInputAction.go,
           decoration: InputDecoration(
+            hintText: '—',
             filled: true,
             fillColor: foreground.withValues(alpha: .08),
             isDense: true,
@@ -210,9 +242,9 @@ class _PageJumpControlState extends State<PageJumpControl> {
           icon: previous ? LucideIcons.arrowLeft : LucideIcons.arrowRight,
           label: previous ? '上一页' : '下一页',
           onPressed: previous
-              ? (widget.page > 1 ? () => _jump(widget.page - 1) : null)
-              : (widget.page < widget.count
-                    ? () => _jump(widget.page + 1)
+              ? (previousPage != null ? () => _jump(previousPage!) : null)
+              : (nextPage != null
+                    ? () => _jump(nextPage!)
                     : widget.onNextAtEnd),
         ),
       ),
@@ -222,7 +254,15 @@ class _PageJumpControlState extends State<PageJumpControl> {
         const arrowsWidth = 88.0;
         final desiredInput = math.max(
           36.0,
-          textWidth('8' * widget.count.toString().length, style) + 18,
+          textWidth(
+                '8' *
+                    math
+                        .max(widget.page, numbers?.lastOrNull ?? widget.count)
+                        .toString()
+                        .length,
+                style,
+              ) +
+              18,
         );
         const numberGap = 4.0;
         const minimumCountWidth = 24.0;

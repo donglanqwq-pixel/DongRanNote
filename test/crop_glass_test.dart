@@ -1,8 +1,7 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
-import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -18,15 +17,8 @@ void main() {
       testWidgets(
         'crop uses glass and preserves original bytes $width $brightness',
         (tester) async {
-          tester.view.physicalSize = Size(width, 844);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
-          await tester.runAsync(() async {
-            await (FontLoader('NotoSansSC')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-          });
+          tester.useView(Size(width, 844));
+          await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
           final pixels = img.Image(width: 800, height: 400);
           img.fill(pixels, color: img.ColorRgb8(48, 116, 180));
           final bytes = Uint8List.fromList(img.encodePng(pixels));
@@ -73,21 +65,11 @@ void main() {
           await tester.tap(find.text('1:1'));
           await tester.pumpAndSettle();
           await tester.runAsync(() async {
-            final image =
-                await (boundary.currentContext!.findRenderObject()
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final png = (await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            ))!.buffer.asUint8List();
-            final file = File(
+            await saveTestFrame(
+              boundary,
               'artifacts/reports/verification/library-reference/crop/$width-${brightness.name}.jpg',
+              jpegQuality: 82,
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(
-              img.encodeJpg(img.decodePng(png)!, quality: 82),
-            );
-            image.dispose();
           });
           await tester.tap(find.text('应用裁剪'));
           await tester.pumpAndSettle();

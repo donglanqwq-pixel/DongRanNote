@@ -1,10 +1,8 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
-import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 
@@ -48,31 +46,14 @@ void main() {
       testWidgets(
         'shape gallery ${brightness.name} $scale renders and dismisses',
         (tester) async {
-          tester.view.physicalSize = const Size(390, 844);
-          tester.view.devicePixelRatio = 1;
-          tester.platformDispatcher.textScaleFactorTestValue = scale;
-          addTearDown(tester.view.resetPhysicalSize);
-          addTearDown(tester.view.resetDevicePixelRatio);
-          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-          await tester.runAsync(() async {
-            await (FontLoader('NotoSansSC')..addFont(
-                  loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                ))
-                .load();
-          });
+          tester.useView(const Size(390, 844), textScale: scale);
+          await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
           final key = GlobalKey();
           Future<void> capture(String stage) => tester.runAsync(() async {
-            final image =
-                await (key.currentContext!.findRenderObject()!
-                        as RenderRepaintBoundary)
-                    .toImage();
-            final data = await image.toByteData(format: ui.ImageByteFormat.png);
-            final file = File(
+            await saveTestFrame(
+              key,
               'artifacts/reports/verification/donglan/shapes-${brightness.name}-$scale-$stage.png',
             );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(data!.buffer.asUint8List());
-            image.dispose();
           });
           await tester.pumpWidget(
             RepaintBoundary(

@@ -4,7 +4,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:markdown/markdown.dart' as md;
+import 'package:yaml/yaml.dart';
 
 import '../core/models.dart';
 import '../core/text_fonts.dart';
@@ -12,15 +14,20 @@ import 'markdown_formula.dart';
 import 'pdf_search_text.dart';
 
 part 'markdown_reflow.dart';
+part 'markdown_obsidian.dart';
 
 const markdownSize = Size(595, 842);
+const PackedFormulas _noFormulas = {};
 
 class _Sheet {
-  _Sheet(this.size) : margin = math.min(36, size.shortestSide / 10);
+  _Sheet(this.size, this.continuous)
+    : margin = math.min(36, size.shortestSide / 10);
   final Size size;
+  final bool continuous;
   final double margin;
+  double get verticalMargin => continuous ? 0 : margin;
   double get width => size.width - 2 * margin;
-  double get height => size.height - 2 * margin;
+  double get height => size.height - 2 * verticalMargin;
 }
 
 class _MathSyntax extends md.InlineSyntax {
@@ -55,7 +62,8 @@ class _MathSpan extends TextSpan {
   final bool display;
 }
 
-List<md.Node> _parse(Uint8List bytes) {
+_Document _parseDocument((Uint8List, bool) input) {
+  final (bytes, continuous) = input;
   final String source;
   try {
     source = utf8.decode(bytes);
@@ -64,11 +72,16 @@ List<md.Node> _parse(Uint8List bytes) {
   }
   if (source.length > 100000) throw const FormatException('Markdown 超过 10 万字符');
   if (source.contains('\u0000')) throw const FormatException('Markdown 含无效字符');
-  return md.Document(
+  final doc = _Document();
+  final body = continuous ? _readProperties(source, doc) : source;
+  final nodes = md.Document(
+    blockSyntaxes: [if (continuous) const _CalloutSyntax()],
     extensionSet: md.ExtensionSet.gitHubFlavored,
     inlineSyntaxes: [_MathSyntax(), _WikiSyntax()],
     encodeHtml: false,
-  ).parse(source);
+  ).parse(body);
+  doc.blocks(nodes, continuous: continuous);
+  return doc;
 }
 
 const _ink = Color(0xff202a36);
@@ -141,6 +154,7 @@ class _Document {
 
   void blocks(
     List<md.Node> nodes, {
+    required bool continuous,
     int depth = 0,
     bool quote = false,
     String prefix = '',
@@ -184,13 +198,42 @@ class _Document {
           for (final item in children.whereType<md.Element>()) {
             blocks(
               item.children ?? [],
+              continuous: continuous,
               depth: depth + 1,
               quote: quote,
               prefix: tag == 'ol' ? '${number++}.  ' : '•  ',
             );
           }
         case 'blockquote':
-          blocks(children, depth: depth + 1, quote: true);
+          final first = rows.length;
+          final title = children.firstOrNull;
+          final callout = title is md.Element && title.tag == 'callout';
+          if (callout) {
+            rows.add(
+              _Row(
+                [_inline(title)],
+                indent: indent + 15,
+                quote: true,
+                calloutTitle: true,
+              ),
+            );
+          }
+          blocks(
+            callout ? children.sublist(1) : children,
+            continuous: continuous,
+            depth: depth + 1,
+            quote: true,
+          );
+          if (continuous) {
+            final band = _QuoteBand(
+              indent + 15,
+              callout ? title.attributes['type'] : null,
+            );
+            for (var i = first; i < rows.length; i++) {
+              rows[i].band ??= band;
+              if (i + 1 < rows.length) rows[i].gap = 0;
+            }
+          }
         case 'pre':
           row(
             [
@@ -209,13 +252,20 @@ class _Document {
                 throw const FormatException('Markdown 表格列数超过 24');
               }
               if (cells.isNotEmpty) {
-                row(cells, table: true, header: section.tag == 'thead');
+                row(
+                  cells,
+                  table: true,
+                  header: section.tag == 'thead',
+                  indent: continuous && quote ? indent : 0,
+                );
               }
             }
           }
           if (rows.isNotEmpty) rows.last.gap = 10;
         case 'hr':
-          rows.add(_Row([], rule: true));
+          rows.add(
+            _Row([], rule: true, indent: continuous && quote ? indent : 0),
+          );
         default:
           row(
             [TextSpan(text: prefix, children: children.map(_inline).toList())],
@@ -230,8 +280,6 @@ class _Document {
   }
 }
 
-_Document _parseDocument(Uint8List bytes) => _Document()..blocks(_parse(bytes));
-
 class _Row {
   _Row(
     this.cells, {
@@ -242,7 +290,13 @@ class _Row {
     this.table = false,
     this.header = false,
     this.rule = false,
+    this.calloutTitle = false,
+    this.property = false,
+    this.checked,
   });
+  _QuoteBand? band;
+  final bool calloutTitle, property;
+  final bool? checked;
   final List<TextSpan> cells;
   final bool quote, code, table, header, rule;
   final int level;
@@ -252,7 +306,9 @@ class _Row {
       : level > 0
       ? 10
       : 7;
-  double get pad => table
+  double get pad => property
+      ? 4
+      : table
       ? 5
       : code || quote
       ? 9
@@ -268,28 +324,52 @@ class _Row {
   double padding(_Sheet sheet) =>
       math.min(pad, math.min(cellWidth(sheet) * .25, sheet.height * .1));
 
+  // A page cut is not a paragraph boundary. Only the outside of a continued
+  // quote gets a vertical inset; the text keeps the same horizontal origin.
+  double inset(_Sheet sheet, {required bool continuation}) {
+    final pad = padding(sheet);
+    if (band == null) return pad;
+    return continuation ? 0 : math.min(5, pad);
+  }
+
   // A long paragraph can span dozens of pages. A width change restarts the
   // line layout at a source boundary, not a line number in the old layout.
   List<_Line>? _lines;
   Size? _size;
   List<int>? _start, _end;
+  bool _partial = false;
   List<_Line> layout(
     FormulaCache cache,
     _Sheet sheet, {
     List<int>? start,
     List<int>? end,
+    int? throughLine,
   }) {
-    if (_lines != null &&
+    final same =
         _size == sheet.size &&
         listEquals(_start, start) &&
-        listEquals(_end, end)) {
-      return _lines!;
+        listEquals(_end, end);
+    final lines = same ? _lines : null;
+    if (lines != null &&
+        (!_partial || throughLine != null && throughLine < lines.length)) {
+      return lines;
     }
-    final lines = _layout(cache, sheet, start, end);
+    // A saved page already tells us where to stop. Keep one unfinished line
+    // for its continuation; earlier page slices never include that line.
+    final resume = lines?.removeLast().offsets;
+    _partial = false;
+    final result = _layout(
+      cache,
+      sheet,
+      resume ?? start,
+      end,
+      lines ?? [],
+      cells.length == 1 ? throughLine : null,
+    );
     _size = sheet.size;
     _start = start;
     _end = end;
-    return _lines = lines;
+    return _lines = result;
   }
 
   List<_Line> _layout(
@@ -297,31 +377,45 @@ class _Row {
     _Sheet sheet,
     List<int>? start,
     List<int>? end,
+    List<_Line> result,
+    int? throughLine,
   ) {
     if (rule) return [_Line(4, 3, const [])];
-    final result = <_Line>[];
+    final firstLine = result.length;
     final pad = padding(sheet);
     final cellWidth = this.cellWidth(sheet);
-    final available = cellWidth - 2 * pad;
     final usableHeight = sheet.height - 2 * pad;
     final size = math.min(this.size, usableHeight / 1.6);
     final offsets = List.filled(cells.length, 0);
     final style = noteTextStyle(
       storedFamily: code ? 'monospace' : 'sans-serif',
       fontSize: size,
-      color: quote ? _accent : _ink,
-      fontWeight: header || level > 0 ? FontWeight.bold : FontWeight.normal,
+      color: calloutTitle
+          ? band!.accent
+          : quote && band?.type == null
+          ? _accent
+          : _ink,
+      fontWeight: header || level > 0 || calloutTitle
+          ? FontWeight.bold
+          : FontWeight.normal,
     );
     for (var c = 0; c < cells.length; c++) {
-      final left = leftIndent(sheet) + c * cellWidth + pad;
+      final column = property ? sheet.width * .26 : cellWidth;
+      final available =
+          (property && c == 1 ? sheet.width - column : column) - 2 * pad;
+      final left = leftIndent(sheet) + c * column + pad;
       final first = start?[c] ?? 0;
       final limit = end?[c];
       var cursor = 0;
-      var n = 0;
+      var n = firstLine;
       var x = 0.0;
       _Line current() {
         if (n == result.length) {
-          result.add(_Line(size * 1.12, size * .48, List.of(offsets)));
+          // Leave room for the full CJK ascent when a line starts at y=0.
+          final ascent = sheet.continuous ? 1.2 : 1.12;
+          result.add(
+            _Line(size * ascent, size * (1.6 - ascent), List.of(offsets)),
+          );
         }
         return result[n];
       }
@@ -334,6 +428,10 @@ class _Row {
 
       current().offsets[c] = first;
       void visit(TextSpan part, TextStyle parent) {
+        if (throughLine != null && n >= throughLine) {
+          _partial = true;
+          return;
+        }
         final local = parent.merge(part.style);
         if (part is _MathSpan && part.text!.isNotEmpty) {
           final source = part.text!;
@@ -427,6 +525,7 @@ class _Row {
         cursor = after;
         for (final child in part.children ?? const <InlineSpan>[]) {
           visit(child as TextSpan, local);
+          if (_partial) break;
         }
       }
 
@@ -470,7 +569,13 @@ class _Run {
   final bool display;
 }
 
-typedef _PageSlice = ({_Row row, Iterable<_Line> lines});
+typedef _PageSlice = ({
+  _Row row,
+  Iterable<_Line> lines,
+  double before,
+  double after,
+  bool continues,
+});
 
 class _Line {
   _Line(this.above, this.below, this.offsets);
@@ -488,13 +593,22 @@ typedef MarkdownPlan = ({
 });
 
 class MarkdownFrame {
-  MarkdownFrame(this.picture, this.search);
+  MarkdownFrame._(this.picture, this._rows, this._sheet);
   final ui.Picture picture;
-  final PdfSearchText search;
+  final List<_PageSlice> _rows;
+  final _Sheet _sheet;
 
-  void paint(Canvas canvas, Size size, {bool dark = false}) {
+  // Use the original line breaks, but only query glyph bounds for a search.
+  late final PdfSearchText search = MarkdownPaper._compose(_rows, _sheet)!;
+
+  void paint(
+    Canvas canvas,
+    Size size, {
+    bool dark = false,
+    bool antialiasPageEdges = true,
+  }) {
     canvas.save();
-    canvas.clipRect(Offset.zero & size);
+    canvas.clipRect(Offset.zero & size, doAntiAlias: antialiasPageEdges);
     if (dark) {
       // All document colours (including formulaInk) have R <= G <= B.
       // HSL lightness inversion therefore adds 255 - R - B to each channel.
@@ -533,17 +647,23 @@ class MarkdownFrame {
 
 class MarkdownPaper {
   final formulas = FormulaCache();
-  final _sources = <String, Future<_Document>>{};
+  final _sources = <(String, bool), Future<_Document>>{};
   final _frames = <String, MarkdownFrame>{};
   final _pending = <String, Future<MarkdownFrame>>{};
   Set<String> pinned = {};
   bool _closed = false;
-  Future<_Document> _source(String id, Future<Uint8List> Function() read) {
+  Future<_Document> _source(
+    PageBackground bg,
+    Future<Uint8List> Function() read,
+  ) {
+    final id = (bg.assetId!, bg.markdownContinuous);
     if (_closed) throw StateError('资源管理器已关闭');
     final cached = _sources.remove(id);
     if (cached != null) return _sources[id] = cached;
     if (_sources.length >= 3) _sources.remove(_sources.keys.first);
-    final pending = read().then((bytes) => compute(_parseDocument, bytes));
+    final pending = read().then(
+      (bytes) => compute(_parseDocument, (bytes, bg.markdownContinuous)),
+    );
     _sources[id] = pending;
     return pending.onError((Object error, StackTrace stack) {
       if (identical(_sources[id], pending)) _sources.remove(id);
@@ -562,11 +682,11 @@ class MarkdownPaper {
       bytes: bytes,
       original: const <_SheetSource>[],
       size: markdownSize,
-      cached: <FormulaKey, List<Object?>>{},
+      cached: _noFormulas,
     ), debugLabel: 'Markdown pagination');
     if (_closed) throw StateError('资源管理器已关闭');
     final assetId = await store();
-    if (!_closed) _remember(assetId, prepared);
+    if (!_closed) _remember((assetId, true), prepared);
     final plan = (
       pages: [for (final p in prepared.pages) p.range],
       headings: [
@@ -577,11 +697,20 @@ class MarkdownPaper {
     return (assetId: assetId, plan: plan);
   }
 
-  void _remember(String assetId, _LayoutResult prepared) {
+  void _remember((String, bool) assetId, _LayoutResult prepared) {
     _sources.remove(assetId);
     if (_sources.length >= 3) _sources.remove(_sources.keys.first);
     _sources[assetId] = Future.value(prepared.doc);
     formulas.adopt(prepared.packed);
+  }
+
+  /// Pick up a library import without reading and parsing the same asset again.
+  void reuseSource(MarkdownPaper library, PageBackground background) {
+    final id = (background.assetId!, background.markdownContinuous);
+    final source = library._sources[id];
+    if (source == null) return;
+    _sources[id] = source;
+    formulas.reuseLayouts(library.formulas);
   }
 
   /// Rewrap the source while handwritten objects stay on numbered sheets.
@@ -616,25 +745,84 @@ class MarkdownPaper {
         for (final p in section)
           (paper: p.size, target: resize(p) ? size : p.size, bg: p.background),
       ];
+      final extraSize = pageId == null ? size : section.last.size;
       final bytes = await read(source);
       if (_closed) throw StateError('资源管理器已关闭');
       final prepared = await compute(_layoutDocument, (
         bytes: bytes,
         original: original,
-        size: size,
+        size: extraSize,
         cached: formulas.pack(),
       ), debugLabel: 'Markdown reflow');
       if (_closed) throw StateError('资源管理器已关闭');
-      _remember(source, prepared);
-      output.append(section, prepared, original, size, pageId);
+      _remember((source, page.background.markdownContinuous), prepared);
+      output.append(section, prepared, original, extraSize);
     }
     return output.finish();
+  }
+
+  /// Paginate only the selected consecutive excerpt for a reading viewport.
+  /// The returned sheets share the source asset, but contain no annotations.
+  Future<List<NotePage>> readingPages(
+    Notebook note,
+    Size size, {
+    required String pageId,
+    required Future<Uint8List> Function(String) read,
+  }) async {
+    final index = note.pages.indexWhere((page) => page.id == pageId);
+    if (index < 0 ||
+        note.pages[index].background.kind != BackgroundKind.markdown) {
+      return [];
+    }
+    var first = index;
+    var last = index + 1;
+    while (first > 0 && _continues(note.pages[first - 1], note.pages[first])) {
+      first--;
+    }
+    while (last < note.pages.length &&
+        _continues(note.pages[last - 1], note.pages[last])) {
+      last++;
+    }
+    final section = note.pages.sublist(first, last);
+    final source = section.first.background;
+    final bytes = await read(source.assetId!);
+    if (_closed) throw StateError('资源管理器已关闭');
+    final prepared = await compute(_layoutDocument, (
+      bytes: bytes,
+      original: [
+        for (final page in section)
+          (paper: page.size, target: size, bg: page.background),
+      ],
+      size: size,
+      cached: formulas.pack(),
+    ), debugLabel: 'Markdown reading pagination');
+    if (_closed) throw StateError('资源管理器已关闭');
+    _remember((source.assetId!, source.markdownContinuous), prepared);
+    return [
+      for (var i = 0; i < prepared.pages.length; i++)
+        NotePage(
+          id: i < section.length ? section[i].id : newId('reading-page'),
+          width: size.width,
+          height: size.height,
+          background: PageBackground(
+            kind: BackgroundKind.markdown,
+            color: section[math.min(i, section.length - 1)].background.color,
+            theme: section[math.min(i, section.length - 1)].background.theme,
+            assetId: source.assetId,
+            sourcePage: source.sourcePage + i,
+            markdownRange: prepared.pages[i].range,
+            markdownContinuous: source.markdownContinuous,
+            markdownStart: prepared.pages[i].start,
+            markdownEnd: prepared.pages[i].end,
+          ),
+        ),
+    ];
   }
 
   String key(NotePage page) {
     final bg = page.background;
     return 'markdown:${bg.assetId}:${bg.sourcePage}:${page.width}x${page.height}:'
-        '${bg.markdownRange}:${bg.markdownStart}:${bg.markdownEnd}';
+        '${bg.markdownContinuous}:${bg.markdownRange}:${bg.markdownStart}:${bg.markdownEnd}';
   }
 
   MarkdownFrame? cached(NotePage page) {
@@ -649,11 +837,10 @@ class MarkdownPaper {
     if (value != null) return Future.value(value);
     final id = key(page);
     return _pending.putIfAbsent(id, () async {
-      final source = page.background.assetId!;
       try {
-        final doc = await _source(source, read);
+        final doc = await _source(page.background, read);
         if (_closed) throw StateError('资源管理器已关闭');
-        final sheet = _Sheet(page.size);
+        final sheet = _Sheet(page.size, page.background.markdownContinuous);
         final rows = _slice(doc, page.background, sheet);
         final keys = <FormulaKey>{
           for (final part in rows)
@@ -664,14 +851,17 @@ class MarkdownPaper {
         if (keys.isNotEmpty) await formulas.preload(keys);
         if (_closed) throw StateError('资源管理器已关闭');
         final recorder = ui.PictureRecorder();
-        final PdfSearchText text;
         try {
-          text = _compose(rows, sheet, Canvas(recorder));
+          _compose(
+            rows,
+            sheet,
+            drawing: (canvas: Canvas(recorder), formulas: formulas),
+          );
         } catch (_) {
           recorder.endRecording().dispose();
           rethrow;
         }
-        final frame = MarkdownFrame(recorder.endRecording(), text);
+        final frame = MarkdownFrame._(recorder.endRecording(), rows, sheet);
         _frames[id] = frame;
         while (_frames.length > 16) {
           final discard = _frames.keys
@@ -693,10 +883,10 @@ class MarkdownPaper {
   ) async {
     final frame = cached(page);
     if (frame != null) return frame.search;
-    final doc = await _source(page.background.assetId!, read);
+    final doc = await _source(page.background, read);
     if (_closed) throw StateError('资源管理器已关闭');
-    final sheet = _Sheet(page.size);
-    return _compose(_slice(doc, page.background, sheet), sheet, null);
+    final sheet = _Sheet(page.size, page.background.markdownContinuous);
+    return _compose(_slice(doc, page.background, sheet), sheet)!;
   }
 
   List<_PageSlice> _slice(_Document doc, PageBackground bg, _Sheet sheet) {
@@ -713,21 +903,42 @@ class MarkdownPaper {
         sheet,
         start: i == range.firstBlock ? bg.markdownStart : null,
         end: i == range.lastBlock ? bg.markdownEnd : null,
+        throughLine: i == range.lastBlock ? range.endLine : null,
       );
       final start = i == range.firstBlock ? range.firstLine : 0;
       final end = i == range.lastBlock ? range.endLine : lines.length;
       if (end > lines.length || start >= end) {
         throw const FormatException('Markdown 行范围无效');
       }
-      slices.add((row: row, lines: lines.getRange(start, end)));
+      final continues =
+          row.band != null &&
+          i == range.lastBlock &&
+          (end < lines.length ||
+              i + 1 < doc.rows.length && doc.rows[i + 1].band == row.band);
+      slices.add((
+        row: row,
+        lines: lines.getRange(start, end),
+        before: row.inset(
+          sheet,
+          continuation:
+              start > 0 || i == range.firstBlock && bg.markdownStart != null,
+        ),
+        after: row.inset(sheet, continuation: end < lines.length),
+        continues: continues,
+      ));
     }
     return slices;
   }
 
-  PdfSearchText _compose(List<_PageSlice> rows, _Sheet sheet, Canvas? canvas) {
-    final text = StringBuffer();
-    final boxes = <Rect>[];
-    var y = sheet.margin;
+  static PdfSearchText? _compose(
+    List<_PageSlice> rows,
+    _Sheet sheet, {
+    ({Canvas canvas, FormulaCache formulas})? drawing,
+  }) {
+    final canvas = drawing?.canvas;
+    final text = drawing == null ? StringBuffer() : null;
+    final boxes = drawing == null ? <Rect>[] : null;
+    var y = sheet.verticalMargin;
     void fill(
       double left,
       double top,
@@ -741,17 +952,30 @@ class MarkdownPaper {
       );
     }
 
-    for (final (:row, :lines) in rows) {
-      final h = lines.fold<double>(
-        row.padding(sheet) * 2,
-        (v, l) => v + l.height,
-      );
+    for (final (:row, :lines, :before, :after, :continues) in rows) {
+      final h = lines.fold<double>(before + after, (v, l) => v + l.height);
       final left = sheet.margin + row.leftIndent(sheet);
-      if (row.header || row.code || row.quote) {
+      if (row.band case final band?) {
+        final inset = math.min(band.indent, sheet.width * .65);
+        // The frame clip owns the page edge. Don't blend it a second time
+        // when a quote spans sheets at a fractional device-pixel scale.
+        final top = y == 0 ? -1.0 : y;
+        final bottom = continues ? sheet.size.height + 1 : y + h;
+        fill(
+          sheet.margin + inset,
+          top,
+          sheet.width - inset,
+          bottom - top,
+          band.tint,
+        );
+        fill(sheet.margin + inset, top, 2, bottom - top, band.accent);
+      } else if (row.header || row.code || row.quote) {
         fill(left, y, sheet.width - row.leftIndent(sheet), h, _tint);
+        if (row.quote) fill(left, y, 2, h, _accent);
       }
-      if (row.rule) fill(left, y + 3, sheet.width, 1, _rule);
-      if (row.quote) fill(left, y, 2, h, _accent);
+      if (row.rule) {
+        fill(left, y + 3, sheet.width - row.leftIndent(sheet), 1, _rule);
+      }
       if (row.table) {
         final pen = Paint()
           ..color = _rule
@@ -769,23 +993,48 @@ class MarkdownPaper {
           );
         }
       }
-      y += row.padding(sheet);
+      y += before;
       for (final line in lines) {
         final baseline = y + line.above;
-        for (final run in line.runs) {
-          final x = sheet.margin + run.x;
-          text.write(run.text);
-          if (run.em case final em?) {
+        // Decoration must not rewrap a saved title or change search offsets.
+        var titleInset = 0.0;
+        if (row.calloutTitle &&
+            line.offsets.first == 0 &&
+            line.runs.isNotEmpty) {
+          final end = line.runs.last;
+          if (end.x + end.width + 18 <= sheet.width && line.height >= 14) {
+            titleInset = 18;
             if (canvas != null) {
-              formulas.paint(
+              row.band!.paintIcon(
                 canvas,
+                Offset(
+                  sheet.margin + line.runs.first.x + 7,
+                  y + line.height / 2,
+                ),
+              );
+            }
+          }
+        }
+        for (final run in line.runs) {
+          final x = sheet.margin + run.x + titleInset;
+          text?.write(run.text);
+          if (row.checked != null &&
+              run.x >= sheet.width * .26 &&
+              run.text == row.checked.toString()) {
+            final box = Rect.fromLTWH(x, baseline - 10, 10, 10);
+            if (canvas != null) _paintCheckbox(canvas, box, row.checked!);
+            boxes?.addAll(List.filled(run.text.length, box));
+          } else if (run.em case final em?) {
+            if (drawing != null) {
+              drawing.formulas.paint(
+                drawing.canvas,
                 run.text,
                 run.display,
                 em,
                 Offset(x, baseline),
               );
             }
-            boxes.addAll(
+            boxes?.addAll(
               List.filled(
                 run.text.length,
                 Rect.fromLTWH(x, y, run.width, line.height),
@@ -797,11 +1046,18 @@ class MarkdownPaper {
               textDirection: TextDirection.ltr,
             )..layout();
             final sx = painter.width > 0 ? run.width / painter.width : 1.0;
-            final top =
+            final origin =
                 baseline -
                 painter.computeDistanceToActualBaseline(
                   TextBaseline.alphabetic,
                 );
+            final top = sheet.continuous
+                ? ui.clampDouble(
+                    origin,
+                    0.0,
+                    math.max(0.0, sheet.height - painter.height),
+                  )
+                : origin;
             if (canvas != null) {
               canvas.save();
               canvas.translate(x, top);
@@ -809,35 +1065,38 @@ class MarkdownPaper {
               painter.paint(canvas, Offset.zero);
               canvas.restore();
             }
-            for (var n = 0; n < run.text.length;) {
-              final next = TextPainter.isHighSurrogate(run.text.codeUnitAt(n))
-                  ? n + 2
-                  : n + 1;
-              final box = painter
-                  .getBoxesForSelection(
-                    TextSelection(baseOffset: n, extentOffset: next),
-                  )
-                  .firstOrNull;
-              final rect = box == null
-                  ? Rect.zero
-                  : Rect.fromLTRB(
-                      x + box.left * sx,
-                      top + box.top,
-                      x + box.right * sx,
-                      top + box.bottom,
-                    );
-              boxes.addAll(List.filled(next - n, rect));
-              n = next;
+            if (boxes != null) {
+              for (var n = 0; n < run.text.length;) {
+                final next = TextPainter.isHighSurrogate(run.text.codeUnitAt(n))
+                    ? n + 2
+                    : n + 1;
+                final box = painter
+                    .getBoxesForSelection(
+                      TextSelection(baseOffset: n, extentOffset: next),
+                    )
+                    .firstOrNull;
+                final rect = box == null
+                    ? Rect.zero
+                    : Rect.fromLTRB(
+                        x + box.left * sx,
+                        top + box.top,
+                        x + box.right * sx,
+                        top + box.bottom,
+                      );
+                boxes.addAll(List.filled(next - n, rect));
+                n = next;
+              }
             }
             painter.dispose();
           }
         }
         y += line.height;
       }
-      text.writeln();
-      boxes.add(Rect.zero);
-      y += row.padding(sheet) + row.gap;
+      text?.writeln();
+      boxes?.add(Rect.zero);
+      y += after + row.gap;
     }
+    if (boxes == null) return null;
     return PdfSearchText(text: text.toString(), characterBounds: boxes);
   }
 

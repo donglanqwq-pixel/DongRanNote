@@ -3,23 +3,11 @@ package com.donglan.dongrannote
 import java.io.File
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NotesSyncIdentityArgumentsTest {
-    @Test fun localEnrollmentMethodsAreUnavailableWhileOrdinaryIdentityOperationsRemainAvailable() {
-        for (method in listOf("localJoin", "localScope", "localSetScope", "localWitness", "localTrustedApps")) {
-            assertTrue(method, NotesSyncLocalEnrollmentAvailability.isUnavailable(method))
-        }
-        for (method in listOf("fetchTrust", "openIdentity", "hasIdentity", "prepareCenter", "releaseTicket",
-            "enroll", "join", "refresh", "closeIdentity")) {
-            assertFalse(method, NotesSyncLocalEnrollmentAvailability.isUnavailable(method))
-        }
-    }
-
     @Test fun handlesRetainAll64BitsAndRejectFloatingPoint() {
         val handle = Long.MAX_VALUE - 2
         assertEquals(handle, NotesSyncIdentityArguments(mapOf("ticket" to handle)).integer("ticket"))

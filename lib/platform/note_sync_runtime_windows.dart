@@ -6,8 +6,10 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 
+import '../core/serial_queue.dart';
 import '../core/models.dart' show newId;
 import '../data/note_sync_profile.dart';
+import '../data/library_models.dart' show encodeJson;
 import 'native_sync_sdk.dart';
 import 'note_sync_profile_store.dart';
 import 'note_sync_runtime_identity.dart';
@@ -18,19 +20,28 @@ import 'note_sync_android_attachments.dart';
 import 'note_sync_android_transport_bridge.dart';
 
 import 'package:globalsend_native/globalsend_runtime.dart'
-    show RuntimeDispatcher;
+    show RuntimeDispatcher, readSdkSyncDirectoryPage;
 
 import 'note_sync_outbound_index.dart';
 import 'note_sync_addresses.dart';
 import 'note_file_outbox.dart';
-import 'note_file_delivery.dart';
-import 'note_sync_local_enrollment.dart';
+import 'note_sync_controller.dart';
 import 'note_sync_apple_transfer_bridge.dart';
 import 'note_sync_windows_association.dart';
 
-typedef _DeviceCatalog = ({
-  List<Map<String, dynamic>> notes,
-  List<Map<String, dynamic>> files,
+part 'note_object_transport.dart';
+
+typedef NoteFileSubmission = ({
+  String requestId,
+  NoteFileRecipient recipient,
+  Uint8List bytes,
+  String filename,
+  String mimeType,
+});
+
+typedef NoteAuthorizationList = ({
+  String username,
+  List<NoteAppAuthorization> installations,
 });
 
 const _ioTimeout = 5000;
@@ -43,7 +54,6 @@ const _space = NoteSyncProfile.spaceId;
 Uint8List _bytes(String text) => Uint8List.fromList(utf8.encode(text));
 
 /// One actor owns the SDK identity. No repository or business writer is opened.
-/// Enrollment secrets live only in the received configure request.
 Future<void> noteSyncWindowsRuntime(
   (SendPort, Map<String, dynamic>) input,
 ) async {
@@ -125,6 +135,8 @@ Future<void> noteSyncWindowsRuntime(
         'registered': registered,
         'deviceName': localDeviceName,
         'supportsFileTransfer': core.supportsFileTransfer,
+        'supportsObjects': core.abiVersion >= 0x1008a,
+        'instanceId': profile?.instanceId,
         'applicationId': _app,
         'spaceId': _space,
         'installationId': profile?.installationId,
@@ -145,8 +157,17 @@ Future<void> noteSyncWindowsRuntime(
     }
 
     refreshPublicIdentity();
-    Map<String, dynamic> publicIdentity() =>
-        Map<String, dynamic>.of(identitySnapshot);
+
+    // The port preserves order: a changed identity reaches the controller
+    // before the corresponding command completes, never in both messages.
+    var published = identitySnapshot;
+    void publishIdentity({bool requested = false}) {
+      if (draining || (!requested && identical(published, identitySnapshot))) {
+        return;
+      }
+      published = identitySnapshot;
+      reply.send({'event': 'status', 'value': published});
+    }
 
     String group() {
       final group = identitySnapshot['groupId'] as String?;
@@ -156,10 +177,10 @@ Future<void> noteSyncWindowsRuntime(
 
     // Both views come from the same authenticated, paginated catalogue.
     // Retain file capabilities, not just Note installations, on the first read.
-    _DeviceCatalog currentCatalog() {
-      refreshPublicIdentity();
-      final rows = <Map<String, dynamic>>[];
-      final recipients = <Map<String, dynamic>>[];
+    Future<NoteDeviceCatalog> readCatalog() async {
+      await identity!.refresh();
+      final rows = <NoteSyncDevice>[];
+      final recipients = <NoteFileRecipient>[];
       String? after;
       do {
         final page = jsonDecode(
@@ -168,13 +189,13 @@ Future<void> noteSyncWindowsRuntime(
           ),
         ) as Map;
         for (final raw in page['installations'] as List) {
-          final row = Map<String, dynamic>.from(raw as Map);
+          final row = raw as Map<String, dynamic>;
           if (row['deviceId'] == identitySnapshot['deviceId']) {
             localDeviceName = row['name'] as String?;
           }
           if (row['applicationId'] == _app) {
             if (row['installationId'] == profile!.installationId) continue;
-            rows.add(row);
+            rows.add(NoteSyncDevice.fromJson(row));
           }
           if ((row['services'] as List? ?? const []).any(
             (service) =>
@@ -185,66 +206,30 @@ Future<void> noteSyncWindowsRuntime(
                 ),
           )) {
             final recipient = NoteFileRecipient.fromJson(row);
-            recipients.add(recipient.toJson());
-            session?.fileLabels[recipient.key] = recipient.toJson();
+            recipients.add(recipient);
+            session!.fileLabels[recipient.key] = recipient;
           }
         }
         after = page['nextAfter'] as String?;
       } while (after != null);
-      recipients.sort((left, right) {
-        final device = (left['name'] as String).compareTo(
-          right['name'] as String,
-        );
-        if (device != 0) return device;
-        final deviceId = (left['deviceId'] as String).compareTo(
-          right['deviceId'] as String,
-        );
-        if (deviceId != 0) return deviceId;
-        final preferred =
-            (left['applicationId'] == noteGlobalSendApplicationId ? 0 : 1)
-                .compareTo(
-                  right['applicationId'] == noteGlobalSendApplicationId ? 0 : 1,
-                );
-        return preferred != 0
-            ? preferred
-            : (left['installationId'] as String).compareTo(
-                right['installationId'] as String,
-              );
-      });
-
       return (notes: rows, files: recipients);
-    }
-
-    Future<_DeviceCatalog> readCatalog() async {
-      await identity!.refresh();
-      return currentCatalog();
-    }
-
-    Map<String, dynamic> catalogPage(_DeviceCatalog listing) => {
-      'groupId': group(),
-      'installations': listing.notes,
-      'fileRecipients': listing.files,
-    };
-
-    Future<_DeviceCatalog> catalog() async {
-      final active = session;
-      return active == null
-          ? await readCatalog()
-          : active.withCenter(readCatalog);
     }
 
     // withCenter serializes the directory call and joins it on shutdown.
     // Waiting for its turn must not block a send to an already selected
     // installation, even when the dialog has timed out the refresh.
-    Future<void> replyFileRecipients(Object? id, _Session active) async {
+    Future<void> replyCatalog(Object? id, _Session active) async {
       try {
         final listing = await active.withCenter(readCatalog);
-        reply.send({'id': id, 'ok': true, 'value': listing.files});
+        publishIdentity();
+        reply.send({'id': id, 'ok': true, 'value': listing});
       } catch (error) {
+        final offline = error is NativeCenterException && error.httpStatus == 0;
         reply.send({
           'id': id,
           'ok': false,
-          'error': '读取接收设备失败，请刷新重试',
+          'error': offline ? '暂时无法刷新设备目录，请稍后重试' : '读取接收设备失败，请刷新重试',
+          if (offline) 'centerUnavailable': true,
           'busy':
               error is GlobalSendNativeException &&
               error.callStatus == NativeCallStatus.busy,
@@ -252,9 +237,35 @@ Future<void> noteSyncWindowsRuntime(
       }
     }
 
-    void emitStatus([Map<String, dynamic>? snapshot]) {
-      if (draining) return;
-      reply.send({'event': 'status', 'value': snapshot ?? publicIdentity()});
+    Future<void> replyObjectFrame(Map request, _Session active) async {
+      try {
+        await active.sendObject(
+          Map<String, dynamic>.from(request['args'] as Map),
+        );
+        reply.send({'id': request['id'], 'ok': true, 'value': null});
+      } catch (error, stack) {
+        if (config['testPublishedIp'] != null) {
+          reply.send({
+            'event': 'status',
+            'value': {
+              'testNativeFailure': {
+                'operation': 'object-frame',
+                'type': error.runtimeType.toString(),
+                if (error is GlobalSendNativeException) 'status': error.status,
+                'stack': '$stack',
+              },
+            },
+          });
+        }
+        reply.send({
+          'id': request['id'],
+          'ok': false,
+          'error': error is StateError ? error.message : '同步连接未完成，请重试',
+          'busy':
+              error is GlobalSendNativeException &&
+              error.callStatus == NativeCallStatus.busy,
+        });
+      }
     }
 
     Future<void> prepareIdentity(String origin, String prefix) async {
@@ -338,27 +349,24 @@ Future<void> noteSyncWindowsRuntime(
       'ready': {
         'requests': requests.sendPort,
         'drain': drain.sendPort,
-        ...publicIdentity(),
+        ...identitySnapshot,
       },
     });
     await for (final dynamic raw in requests) {
       final request = raw as Map;
-      if (request['op'] == 'file-recipients' && session != null) {
-        unawaited(replyFileRecipients(request['id'], session));
+      if (request['op'] == 'catalog' && session != null) {
+        unawaited(replyCatalog(request['id'], session));
+        continue;
+      }
+      if (request['op'] == 'object-frame' && session != null) {
+        // The network worker retains its borrow until completion. Continue
+        // receiving file admissions while the object connection is active.
+        unawaited(replyObjectFrame(request, session));
         continue;
       }
       try {
         final args = request['args'];
         Object? value;
-        if (!noteSyncLocalEnrollmentEnabled &&
-            const {
-              'localTrustedApps',
-              'localScope',
-              'localSetScope',
-              'localWitness',
-            }.contains(request['op'])) {
-          throw UnsupportedError('同机自动关联暂不可用，请使用应用加入码');
-        }
         switch (request['op']) {
           case 'login-begin':
             cancelLogin();
@@ -378,7 +386,6 @@ Future<void> noteSyncWindowsRuntime(
               );
             }
             if (identitySnapshot['registered'] == true) {
-              value = publicIdentity();
               break;
             }
             final host =
@@ -393,10 +400,10 @@ Future<void> noteSyncWindowsRuntime(
                   platform: Platform.operatingSystem,
                 );
             pendingLogin = authorization;
-            value = {
-              'id': authorization.id,
-              'center': '${profile!.origin}${profile!.prefix}',
-            };
+            value = NoteLoginRequest(
+              authorization.id,
+              '${profile!.origin}${profile!.prefix}',
+            );
           case 'login-poll':
             final pending = pendingLogin;
             if (pending == null || pending.id != args) {
@@ -426,7 +433,6 @@ Future<void> noteSyncWindowsRuntime(
               await identity!.enroll(loginName!, code);
               refreshPublicIdentity();
             }
-            value = publicIdentity();
           case 'login-cancel':
             if (pendingLogin?.id == args) cancelLogin();
           case 'associate-android':
@@ -455,14 +461,12 @@ Future<void> noteSyncWindowsRuntime(
                 refreshPublicIdentity();
               }
             }
-            value = publicIdentity();
           case 'associate-local':
             cancelLogin();
             // A join may have committed before an earlier call reported an
             // error. Consult the original center, not a stale UI snapshot.
             if (identity != null && session == null) refreshPublicIdentity();
             if (identitySnapshot['registered'] == true) {
-              value = publicIdentity();
               break;
             }
             if (!Platform.isWindows) {
@@ -500,7 +504,6 @@ Future<void> noteSyncWindowsRuntime(
             );
             await prepareIdentity(discovered.origin, discovered.prefix);
             if (identitySnapshot['registered'] == true) {
-              value = publicIdentity();
               break;
             }
             final key = identity!.keyStore!;
@@ -525,92 +528,10 @@ Future<void> noteSyncWindowsRuntime(
                 await identity!.join(credential);
                 refreshPublicIdentity();
               }
-              value = publicIdentity();
             } finally {
               // Only the protected pipe and this original executor carry it.
               approval.remove('joinCredential');
             }
-          case 'configure':
-            cancelLogin();
-            final a = Map<String, dynamic>.from(args as Map);
-            if (a['mode'] != 'new' &&
-                a['mode'] != 'join' &&
-                a['mode'] != 'local') {
-              throw const FormatException('请选择新设备登记或加入已有设备');
-            }
-            if (a['mode'] == 'local' &&
-                (!noteSyncLocalEnrollmentEnabled || androidIdentity == null)) {
-              throw UnsupportedError('同机自动关联暂不可用，请使用应用加入码');
-            }
-            await prepareIdentity(a['origin'] as String, a['prefix'] as String);
-            if (identitySnapshot['registered'] != true) {
-              if (a['mode'] == 'new') {
-                await identity!.enroll(
-                  a['name'] as String,
-                  a['secret'] as String,
-                );
-              } else if (a['mode'] == 'local') {
-                await androidIdentity!.joinLocal(
-                  centerId: identity!.center.createAndroidCenterWork().centerId,
-                  profile: profile!,
-                );
-              } else {
-                await identity!.join(a['secret'] as String);
-              }
-            }
-            if (session == null) {
-              refreshPublicIdentity();
-            } else {
-              await session.withCenter(refreshPublicIdentity);
-            }
-            value = publicIdentity();
-          case 'localTrustedApps':
-            if (androidIdentity == null) throw UnsupportedError('当前平台不支持同机加入');
-            value = await androidIdentity.localTrustedApps();
-          case 'localScope':
-          case 'localSetScope':
-          case 'localWitness':
-            final bridge = androidIdentity;
-            final owner = identity;
-            final currentProfile = profile;
-            if (bridge == null || owner == null || currentProfile == null) {
-              throw StateError('发送服务尚未就绪');
-            }
-            Future<Object?> localOperation() async {
-              final centerId = owner.center.createAndroidCenterWork().centerId;
-              if (request['op'] == 'localScope') {
-                return bridge.localScope(centerId);
-              }
-              if (request['op'] == 'localSetScope') {
-                await owner.refresh();
-                await bridge.setLocalScope(centerId, args as Uint8List);
-              } else {
-                final state = owner.center.state();
-                final device = state.hasRegistration
-                    ? utf8.decode(
-                        owner.center.copy(NativeCenterField.deviceId) ??
-                            (throw StateError('设备身份缺失')),
-                      )
-                    : '';
-                await bridge.localWitness(
-                  centerId: centerId,
-                  requestId: args as int,
-                  centerUrl: '${currentProfile.origin}${currentProfile.prefix}',
-                  instanceId: currentProfile.instanceId,
-                  deviceId: device,
-                  hasRegistration: state.hasRegistration,
-                );
-              }
-              return null;
-            }
-            // Service requests use the exact same management gate as ordinary
-            // settings. A witness never acquires a second center or key owner.
-            value = session == null
-                ? await localOperation()
-                : await session.withCenter(
-                    localOperation,
-                    centerOperation: request['op'] != 'localWitness',
-                  );
           case 'rename-device':
             final name = (args as String).trim();
             if (name.isEmpty ||
@@ -623,14 +544,51 @@ Future<void> noteSyncWindowsRuntime(
               identity!.center.renameDevice(name);
               localDeviceName = name;
             });
-            value = name;
-          case 'catalog':
-            value = catalogPage(await catalog());
+          case 'object-config':
+            final active = session!;
+            final a = args as Map;
+            final library = a['library'] as String;
+            final selected = (a['selected'] as Map).cast<String, String>();
+            value = await active.withCenter(() async {
+              if (active.objects?.library != library) {
+                await active.objects?.close();
+                active.objects = null;
+              }
+              final objects = active.objects ??= _ObjectTransport(
+                active,
+                reply,
+                library,
+                Directory(a['root'] as String),
+                config['testPublishedIp'] as String?,
+              );
+              try {
+                await active.identity.refresh();
+                return await objects.reconcile(selected);
+              } finally {
+                if (selected.isEmpty) {
+                  await objects.close();
+                  active.objects = null;
+                }
+              }
+            });
+          case 'object-frame':
+            throw StateError('同步连接已更改');
+          case 'object-ready':
+            await session!.withObjectIdle(
+              () => session!.objects!.ready(
+                (args as List).cast<String>().toSet(),
+              ),
+            );
+          case 'object-stop':
+            await session?.withObjectIdle(() async {
+              await session?.objects?.close();
+              session?.objects = null;
+            });
           case 'account-authorizations':
             value = await session!.withCenter(() async {
               await identity!.refresh();
               final center = identity!.center;
-              final rows = <Map<String, Object>>[];
+              final rows = <NoteAppAuthorization>[];
               var page = center.accountAuthorizations(includeActivity: true);
               final accountId = page.accountId;
               final username = page.username;
@@ -642,17 +600,29 @@ Future<void> noteSyncWindowsRuntime(
                   throw StateError('账号已切换，请刷新');
                 }
                 for (final entry in page.installations) {
-                  rows.add({
-                    'deviceId': entry.deviceId,
-                    'installationId': entry.installationId,
-                    'applicationId': page.applicationId,
-                    'name': entry.name,
-                    'platform': entry.platform,
-                    'createdAt': entry.createdAt,
-                    'lastActiveAt': ?entry.lastActiveAt,
-                    'current': entry.current,
-                    'canRevoke': entry.canRevoke,
-                  });
+                  final active = entry.lastActiveAt;
+                  rows.add(
+                    NoteAppAuthorization(
+                      device: NoteSyncDevice(
+                        deviceId: entry.deviceId,
+                        installationId: entry.installationId,
+                        applicationId: page.applicationId,
+                        name:
+                            NoteSyncDevice.displayName(
+                              entry.name,
+                              entry.platform,
+                            ) ??
+                            entry.deviceId,
+                        platform: entry.platform,
+                      ),
+                      createdAt: DateTime.parse(entry.createdAt).toLocal(),
+                      lastActiveAt: active == null
+                          ? null
+                          : DateTime.tryParse(active)?.toLocal(),
+                      current: entry.current,
+                      canRevoke: entry.canRevoke,
+                    ),
+                  );
                 }
                 final next = page.nextAfter;
                 if (next == null || next.isEmpty) break;
@@ -661,18 +631,16 @@ Future<void> noteSyncWindowsRuntime(
                   includeActivity: true,
                 );
               }
-              return {'username': username, 'installations': rows};
+              return (username: username, installations: rows);
             });
-          case 'file-recipients':
+          case 'catalog':
             throw StateError('请先登录账号');
           case 'file-submit':
             _Session._fileTrace('rpc');
             if (session == null) throw StateError('请先登录账号');
-            value = await session.submitFile(
-              Map<String, dynamic>.from(args as Map),
-            );
+            value = await session.submitFile(args as NoteFileSubmission);
           case 'file-transfers':
-            value = session?.fileTransfers() ?? <Map<String, dynamic>>[];
+            value = session?.fileTransfers() ?? <NoteFileTransfer>[];
           case 'file-transfer':
             value = session?.fileTransfer(args as String);
           case 'file-cancel':
@@ -681,28 +649,23 @@ Future<void> noteSyncWindowsRuntime(
             value = null;
           case 'revoke-app-authorization':
             final active = session!;
-            final input = args as Map;
-            final peer = Map<String, dynamic>.from(input['peer'] as Map);
-            if (peer['applicationId'] != _app ||
-                peer['installationId'] == profile?.installationId) {
+            final peer = args as NoteSyncDevice;
+            if (peer.applicationId != _app ||
+                peer.installationId == profile?.installationId) {
               throw StateError('授权已变化，请刷新');
             }
             await active.withCenter(() async {
               await identity!.refresh();
               identity!.center.revokeAppAuthorization(
-                deviceId: peer['deviceId'] as String,
-                installationId: peer['installationId'] as String,
+                deviceId: peer.deviceId,
+                installationId: peer.installationId,
               );
             });
-            value = publicIdentity();
           case 'status':
-            value=publicIdentity();
+            publishIdentity(requested: true);
           case 'foreground':
             await session?.foreground(rebind: args == true);
             value = null;
-          case 'refresh':
-            final listing = await catalog();
-            value = {...publicIdentity(), 'catalog': catalogPage(listing)};
           case 'attach':
             if (identitySnapshot['registered'] != true) {
               throw StateError('请先登记本机安装');
@@ -753,29 +716,23 @@ Future<void> noteSyncWindowsRuntime(
           default:
             throw UnsupportedError('未知发送操作');
         }
-        if (!const {
-          'close',
-          'file-submit',
-          'file-transfers',
-          'file-transfer',
-        }.contains(request['op'])) {
-          emitStatus();
-        }
+        if (request['op'] != 'close') publishIdentity();
         reply.send({'id': request['id'], 'ok': true, 'value': value});
         if (request['op'] == 'close') break;
       } catch (error, stack) {
         // Enrollment input and native transport diagnostics may contain secrets.
         if (config['testPublishedIp'] != null &&
             (error is GlobalSendNativeException ||
-                error is NativeCenterException)) {
+                error is NativeCenterException ||
+                request['op'].toString().startsWith('object-'))) {
           reply.send({
             'event': 'status',
             'value': {
               'testNativeFailure': {
                 'operation': request['op'],
-                'status': error is GlobalSendNativeException
-                    ? error.status
-                    : (error as NativeCenterException).status,
+                'type': error.runtimeType.toString(),
+                if (error is GlobalSendNativeException) 'status': error.status,
+                if (error is NativeCenterException) 'status': error.status,
                 'stack': '$stack',
               },
             },
@@ -815,17 +772,10 @@ Future<void> noteSyncWindowsRuntime(
             : error is FormatException
             ? error.message
             : '发送操作未完成；原安装和任务已保留';
-        final centerUnavailable =
-            (request['op'] == 'refresh' || request['op'] == 'catalog') &&
-            error is NativeCenterException &&
-            error.httpStatus == 0;
         reply.send({
           'id': request['id'],
           'ok': false,
-          'error': centerUnavailable
-              ? '暂时无法刷新设备目录，请稍后重试'
-              : accountError ?? managementError ?? safe,
-          if (centerUnavailable) 'centerUnavailable': true,
+          'error': accountError ?? managementError ?? safe,
           if (error is NoteSyncIdentityError && identity == null)
             'identityFailure': true,
           'busy':
@@ -1141,6 +1091,7 @@ class _Session {
   final NoteSyncAndroidTransportBridge? androidTransport;
   final String root, dll, group, boundAddress;
   late NativeBatchStore store;
+  _ObjectTransport? objects;
   late final outbound = NoteSyncOutboundIndex(store);
   NoteSyncAppleTransferClient? transfers;
   final transferTargets = <String, List<NativeDispatchTarget>>{};
@@ -1149,7 +1100,7 @@ class _Session {
   bool executionPaused = false, reconcilingTransfers = false;
   final bindings = <String, _Binding>{};
   final errors = <String, String>{};
-  final fileLabels = <String, Map<String, String>>{};
+  final fileLabels = <String, NoteFileRecipient>{};
   bool closing = false;
   bool draining = false;
 
@@ -1158,7 +1109,11 @@ class _Session {
   late void Function() onIdentityRefreshed;
   RuntimeDispatcher? driver;
   Future<void>? closingFuture;
-  Future<void> management = Future.value();
+  // Management borrows one account. File admissions share its ordering,
+  // but the actual object sends must remain concurrent.
+  final _management = SerialQueue();
+  final _objectSends = <Future<void>>{};
+  int _objectFences = 0;
   Timer? retry;
 
   void beginDrain() {
@@ -1166,21 +1121,46 @@ class _Session {
     retry?.cancel();
   }
 
-  // All management, listener changes and admissions borrow this one account.
-  // An active native dispatch must return before a center or port is replaced.
-  Future<T> _serial<T>(Future<T> Function() action) {
-    final result = management.then((_) => action());
-    management = result.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
+  Future<void> sendObject(Map<String, dynamic> args) {
+    if (closing || draining || executionPaused || _objectFences != 0) {
+      return Future.error(StateError('同步连接正在更新，请重试'));
+    }
+    final transport = objects;
+    if (transport == null || transport.library != args['library']) {
+      return Future.error(StateError('同步连接已更改'));
+    }
+    final sending = transport.send(
+      args['peer'] as String,
+      args['replica'] as String,
+      args['frame'] as Uint8List,
     );
-    return result;
+    _objectSends.add(sending);
+    return sending.whenComplete(() => _objectSends.remove(sending));
+  }
+
+  Future<void> _drainObjectSends() async {
+    await Future.wait([
+      for (final sending in _objectSends)
+        sending.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+    ]);
+  }
+
+  Future<T> withObjectIdle<T>(Future<T> Function() action) {
+    // Fence synchronously, before queuing behind an earlier management call.
+    // No new worker may borrow a route that this action could retire.
+    _objectFences++;
+    return _management
+        .run(() async {
+          await _drainObjectSends();
+          return action();
+        })
+        .whenComplete(() => _objectFences--);
   }
 
   Future<T> withCenter<T>(
     FutureOr<T> Function() action, {
     bool centerOperation = true,
-  }) => _serial(() async {
+  }) => withObjectIdle(() async {
     if (closing) throw StateError('文件发送服务正在关闭');
     await _stopDispatch();
     try {
@@ -1229,40 +1209,70 @@ class _Session {
     if (id != null && report.retryAfterMs < 0) driver?.wake();
     if (report.retryAfterMs < 0 || report.peerStatus != 0) {
       unawaited(
-        _serial(() async {
-          if (!closing && !draining && !executionPaused) await updateScopes();
-        }).catchError((Object _) {
-          _retry();
-        }),
+        _management
+            .run(() async {
+              if (!closing && !draining && !executionPaused) {
+                await updateScopes();
+              }
+            })
+            .catchError((Object _) {
+              _retry();
+            }),
       );
       if (transfers != null) unawaited(reconcileTransferExecution());
     }
   }
 
-  RuntimeDispatcher _dispatcher() => driver ??= RuntimeDispatcher(
-    store: store,
-    general: () => _pump(null),
-    file: _pump,
-    onReport: _settled,
-    onError: (_, _) => _retry(),
-  );
-  Future<NativeDispatchReport> _pump(String? id) {
+  RuntimeDispatcher _dispatcher() {
+    final current = driver;
+    if (current != null) return current;
+    final restored = driver = RuntimeDispatcher(
+      store: store,
+      general: () => _pump(null),
+      file: _pump,
+      onReport: _settled,
+      onError: (_, _) => _retry(),
+    );
+    // A refresh or foreground rebind closes the SDK's in-memory file lane.
+    // Restore its original requests after attachment scopes are ready instead
+    // of leaving recovered screenshots solely to the general scheduler.
+    for (final batch in outbound.pending) {
+      if (batch.batchId.startsWith('note-export_') &&
+          outbound.plan(batch.batchId)?.service == 'fileTransfer') {
+        restored.fileReady(batch.batchId);
+      }
+    }
+    return restored;
+  }
+
+  Future<NativeDispatchReport> _pump(String? id) async {
     final work = store.createDispatchWork(center: identity.center);
     final bridge = androidTransport;
+    if (id != null) _fileTrace('pump-start');
+    final NativeDispatchReport report;
     if (bridge != null) {
-      return id == null
+      report = await (id == null
           ? bridge.pump(work, group, sourcePort)
-          : bridge.pumpFile(work, group, sourcePort, id);
+          : bridge.pumpFile(work, group, sourcePort, id));
+    } else {
+      report = await _dispatchWorker(
+        dll,
+        work,
+        sourcePort,
+        group,
+        profile.installationId,
+        id == null ? _ioTimeout : _firstFileConnectMs,
+        id,
+      );
     }
-    return _dispatchWorker(
-      dll,
-      work,
-      sourcePort,
-      group,
-      profile.installationId,
-      id == null ? _ioTimeout : _firstFileConnectMs,
-      id,
-    );
+    if (id != null) {
+      _fileTrace(
+        'pump-end attempted=${report.attempted} '
+        'transport=${report.transportStatus} peer=${report.peerStatus} '
+        'retryMs=${report.retryAfterMs}',
+      );
+    }
+    return report;
   }
 
   bool denied(NativeLinkEndpoint peer) {
@@ -1360,8 +1370,9 @@ class _Session {
     await updateScopes();
   }
 
-  Future<void> foreground({bool rebind = false}) => _serial(() async {
+  Future<void> foreground({bool rebind = false}) => _management.run(() async {
     if (closing || draining || executionPaused) return;
+    if (rebind) objects?.needsRebind = true;
     await _stopDispatch();
     if (rebind || bindings.values.any((b) => b.failed)) await _closeSources();
     if (outbound.pending.isEmpty) return;
@@ -1404,7 +1415,7 @@ class _Session {
     executionPaused = true;
     transferProgressTimer?.cancel();
     transferProgressTimer = null;
-    return _serial(() async {
+    return _management.run(() async {
       await _stopDispatch();
       await _closeSources();
     });
@@ -1532,9 +1543,9 @@ class _Session {
     }
   }
 
-  List<Map<String, dynamic>> fileTransfers() =>
+  List<NoteFileTransfer> fileTransfers() =>
       noteFileTransferSnapshots(store, labels: fileLabels, index: outbound);
-  Map<String, dynamic>? fileTransfer(String id) {
+  NoteFileTransfer? fileTransfer(String id) {
     if (!id.startsWith('note-export_')) return null;
     // Only a definite native NO_CONTENT permits the UI to retry an uncertain
     // admission. Recovery errors stay errors; they never authorize a new send.
@@ -1542,16 +1553,14 @@ class _Session {
     return noteFileTransferSnapshot(store, id, labels: fileLabels);
   }
 
-  Future<Map<String, dynamic>> submitFile(Map<String, dynamic> args) =>
-      _serial(() => _admitFile(args));
-  Future<Map<String, dynamic>> _admitFile(Map<String, dynamic> args) async {
+  Future<NoteFileTransfer> submitFile(NoteFileSubmission args) =>
+      _management.run(() => _admitFile(args));
+  Future<NoteFileTransfer> _admitFile(NoteFileSubmission args) async {
     if (executionPaused || closing || draining) throw StateError('发送等待前台执行机会');
     if (!core.supportsFileTransfer) throw UnsupportedError('当前SDK尚无普通文件接口');
-    final recipient = NoteFileRecipient.fromJson(
-      Map<String, dynamic>.from(args['recipient'] as Map),
-    );
-    fileLabels[recipient.key] = recipient.toJson();
-    final requestId = args['requestId'] as String;
+    final recipient = args.recipient;
+    final requestId = args.requestId;
+    fileLabels[recipient.key] = recipient;
     _fileTrace('admit');
     final target = NativeDispatchTarget(
       deviceId: recipient.deviceId,
@@ -1567,9 +1576,9 @@ class _Session {
           stagingDirectory: Directory('$root/export-staging'),
         ).submit(
           requestId: requestId,
-          bytes: args['bytes'] as Uint8List,
-          filename: args['filename'] as String,
-          mimeType: args['mimeType'] as String,
+          bytes: args.bytes,
+          filename: args.filename,
+          mimeType: args.mimeType,
           plan: NativeDispatchPlan(
             instanceId: profile.instanceId,
             groupId: group,
@@ -1582,17 +1591,17 @@ class _Session {
       await _offerFile(requestId);
       return noteFileTransferSnapshot(store, requestId, labels: fileLabels)!;
     }
-    return {
-      'requestId': requestId,
-      'recipient': recipient.toJson(),
-      'fileCount': 1,
-      'stage': 'recovery',
-    };
+    return NoteFileTransfer(
+      requestId: requestId,
+      recipient: recipient,
+      stage: NoteFileDeliveryStage.recovery,
+    );
   }
 
   Future<void> _offerFile(String requestId) async {
     try {
       await _prepareSources();
+      _fileTrace('sources-ready');
       if (bindings.isEmpty) {
         _retry();
         return;
@@ -1629,7 +1638,10 @@ class _Session {
     transferProgressTimer?.cancel();
     transferProgressTimer = null;
     await transferProgress;
-    await management;
+    await _management.settled;
+    await _drainObjectSends();
+    await objects?.close();
+    objects = null;
     await _stopDispatch();
     await _closeSources();
     await transfers?.finishAfterDrain();
@@ -1677,6 +1689,7 @@ class _Binding {
   _AttachmentExecutor? worker;
   int? androidId;
   NoteAndroidAttachments? android;
+  Map<String, List<_AllowedAttachment>>? _scopes;
   bool get failed => android?.failed ?? worker?.failed ?? true;
   Future<void> open() async {
     final bridge = owner.androidTransport;
@@ -1723,6 +1736,20 @@ class _Binding {
   }
 
   Future<void> updateScopes(Map<String, List<_AllowedAttachment>> map) async {
+    final previous = _scopes;
+    if (previous != null &&
+        previous.length == map.length &&
+        map.entries.every((entry) {
+          final targets = previous[entry.key];
+          return targets != null &&
+              targets.length == entry.value.length &&
+              Iterable<int>.generate(targets.length)
+                  .every((i) => targets[i] == entry.value[i]);
+        })) {
+      // Repeated NEED_ATTACHMENTS reports do not change the grant. Do not
+      // queue an acknowledgement behind the very download being served.
+      return;
+    }
     if (android case final sources?) {
       await sources.update([
         for (final entry in map.entries)
@@ -1735,10 +1762,12 @@ class _Binding {
               'spaceId': target.space,
             },
       ]);
+      _scopes = map;
       return;
     }
 
     await worker!.send(map);
+    _scopes = map;
   }
 
   Future<void> close() async {

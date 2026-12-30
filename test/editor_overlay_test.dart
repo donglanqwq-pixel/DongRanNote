@@ -1,9 +1,7 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -23,24 +21,12 @@ void main() {
     required Brightness brightness,
     GlobalKey? capture,
   }) async {
-    tester.view.physicalSize = Size(width, 844);
-    tester.view.devicePixelRatio = 1;
-    tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-    addTearDown(tester.view.reset);
-    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    await tester.runAsync(() async {
-      for (final font in {
-        'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-        'packages/lucide_icons_flutter/Lucide':
-            'packages/lucide_icons_flutter/assets/lucide.ttf',
-      }.entries) {
-        await (FontLoader(
-          font.key,
-        )..addFont(loadFontFixture(font.value))).load();
-      }
-    });
+    tester.useView(
+      Size(width, 844),
+      safeArea: const FakeViewPadding(top: 44, bottom: 34),
+      textScale: 1.6,
+    );
+    await tester.runAsync(loadTestFonts);
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.saveSettings({'toolbarDock': dock, 'theme': brightness.name});
     final empty = await repo.createNotebook('工具区避让');
@@ -81,17 +67,11 @@ void main() {
     String directory = 'editor-overlays',
     double pixelRatio = 1,
   }) => tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage(pixelRatio: pixelRatio);
-    try {
-      final data = await image.toByteData(format: ui.ImageByteFormat.png);
-      final file = File('artifacts/reports/verification/$directory/$name.png');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(data!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/$directory/$name.png',
+      pixelRatio: pixelRatio,
+    );
   });
 
   for (final width in [390.0, 1100.0]) {

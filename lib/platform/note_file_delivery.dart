@@ -23,13 +23,6 @@ class NoteFileRecipient {
   String get applicationName => applicationId == noteGlobalSendApplicationId
       ? 'GlobalSend'
       : applicationId;
-  Map<String, String> toJson() => {
-    'deviceId': deviceId,
-    'name': name,
-    'platform': platform,
-    'applicationId': applicationId,
-    'installationId': installationId,
-  };
 }
 
 enum NoteFileDeliveryStage {
@@ -48,15 +41,6 @@ class NoteFileTransfer {
     required this.stage,
     this.fileCount = 1,
   });
-  factory NoteFileTransfer.fromJson(Map<String, dynamic> value) =>
-      NoteFileTransfer(
-        requestId: value['requestId'] as String,
-        recipient: NoteFileRecipient.fromJson(
-          Map<String, dynamic>.from(value['recipient'] as Map),
-        ),
-        stage: NoteFileDeliveryStage.values.byName(value['stage'] as String),
-        fileCount: value['fileCount'] as int? ?? 1,
-      );
   final String requestId;
   final NoteFileRecipient recipient;
   final NoteFileDeliveryStage stage;

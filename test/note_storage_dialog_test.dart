@@ -1,11 +1,8 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/platform/note_storage.dart';
@@ -14,8 +11,10 @@ import 'package:lightweight_notes/platform/storage_io.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_dialog_route.dart';
 import 'package:lightweight_notes/ui/note_storage_dialog.dart';
-import 'package:lightweight_notes/ui/settings_base.dart';
+import 'package:lightweight_notes/ui/settings_screen.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 const _gib = 1024 * 1024 * 1024;
@@ -32,23 +31,12 @@ const _report = 'artifacts/reports/verification/dev81/storage/ui-dev';
 Future<void> _shot(WidgetTester tester, GlobalKey boundary, String name) async {
   expect(tester.takeException(), isNull);
   await tester.runAsync(() async {
-    final rendered =
-        await (boundary.currentContext!.findRenderObject()
-                as RenderRepaintBoundary)
-            .toImage();
-    final pixels = (await rendered.toByteData(
-      format: ui.ImageByteFormat.rawRgba,
-    ))!;
-    final decoded = image.Image.fromBytes(
-      width: rendered.width,
-      height: rendered.height,
-      bytes: pixels.buffer,
-      numChannels: 4,
+    await saveTestFrame(
+      boundary,
+      '$_report/$name.jpg',
+      jpegQuality: 82,
+      rawRgba: true,
     );
-    final file = File('$_report/$name.jpg');
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(image.encodeJpg(decoded, quality: 82));
-    rendered.dispose();
   });
 }
 
@@ -91,10 +79,7 @@ void main() {
             ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
           .load();
     }
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([FixtureFont.lucide]);
   });
 
   for (final brightness in Brightness.values) {
@@ -179,12 +164,11 @@ void main() {
       testWidgets('large storage $width ${brightness.name} 1.6x', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 28, bottom: 20);
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          Size(width, 844),
+          padding: const FakeViewPadding(top: 28, bottom: 20),
+          textScale: 1.6,
+        );
         var reads = 0;
         var cleans = 0;
         final boundary = GlobalKey();

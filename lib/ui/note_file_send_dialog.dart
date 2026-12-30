@@ -8,6 +8,7 @@ import '../platform/note_sync_controller.dart';
 import 'common.dart' show confirmAction;
 import 'file_delivery_actions.dart' show PreparedNoteFile;
 import 'menu_motion.dart';
+import 'note_device_presentation.dart';
 import 'note_dialog.dart';
 import 'note_menu.dart' show NoteGlassSurface;
 
@@ -28,32 +29,43 @@ class NoteFileSendDialog extends StatefulWidget {
     required this.prepare,
     required this.sourceIsActive,
     this.closeOnSubmitted = false,
+    this.prepareOnSelection = false,
   });
   final NoteFileDeliveryController controller;
   final Future<PreparedNoteFile?> Function() prepare;
   final bool Function() sourceIsActive;
   final bool closeOnSubmitted;
+  final bool prepareOnSelection;
   @override
   State<NoteFileSendDialog> createState() => _NoteFileSendDialogState();
+}
+
+/// Only an explicit absence from the local journal permits resubmission.
+enum _Admission { submitting, unknown, absent, confirmed }
+
+class _FileAttempt {
+  _FileAttempt(this.recipient, PreparedNoteFile prepared)
+    : filename = prepared.filename,
+      file = prepared;
+  final String id = newId('note-export');
+  final NoteFileRecipient recipient;
+  final String filename;
+  PreparedNoteFile? file;
+  _Admission state = _Admission.submitting;
 }
 
 class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
   List<NoteFileRecipient> _recipients = [];
   List<NoteFileTransfer> _transfers = [];
-  NoteFileRecipient? _selected, _attemptRecipient;
-  PreparedNoteFile? _file;
-  String? _requestId, _error, _recipientError, _historyError;
-  bool _busy = false,
-      _loadingHistory = false,
-      _retryAllowed = false,
-      _polling = false;
-  bool _refreshing = false;
-  bool _historyExpanded = false;
-  bool _admissionUncertain = false;
-  bool _submissionPending = false;
-  int _historyGeneration = 0, _historyMutation = 0;
-  int _observationGeneration = 0;
-  Timer? _timer, _submissionTimer;
+  NoteFileRecipient? _selected;
+  _FileAttempt? _attempt;
+  String? get _requestId => _attempt?.id;
+  bool get _retryAllowed => _attempt?.state == _Admission.absent;
+  Future<PreparedNoteFile?>? _preparing;
+  String? _error, _recipientError, _historyError;
+  bool _busy = false, _refreshing = false, _historyExpanded = false;
+  Object? _historyRead;
+  Timer? _observation, _submissionTimer;
   static const _readTimeout = Duration(seconds: 10);
   static const _submissionWait = Duration(seconds: 15);
   bool get _active =>
@@ -66,23 +78,29 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     final controller = widget.controller;
     if (controller is NoteSyncController &&
         controller.cachedFileRecipients.isNotEmpty) {
-      _recipients = _sortRecipients(controller.cachedFileRecipients);
+      _recipients = orderedFileRecipients(controller.cachedFileRecipients);
       _loadHistory();
     } else {
       _load();
     }
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _observation?.cancel();
     _submissionTimer?.cancel();
     super.dispose();
   }
 
   void _put(NoteFileTransfer transfer) {
-    _historyMutation++;
+    _historyRead = null;
+    if (transfer.requestId == _requestId &&
+        transfer.stage != NoteFileDeliveryStage.recovery) {
+      // The SDK now owns the original bytes, including network retries.
+      _attempt!
+        ..state = _Admission.confirmed
+        ..file = null;
+    }
     final index = _transfers.indexWhere(
       (e) => e.requestId == transfer.requestId,
     );
@@ -105,49 +123,28 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     return true;
   }
 
-  List<NoteFileRecipient> _sortRecipients(List<NoteFileRecipient> values) =>
-      [...values]..sort((a, b) {
-        final deviceName = a.name.compareTo(b.name);
-        if (deviceName != 0) return deviceName;
-        final deviceId = a.deviceId.compareTo(b.deviceId);
-        if (deviceId != 0) return deviceId;
-        final priority =
-            (a.applicationId == noteGlobalSendApplicationId ? 0 : 1).compareTo(
-              b.applicationId == noteGlobalSendApplicationId ? 0 : 1,
-            );
-        if (priority != 0) return priority;
-        final application = a.applicationId.compareTo(b.applicationId);
-        return application != 0
-            ? application
-            : a.installationId.compareTo(b.installationId);
-      });
-
   Future<void> _loadHistory() async {
-    if (_submissionPending || _admissionUncertain) return;
-    final generation = ++_historyGeneration;
-    final mutation = _historyMutation;
+    if (_attempt != null && _attempt!.state != _Admission.confirmed) return;
+    final read = Object();
     setState(() {
-      _loadingHistory = true;
+      _historyRead = read;
       _historyError = null;
     });
     try {
       final transfers = await widget.controller.fileTransfers().timeout(
         _readTimeout,
       );
-      if (!mounted || generation != _historyGeneration) return;
-      // A snapshot started before a send, cancellation or status update is stale.
-      if (mutation == _historyMutation) setState(() => _transfers = transfers);
-    } on TimeoutException {
-      if (mounted && generation == _historyGeneration) {
-        setState(() => _historyError = '读取发送记录超时，请刷新重试');
-      }
-    } catch (e) {
-      if (mounted && generation == _historyGeneration) {
-        setState(() => _historyError = '读取发送记录失败：$e');
-      }
+      if (!mounted || _historyRead != read) return;
+      _transfers = transfers;
+    } catch (error) {
+      if (!mounted || _historyRead != read) return;
+      _historyError = error is TimeoutException
+          ? '读取发送记录超时，请刷新重试'
+          : '读取发送记录失败：$error';
     } finally {
-      if (mounted && generation == _historyGeneration) {
-        setState(() => _loadingHistory = false);
+      if (mounted && _historyRead == read) {
+        setState(() => _historyRead = null);
+        _watchPending();
       }
     }
   }
@@ -160,7 +157,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     });
     unawaited(_loadHistory());
     try {
-      final recipients = _sortRecipients(
+      final recipients = orderedFileRecipients(
         await widget.controller.fileRecipients().timeout(_readTimeout),
       );
       if (!mounted) return;
@@ -180,129 +177,152 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     }
   }
 
-  Future<void> _poll() async {
-    if (_busy || _submissionPending || _polling || !_active) return;
-    _polling = true;
-    final generation = _observationGeneration;
-    try {
-      final ids = {
-        for (final t in _transfers)
-          if (t.canCancel || t.stage == NoteFileDeliveryStage.recovery)
-            t.requestId,
-        ?_requestId,
-      };
-      for (final id in ids) {
-        final current = await widget.controller.fileTransfer(id);
-        if (!mounted || generation != _observationGeneration) return;
-        setState(() {
-          if (current != null) {
-            _put(current);
-            if (id == _requestId &&
-                current.stage != NoteFileDeliveryStage.recovery) {
-              _admissionUncertain = false;
-            }
-          }
-          if (id == _requestId) {
-            _retryAllowed =
-                current == null && _file != null && _admissionUncertain;
-            if (_retryAllowed) {
-              _transfers = _transfers.where((e) => e.requestId != id).toList();
-            }
-          }
-        });
-        if (current != null && _finishSubmission(current)) return;
+  Iterable<String> get _pendingIds sync* {
+    final attempt = _attempt;
+    if (attempt != null && attempt.state == _Admission.unknown) {
+      yield attempt.id;
+    }
+    for (final transfer in _transfers) {
+      if (transfer.canCancel ||
+          transfer.stage == NoteFileDeliveryStage.recovery) {
+        yield transfer.requestId;
       }
-    } catch (_) {
-      // A failed observation cannot establish that an unknown commit failed.
-      if (mounted) setState(() => _retryAllowed = false);
+    }
+  }
+
+  // A one-shot timer also identifies the outstanding read. Cancelling a send
+  // retires that read; no periodic timer survives a terminal receipt.
+  void _watchPending() {
+    if (!mounted ||
+        _busy ||
+        _observation != null ||
+        _attempt?.state == _Admission.submitting ||
+        _pendingIds.isEmpty) {
+      return;
+    }
+    _observation = Timer(const Duration(seconds: 1), () => _poll());
+  }
+
+  Future<void> _poll() async {
+    final watch = _observation;
+    try {
+      if (!_active) return;
+      for (final id in _pendingIds.toSet()) {
+        NoteFileTransfer? current;
+        try {
+          current = await widget.controller.fileTransfer(id);
+        } catch (_) {
+          // A failed observation says nothing about this or other requests.
+          if (!mounted || watch != _observation) return;
+          continue;
+        }
+        if (!mounted || watch != _observation) return;
+        if (_observe(id, current)) return;
+      }
     } finally {
-      _polling = false;
+      if (watch == _observation) {
+        _observation = null;
+        _watchPending();
+      }
+    }
+  }
+
+  bool _observe(String id, NoteFileTransfer? current) {
+    if (current == null) {
+      if (_requestId == id && _attempt?.state == _Admission.unknown) {
+        setState(() {
+          _attempt!.state = _Admission.absent;
+          _transfers = _transfers.where((e) => e.requestId != id).toList();
+        });
+      }
+      return false;
+    }
+    final previous = _transfers
+        .where((task) => task.requestId == id)
+        .firstOrNull;
+    if (previous?.stage != current.stage ||
+        previous?.fileCount != current.fileCount) {
+      setState(() => _put(current));
+    }
+    return _finishSubmission(current);
+  }
+
+  void _beginAction() {
+    _observation?.cancel();
+    _observation = null;
+    setState(() {
+      _historyRead = null;
+      _busy = true;
+      _error = null;
+    });
+  }
+
+  void _endAction() {
+    if (!mounted) return;
+    setState(() => _busy = false);
+    _watchPending();
+  }
+
+  void _select(NoteFileRecipient recipient) {
+    setState(() => _selected = recipient);
+    // Only immutable captures opt in. No request or transfer exists until
+    // Send; changing the target reuses the same pixels.
+    if (widget.prepareOnSelection && _preparing == null && _attempt == null) {
+      _preparing = Future.sync(widget.prepare);
+      _preparing!.ignore(); // A cancelled dialog has no waiter for errors.
     }
   }
 
   Future<void> _send() async {
+    final recipient = _selected;
     if (_busy ||
         !_active ||
-        _selected == null ||
-        (_requestId != null && !_retryAllowed)) {
+        recipient == null ||
+        (_attempt != null && !_retryAllowed)) {
       return;
     }
-    setState(() {
-      _busy = true;
-      _error = null;
-      _historyError = null;
-      _loadingHistory = false;
-      // Retire history reads without cancelling or altering SDK submission.
-      _historyGeneration++;
-    });
-    _observationGeneration++;
-    _historyMutation++;
+    _beginAction();
+    _historyError = null;
     try {
-      _attemptRecipient ??= _selected;
-      _requestId ??= newId('note-export');
-      if (!_active) return;
-      _file ??= await widget.prepare();
-      if (!_active || _file == null) {
-        if (_file == null) {
-          _requestId = null;
-          _attemptRecipient = null;
-        }
-        return;
+      var attempt = _attempt;
+      if (attempt == null) {
+        final preparing = _preparing;
+        _preparing = null;
+        final file = await (preparing ?? widget.prepare());
+        if (!_active || file == null) return;
+        _attempt = attempt = _FileAttempt(recipient, file);
       }
-      _retryAllowed = false;
-      _admissionUncertain = false;
-      final file = _file!;
-      _submissionPending = true;
+      attempt.state = _Admission.submitting;
       _submissionTimer = Timer(_submissionWait, () {
-        if (!mounted) return;
-        // This only releases the panel, never the original admission request.
-        setState(() => _busy = false);
+        // Only release the panel. The original request is still running.
+        if (mounted) setState(() => _busy = false);
       });
+      final file = attempt.file!;
       final result = await widget.controller.sendFile(
-        requestId: _requestId!,
-        recipient: _attemptRecipient!,
+        requestId: attempt.id,
+        recipient: attempt.recipient,
         bytes: file.bytes,
         filename: file.filename,
         mimeType: file.mimeType,
       );
-      if (mounted) {
-        setState(() {
-          _put(result);
-          _admissionUncertain = result.stage == NoteFileDeliveryStage.recovery;
-        });
-        _finishSubmission(result);
-      }
-    } catch (e) {
-      if (mounted) setState(() => _error = '发送失败：$e');
-      if (_file == null) {
-        _requestId = null;
-        _attemptRecipient = null;
-        return;
-      }
-      _admissionUncertain = true;
-      // Only a successful local lookup with no original record permits retry.
+      if (!mounted) return;
+      attempt.state = _Admission.unknown;
+      _observe(attempt.id, result);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = '发送失败：$error');
+      final attempt = _attempt;
+      if (attempt == null) return;
+      attempt.state = _Admission.unknown;
       try {
-        final current = _requestId == null
-            ? null
-            : await widget.controller.fileTransfer(_requestId!);
-        if (mounted) {
-          setState(() {
-            if (current != null) {
-              _put(current);
-              if (current.stage != NoteFileDeliveryStage.recovery) {
-                _admissionUncertain = false;
-              }
-            }
-            _retryAllowed = current == null;
-          });
-        }
+        final current = await widget.controller.fileTransfer(attempt.id);
+        if (mounted) _observe(attempt.id, current);
       } catch (_) {
-        /* Keep the original request pending reconciliation. */
+        // Keep the same request, recipient and bytes until its status is known.
       }
     } finally {
       _submissionTimer?.cancel();
-      _submissionPending = false;
-      if (mounted) setState(() => _busy = false);
+      _endAction();
     }
   }
 
@@ -312,7 +332,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
       context,
       '取消发送？',
       '${_transferTitle(transfer)}\n'
-          '${_platform(transfer.recipient.platform)} · ${transfer.recipient.name} · ${transfer.recipient.applicationName}',
+          '${notePlatformName(transfer.recipient.platform)} · ${transfer.recipient.name} · ${transfer.recipient.applicationName}',
       action: '停止发送',
       destructive: true,
     );
@@ -324,12 +344,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
         )) {
       return;
     }
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    _observationGeneration++;
-    _historyMutation++;
+    _beginAction();
     try {
       await widget.controller.cancelFileTransfer(transfer.requestId);
       final current = await widget.controller.fileTransfer(transfer.requestId);
@@ -337,7 +352,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     } catch (e) {
       if (mounted) setState(() => _error = '取消失败：$e');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _endAction();
     }
   }
 
@@ -368,19 +383,6 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
       ),
     ),
   );
-  IconData _platformIcon(String platform) => switch (platform.toLowerCase()) {
-    'android' || 'ios' => LucideIcons.smartphone,
-    'ipados' => LucideIcons.tablet,
-    _ => LucideIcons.monitor,
-  };
-  String _platform(String value) => switch (value.toLowerCase()) {
-    'windows' => 'Windows',
-    'android' => 'Android',
-    'ios' => 'iOS',
-    'ipados' => 'iPadOS',
-    'macos' || 'mac' => 'macOS',
-    _ => value,
-  };
   String _transferTitle(NoteFileTransfer transfer) {
     final match = RegExp(r'^note-export_([0-9a-z]+)_[0-9a-z]+$')
         .firstMatch(transfer.requestId);
@@ -415,12 +417,12 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  transfer.requestId == _requestId && _file != null
-                      ? _file!.filename
+                  transfer.requestId == _requestId
+                      ? _attempt!.filename
                       : _transferTitle(transfer),
                 ),
                 Text(
-                  '${_platform(transfer.recipient.platform)} · ${transfer.recipient.name} · ${transfer.recipient.applicationName}',
+                  '${notePlatformName(transfer.recipient.platform)} · ${transfer.recipient.name} · ${transfer.recipient.applicationName}',
                 ),
                 NoteContentTransition(
                   layoutBuilder: (current, previous) => Stack(
@@ -527,13 +529,13 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
                             ),
                             onPressed: _busy || hasAttempt
                                 ? null
-                                : () => setState(() => _selected = recipient),
+                                : () => _select(recipient),
                             child: Row(
                               children: [
                                 Icon(
                                   _selected?.key == recipient.key
                                       ? LucideIcons.circleCheck
-                                      : _platformIcon(recipient.platform),
+                                      : noteDeviceIcon(recipient.platform),
                                   size: 20,
                                 ),
                                 const SizedBox(width: 12),
@@ -550,7 +552,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
                                         ),
                                       ),
                                       Text(
-                                        '${_platform(recipient.platform)} · ${recipient.applicationName}',
+                                        '${notePlatformName(recipient.platform)} · ${recipient.applicationName}',
                                         style: const TextStyle(fontSize: 16),
                                       ),
                                       if (_recipients
@@ -598,7 +600,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
                           Expanded(
                             child: Align(
                               alignment: Alignment.centerLeft,
-                              child: _loadingHistory
+                              child: _historyRead != null
                                   ? const SizedBox(
                                       key: ValueKey('file-history-loading'),
                                       width: 16,
@@ -639,7 +641,9 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
                         ? null
                         : IconButton(
                             tooltip: '重试读取发送记录',
-                            onPressed: _loadingHistory ? null : _loadHistory,
+                            onPressed: _historyRead != null
+                                ? null
+                                : _loadHistory,
                             icon: const Icon(LucideIcons.refreshCw, size: 20),
                           ),
                   ),

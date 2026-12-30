@@ -1,7 +1,5 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,21 +9,18 @@ import 'package:lightweight_notes/data/note_search.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader(
-      'sans-serif',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          loadFontFixture('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts([
+      FixtureFont.sans,
+      FixtureFont.genericSans,
+      FixtureFont.lucide,
+    ]);
   });
   for (final variant in [
     (const Size(1180, 900), false, 1.0),
@@ -38,17 +33,16 @@ void main() {
     testWidgets('system OCR search results and paper navigation $tag', (
       tester,
     ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(
-        top: 24,
-        bottom: 20,
-        left: 8,
-        right: 8,
+      tester.useView(
+        size,
+        padding: const FakeViewPadding(
+          top: 24,
+          bottom: 20,
+          left: 8,
+          right: 8,
+        ),
+        textScale: variant.$3,
       );
-      tester.platformDispatcher.textScaleFactorTestValue = variant.$3;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       var recognitions = 0;
       const channel = MethodChannel('lightweight_notes/ocr');
       final messenger =
@@ -131,19 +125,10 @@ void main() {
         await tester.pump();
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final frame =
-              await (root.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final png = (await frame.toByteData(format: ui.ImageByteFormat.png))!
-              .buffer
-              .asUint8List();
-          final file = File(
+          await saveTestFrame(
+            root,
             'artifacts/reports/verification/system-ocr-search/$tag-$stage.png',
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(png);
-          frame.dispose();
         });
       }
 

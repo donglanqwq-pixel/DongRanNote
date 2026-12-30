@@ -1,13 +1,12 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
@@ -18,27 +17,16 @@ void main() {
     testWidgets('real editor panel enter exit envelopes width=$width', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(width, 844);
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-      tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-      tester.platformDispatcher.textScaleFactorTestValue = width < 720
-          ? 1.6
-          : 1;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-      await tester.runAsync(() async {
-        for (final font in {
-          'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-          'packages/lucide_icons_flutter/Lucide':
-              'packages/lucide_icons_flutter/assets/lucide.ttf',
-          'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-        }.entries) {
-          await (FontLoader(
-            font.key,
-          )..addFont(loadFontFixture(font.value))).load();
-        }
-      });
+      tester.useView(
+        Size(width, 844),
+        safeArea: const FakeViewPadding(top: 44, bottom: 34),
+        textScale: width < 720
+            ? 1.6
+            : 1,
+      );
+      await tester.runAsync(
+        () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+      );
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': width < 720 ? 'dark' : 'light'});
       await repo.createNotebook('面板动效');
@@ -121,27 +109,11 @@ void main() {
           });
           if ([0, 4, 9, 17].contains(frame)) {
             await tester.runAsync(() async {
-              final image =
-                  await (boundary.currentContext!.findRenderObject()!
-                          as RenderRepaintBoundary)
-                      .toImage();
-              try {
-                final bytes = await image.toByteData(
-                  format: ui.ImageByteFormat.png,
-                );
-                final file = File(
-                  'artifacts/reports/verification/ui-current-revision/motion/${width.toInt()}-$stage-${(frame + 1) * 16}.jpg',
-                );
-                await file.parent.create(recursive: true);
-                await file.writeAsBytes(
-                  img.encodeJpg(
-                    img.decodePng(bytes!.buffer.asUint8List())!,
-                    quality: 86,
-                  ),
-                );
-              } finally {
-                image.dispose();
-              }
+              await saveTestFrame(
+                boundary,
+                'artifacts/reports/verification/ui-current-revision/motion/${width.toInt()}-$stage-${(frame + 1) * 16}.jpg',
+                jpegQuality: 86,
+              );
             });
           }
         }

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../core/models.dart' show newId;
 import 'native_sync_sdk.dart';
+import 'note_file_delivery.dart';
 import 'note_sync_outbound_index.dart';
 
 /// Local file custody only. Both services use the original provider store and
@@ -95,11 +96,11 @@ class NoteFileOutbox {
 
 /// Project only the authenticated original target and durable SDK progress.
 /// saved:v1 is the ordinary receiver's opaque byte proof, not a JSON payload.
-Map<String, dynamic>? noteFileTransferSnapshot(
+NoteFileTransfer? noteFileTransferSnapshot(
   NativeBatchStore store,
   String requestId, {
   int fileCount = 1,
-  Map<String, Map<String, String>> labels = const {},
+  Map<String, NoteFileRecipient> labels = const {},
 }) {
   final plan = store.dispatchPlan(requestId);
   if (plan == null || plan.service != 'fileTransfer' || plan.targets.isEmpty) {
@@ -108,36 +109,46 @@ Map<String, dynamic>? noteFileTransferSnapshot(
   final target = plan.targets.single;
   final progress = store.progress(requestId, target.deviceId);
   if (progress == null) return null;
-  final receipt = store.applicationReceipt(requestId, target.deviceId);
-  final stage = progress.stage == NativeBatchStage.applied
-      ? (receipt != null &&
-                utf8.decode(receipt, allowMalformed: true) == 'saved:v1'
-            ? 'saved'
-            : 'applied')
-      : progress.cancelled
-      ? 'cancelled'
-      : progress.stage.name;
+  // Only the terminal SDK stage has an application receipt.
+  final stage = switch (progress.stage) {
+    NativeBatchStage.applied => _appliedStage(
+      store.applicationReceipt(requestId, target.deviceId),
+    ),
+    _ when progress.cancelled => NoteFileDeliveryStage.cancelled,
+    NativeBatchStage.queued => NoteFileDeliveryStage.queued,
+    NativeBatchStage.received => NoteFileDeliveryStage.received,
+  };
   final key =
       '${target.deviceId}/${target.applicationId}/${target.installationId}';
-  return {
-    'requestId': requestId,
-    'fileCount': fileCount,
-    'stage': stage,
-    'recipient': {
-      ...?labels[key],
-      'deviceId': target.deviceId,
-      'applicationId': target.applicationId,
-      'installationId': target.installationId,
-    },
-  };
+  return NoteFileTransfer(
+    requestId: requestId,
+    fileCount: fileCount,
+    stage: stage,
+    recipient:
+        labels[key] ??
+        NoteFileRecipient(
+          deviceId: target.deviceId,
+          name: target.deviceId,
+          platform: '',
+          applicationId: target.applicationId,
+          installationId: target.installationId,
+        ),
+  );
 }
 
-List<Map<String, dynamic>> noteFileTransferSnapshots(
+NoteFileDeliveryStage _appliedStage(Uint8List? receipt) {
+  final saved =
+      receipt != null &&
+      utf8.decode(receipt, allowMalformed: true) == 'saved:v1';
+  return saved ? NoteFileDeliveryStage.saved : NoteFileDeliveryStage.applied;
+}
+
+List<NoteFileTransfer> noteFileTransferSnapshots(
   NativeBatchStore store, {
-  Map<String, Map<String, String>> labels = const {},
+  Map<String, NoteFileRecipient> labels = const {},
   NoteSyncOutboundIndex? index,
 }) {
-  final active = <Map<String, dynamic>>[], completed = <Map<String, dynamic>>[];
+  final active = <NoteFileTransfer>[], completed = <NoteFileTransfer>[];
   for (final original in (index ?? NoteSyncOutboundIndex(store)).all.reversed) {
     if (!original.batchId.startsWith('note-export_')) continue;
     // Recovery metadata can rule out old terminal rows, but cannot prove a
@@ -157,7 +168,7 @@ List<Map<String, dynamic>> noteFileTransferSnapshots(
       labels: labels,
     );
     if (value == null) continue;
-    if (value['stage'] == 'queued' || value['stage'] == 'received') {
+    if (value.canCancel) {
       active.add(value);
     } else if (completed.length < 20) {
       completed.add(value);

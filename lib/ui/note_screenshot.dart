@@ -1,7 +1,10 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:flutter/rendering.dart';
+import 'package:image/image.dart' as img;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -143,12 +146,51 @@ Future<PreparedNoteFile> prepareScreenshot(ui.Image source, Rect crop) async {
 Future<PreparedNoteFile> _encodeScreenshot(ui.Image image) async {
   final data = await image.toByteData(format: ui.ImageByteFormat.png);
   if (data == null) throw StateError('无法生成截图');
+  var bytes = Uint8List.sublistView(data);
+  // Flat ink often compresses better without PNG prediction. Only try a
+  // second encoding near the SDK's short-file threshold, off the UI isolate.
+  const fastBytes = 1024 * 1024; // SDK direct-file quick follow-up, inclusive.
+  if (!kIsWeb &&
+      bytes.length > fastBytes &&
+      bytes.length <= fastBytes * 3 &&
+      image.width * image.height <= 2 * 1024 * 1024 &&
+      image.colorSpace == ui.ColorSpace.sRGB) {
+    try {
+      final raw = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (raw != null) {
+        final compact = await compute(_inkPng, (
+          image.width,
+          image.height,
+          raw,
+        ));
+        if (compact != null && compact.length < bytes.length) bytes = compact;
+      }
+    } on Exception {
+      // The original PNG is already valid, including when readback fails.
+    }
+  }
   final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
   return PreparedNoteFile(
-    bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    bytes: bytes,
     filename: '截图-$stamp.png',
     mimeType: 'image/png',
   );
+}
+
+Uint8List? _inkPng((int, int, ByteData) input) {
+  final (width, height, rgba) = input;
+  // rawRgba is premultiplied. Leave translucent crops to the engine.
+  for (var i = 3; i < rgba.lengthInBytes; i += 4) {
+    if (rgba.getUint8(i) != 255) return null;
+  }
+  final source = img.Image.fromBytes(
+    width: width,
+    height: height,
+    numChannels: 4,
+    bytes: rgba.buffer,
+    bytesOffset: rgba.offsetInBytes,
+  );
+  return img.PngEncoder(filter: img.PngFilter.none, level: 5).encode(source);
 }
 
 class NoteScreenshotDialog extends StatefulWidget {
@@ -414,6 +456,7 @@ class _NoteScreenshotDialogState extends State<NoteScreenshotDialog> {
                                       ),
                                       child: FileDeliveryActions(
                                         prepare: _prepare,
+                                        prepareOnDeviceSelection: true,
                                         iconsOnly: true,
                                         onSubmitted: _completeCapture,
                                         onShareHandoff: _completeCapture,

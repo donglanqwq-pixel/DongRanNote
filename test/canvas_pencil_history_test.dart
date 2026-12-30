@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -197,9 +199,7 @@ void main() {
       (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        tester.view.physicalSize = const Size(1600, 1600);
-        tester.view.devicePixelRatio = 2;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1600, 1600), pixelRatio: 2);
         final gate = Completer<Map<String, Object>>();
         messenger.setMockMethodCallHandler(channel, (call) async {
           if (call.method == 'claimStroke') {
@@ -277,9 +277,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(1600, 1600);
-      tester.view.devicePixelRatio = 2;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1600, 1600), pixelRatio: 2);
       final gate = Completer<Map<String, Object>>();
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'claimStroke') {
@@ -349,6 +347,7 @@ void main() {
     'native-cancel',
     'second-still-down',
     'cancel-second',
+    'eraser-switch',
     'cancel-pending-all',
     'failure',
   ]) {
@@ -357,10 +356,7 @@ void main() {
       (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        tester.view.physicalSize = const Size(1600, 1200);
-        tester.view.devicePixelRatio = 2;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        tester.useView(const Size(1600, 1200), pixelRatio: 2);
         final first = Completer<Map<String, Object>>();
         final calls = <MethodCall>[];
         messenger.setMockMethodCallHandler(channel, (call) async {
@@ -386,6 +382,11 @@ void main() {
         await tester.sendEventToBinding(up(1));
         await tester.pump();
         expect(h.key.currentState!.hasPendingPencilInput, isTrue);
+        expect(h.coordinator.hasActiveTransaction, isFalse);
+        // The pointer has been released even though its native history has
+        // not arrived. A duplicate terminal cannot trigger a second commit.
+        h.coordinator.handleUp(h.key.currentState!.sample(up(1)));
+        expect(calls.where((c) => c.method == 'takeStroke'), hasLength(1));
         expect(h.editor.page.objects, isEmpty);
         // A whole next hardware sequence can arrive before the previous platform
         // request completes. It must not cancel or merge the first transaction.
@@ -403,6 +404,8 @@ void main() {
           await tester.sendEventToBinding(down(2));
           await tester.sendEventToBinding(move(2));
           await tester.pump();
+          expect(h.coordinator.ownsPointer(2), isTrue);
+          expect(h.coordinator.ownsPointer(1), isFalse);
           if (scenario == 'success') {
             expect(
               await h.inspectSecondInk(tester, 'while-first-pending'),
@@ -441,8 +444,21 @@ void main() {
           }
           expect(h.editor.page.objects, isEmpty);
         }
+        if (scenario == 'eraser-switch') {
+          // Erase in the blank margin, switch back and start writing again,
+          // all before the first history read completes.
+          h.key.currentState!.handlePencilDoubleTap();
+          await tester.sendEventToBinding(down(2, 90));
+          await tester.sendEventToBinding(move(2, 90));
+          await tester.sendEventToBinding(up(2, 90));
+          h.key.currentState!.handlePencilDoubleTap();
+          await tester.sendEventToBinding(down(3));
+          await tester.sendEventToBinding(move(3));
+          await tester.sendEventToBinding(up(3));
+        }
         if (scenario == 'cancel' || scenario == 'cancel-pending-all') {
           h.key.currentState!.cancel();
+          expect(h.key.currentState!.hasPendingPencilInput, isFalse);
         }
         if (scenario == 'dispose') await tester.pumpWidget(const SizedBox());
         first.complete(
@@ -507,8 +523,15 @@ void main() {
           await reopened.close();
           h.editor.undo();
           expect(h.editor.page.objects.length, 1);
-        } else if (scenario == 'cancel-second') {
+        } else if (scenario == 'cancel-second' || scenario == 'eraser-switch') {
+          expect(h.coordinator.pencilTool, InputTool.pen);
           expect(objects.map((o) => o.points.first.time), [100, 300]);
+          expect(
+            calls
+                .where((c) => c.method == 'takeStroke')
+                .map((c) => c.arguments['token']),
+            [1, 3],
+          );
         } else if (scenario == 'native-cancel') {
           expect(objects.length, 1);
           expect(objects.single.points.length, 5);

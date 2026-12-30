@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -98,9 +99,7 @@ Future<GlobalKey> _mountMotion(
   LibraryRepository repo,
 ) async {
   final capture = GlobalKey();
-  tester.view.physicalSize = const Size(320, 240);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  tester.useView(const Size(320, 240));
   await tester.pumpWidget(
     MaterialApp(
       theme: ThemeData(scaffoldBackgroundColor: Colors.white),

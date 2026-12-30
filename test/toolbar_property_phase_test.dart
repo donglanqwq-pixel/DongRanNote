@@ -1,3 +1,6 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -15,9 +18,7 @@ void main() {
   testWidgets('property lifecycle blocks focus until the panel is stable', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(900, 700);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(900, 700));
     final focus = FocusNode();
     final anchor = GlobalKey();
     late StateSetter update;
@@ -90,9 +91,7 @@ void main() {
   testWidgets('hidden attachment restores the complete primary border', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(900, 700);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(900, 700));
     var position = const Offset(.4, .1);
     late StateSetter update;
     final pen = GlobalKey(), boundary = GlobalKey();
@@ -198,14 +197,7 @@ void main() {
 
       addTearDown(tester.view.reset);
 
-      await tester.runAsync(() async {
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
       final pen = GlobalKey(), boundary = GlobalKey();
       final saved = <ToolbarPlacement>[];
       await tester.pumpWidget(
@@ -289,21 +281,11 @@ void main() {
       }
 
       Future<void> capture(int frame) => tester.runAsync(() async {
-        final image =
-            await (boundary.currentContext!.findRenderObject()!
-                    as RenderRepaintBoundary)
-                .toImage();
-        final data = (await image.toByteData(format: ui.ImageByteFormat.png))!
-            .buffer
-            .asUint8List();
-        final file = File(
+        await saveTestFrame(
+          boundary,
           'artifacts/reports/verification/frontend-toolbar-round/property-phases/$width-$frame.jpg',
+          jpegQuality: 83,
         );
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(
-          img.encodeJpg(img.decodePng(data)!, quality: 83),
-        );
-        image.dispose();
       });
       expect(opacity(), 1);
       final drag = await tester.startGesture(tester.getCenter(grip));

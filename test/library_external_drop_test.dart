@@ -18,6 +18,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pdf/widgets.dart' as pdf;
 import 'package:pdfrx/pdfrx.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/drop_channel.dart';
 import 'support/editor_navigation.dart';
@@ -40,10 +41,7 @@ void main() {
   testWidgets('mixed library drop imports in place and single PDF opens', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1400, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(1400, 1000));
     final channel = DropTestChannel(tester.binding);
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final folder = await repo.createFolder('资料');

@@ -4,7 +4,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/editor_controller.dart';
@@ -15,8 +14,10 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
+import 'package:lightweight_notes/ui/page_jump_control.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Notebook _notebook({bool scratchpadMode = true}) => Notebook(
@@ -31,13 +32,7 @@ Notebook _notebook({bool scratchpadMode = true}) => Notebook(
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
-    await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-          rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-        ))
-        .load();
+    await loadTestFonts();
   });
 
   test('scratchpad creates only requested pages and shares paper/undo', () {
@@ -264,10 +259,11 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.windows;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
       }
-      tester.view.physicalSize = spec.size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(
+        spec.size,
+        safeArea: const FakeViewPadding(top: 24, bottom: 20),
+        textScale: spec.text,
+      );
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({
         'theme': spec.dark ? 'dark' : 'light',
@@ -278,14 +274,7 @@ void main() {
       await tester.pumpWidget(
         RepaintBoundary(
           key: capture,
-          child: MediaQuery(
-            data: MediaQueryData(
-              size: tester.view.physicalSize / tester.view.devicePixelRatio,
-              textScaler: TextScaler.linear(spec.text),
-              padding: const EdgeInsets.only(top: 24, bottom: 20),
-            ),
-            child: NotesApp(repository: repo),
-          ),
+          child: NotesApp(repository: repo),
         ),
       );
       await tester.pumpAndSettle();
@@ -298,39 +287,39 @@ void main() {
       );
       expect(
         tester.widget<FloatingToolbar>(find.byType(FloatingToolbar)).scale,
-        spec.size.shortestSide < 600 ? 2 / 3 : 1,
+        1.0,
       );
       final editor = canvas.editor;
       expect(editor.notebook.pages, hasLength(2));
+      Future<void> tapTool(Finder target) async {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
       final previous = find.byKey(const ValueKey('toolbar-previous'));
       final next = find.byKey(const ValueKey('toolbar-next'));
-      await tester.tap(previous);
-      await tester.pumpAndSettle();
+      await tapTool(previous);
       expect(editor.pageIndex, 0);
-      await tester.tap(next);
-      await tester.pumpAndSettle();
+      await tapTool(next);
       expect(editor.pageIndex, 1);
-      await tester.tap(next);
-      await tester.pumpAndSettle();
+      await tapTool(next);
       expect(editor.pageIndex, 2);
       expect(editor.notebook.pages, hasLength(3));
-      await tester.tap(find.byTooltip('撤销'));
-      await tester.pumpAndSettle();
+      await tapTool(find.byTooltip('撤销'));
       expect(editor.notebook.pages, hasLength(2));
-      await tester.tap(previous);
-      await tester.pumpAndSettle();
+      await tapTool(previous);
       expect(editor.pageIndex, 0);
       await tester.tap(find.byTooltip('更多工具'));
       await tester.pumpAndSettle();
       expect(find.byTooltip('新建页'), findsOneWidget);
-      await tester.tap(find.byTooltip('新建页'));
-      await tester.pumpAndSettle();
+      await tapTool(find.byTooltip('新建页'));
       final newId = editor.page.id;
       expect(editor.pageIndex, 1);
       expect(editor.notebook.pages, hasLength(3));
       expect(find.byKey(ValueKey('page-view-$newId')), findsOneWidget);
-      await tester.tap(find.byTooltip('笔记与页面'));
-      await tester.pumpAndSettle();
+      await tapTool(find.byTooltip('笔记与页面'));
       final toggle = find.byKey(const ValueKey('scratchpad-mode'));
       expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
       final row = ['适合页面', '缩放 100%', '旋转归零']
@@ -367,13 +356,59 @@ void main() {
                   as RenderRepaintBoundary;
           final image = await boundary.toImage();
           final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-          await File('artifacts/reports/verification/scratchpad/${spec.name}$suffix.png')
-              .writeAsBytes(bytes!.buffer.asUint8List());
+          await File(
+            'artifacts/reports/verification/scratchpad/${spec.name}$suffix.png',
+          ).writeAsBytes(bytes!.buffer.asUint8List());
           image.dispose();
         });
       }
 
+      // With no content the panel lists only the current writing sheet.
+      List<int>? numbers() => tester
+          .widget<PageJumpControl>(find.byType(PageJumpControl))
+          .pageNumbers;
+      expect(numbers(), [2]);
+      for (final page in editor.notebook.pages) {
+        editor.addObjectsToPage(page.id, [
+          NoteObject(
+            id: 'mark-${page.id}',
+            type: ObjectType.ink,
+            points: const [InkPoint(40, 40), InkPoint(80, 70)],
+          ),
+        ]);
+      }
+      await tester.pumpAndSettle();
+      expect(numbers(), [1, 2, 3]);
       await capturePanel('');
+      final toggleNavigation = find.byKey(
+        const ValueKey('page-navigation-toggle'),
+      );
+      final panel = find.byKey(const ValueKey('editor-utility-panel'));
+      final rail = find.byKey(const ValueKey('page-navigation-rail'));
+      final bounds = tester.getRect(panel);
+      expect(bounds.top, closeTo(36, .1));
+      expect(bounds.bottom, closeTo(spec.size.height - 32, .1));
+      expect(bounds.left, closeTo(12, .1));
+      expect(bounds.width, closeTo(spec.name == 'phone' ? 280 : 340, .1));
+      for (final opening in [true, false]) {
+        await tester.tap(toggleNavigation);
+        for (var i = 0; i <= 16; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(tester.takeException(), isNull);
+          expect(tester.getRect(panel), bounds);
+          if (i == 6 || i == 16 && opening) {
+            await capturePanel('-nav-${opening ? 'in' : 'out'}-$i');
+          }
+        }
+        await tester.pumpAndSettle();
+        if (opening) {
+          expect(
+            find.byKey(const ValueKey('page-thumbnail-one')).hitTestable(),
+            findsOneWidget,
+          );
+        }
+      }
+      expect(rail.hitTestable(), findsNothing);
       await tester.tap(find.byKey(const ValueKey('page-jump-previous')));
       await tester.pumpAndSettle();
       expect(editor.page.id, 'one');
@@ -388,8 +423,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(editor.pageIndex, 3);
       expect(editor.notebook.pages, hasLength(4));
-      await tester.tap(find.byTooltip('撤销'));
-      await tester.pumpAndSettle();
+      await tapTool(find.byTooltip('撤销'));
       expect(editor.notebook.pages, hasLength(3));
       await tester.tap(find.byKey(const ValueKey('page-jump-previous')));
       await tester.pumpAndSettle();
@@ -412,7 +446,10 @@ void main() {
       double spacing(String end, String start) =>
           tester.getCenter(find.byTooltip(end)).dx -
           tester.getCenter(find.byTooltip(start)).dx;
-      double primary() => spacing('更多工具', '调笔');
+      // On mobile More stays pinned while the tool strip scrolls.
+      double primary() => spec.name == 'phone'
+          ? tester.getCenter(find.byTooltip('更多工具')).dx
+          : spacing('更多工具', '调笔');
       double secondary() => spacing('收起工具栏', '笔记与页面');
       final before = [primary(), secondary()];
       await tester.tap(toggle);
@@ -420,14 +457,41 @@ void main() {
       await tester.pump();
       expect(primary(), closeTo(before.first, .1));
       expect(secondary(), closeTo(before.last, .1));
-      await tester.pump(const Duration(milliseconds: 110));
+      Future<void> halfTransition() async {
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 11));
+          if (spec.name == 'phone') {
+            expect(primary(), closeTo(before.first, .1));
+          }
+        }
+      }
+
+      await halfTransition();
       final middle = [primary(), secondary()];
       await capturePanel('-moving');
+      await halfTransition();
       await tester.pumpAndSettle();
       final after = [primary(), secondary()];
       for (var i = 0; i < 2; i++) {
+        if (spec.name == 'phone' && i == 0) {
+          expect(middle[i], closeTo(before[i], .1));
+          expect(after[i], closeTo(before[i], .1));
+          continue;
+        }
         expect(middle[i], greaterThan(before[i]));
         expect(middle[i], lessThan(after[i]));
+      }
+      if (spec.name == 'phone') {
+        await tester.tap(toggle);
+        await tester.pump();
+        await halfTransition();
+        await tester.tap(toggle);
+        await tester.pump();
+        await halfTransition();
+        await capturePanel('-reversed');
+        await halfTransition();
+        await tester.pumpAndSettle();
+        expect(primary(), closeTo(before.first, .1));
       }
       expect(previous, findsOneWidget);
       expect(next, findsOneWidget);

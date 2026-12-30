@@ -62,6 +62,129 @@ EditorController _fixture(int selectedCount, int unrelatedCount) =>
     );
 
 void main() {
+  test(
+    'selection reuses remote extents but sees new ink outside its paper',
+    () {
+      final remote = _ObservedObject(
+        'remote',
+        position: const Offset(100, 100),
+      );
+      final editor = EditorController(
+        Notebook(
+          id: 'hit',
+          title: 'Hit',
+          pages: [
+            NotePage(id: 'a', width: 200, height: 200),
+            NotePage(id: 'b', width: 200, height: 200, objects: [remote]),
+          ],
+        ),
+      );
+      addTearDown(editor.dispose);
+      // The second sheet starts at 224, but ink on it can extend above the gap.
+      const point = Offset(30, 40);
+      const around = [
+        Offset(24, 35),
+        Offset(45, 35),
+        Offset(45, 55),
+        Offset(24, 55),
+      ];
+      expect(editor.objectAtAcrossPages(point), isNull);
+      _ObservedObject.positionReads = 0;
+      editor.selectLassoAcrossPages(around);
+      expect(editor.hasSelection, isFalse);
+      expect(_ObservedObject.positionReads, 0);
+      final outside = remote.copyWith(
+        id: 'outside',
+        position: const Offset(30, -184),
+      );
+      editor.addObjectsToPage('b', [outside]);
+      expect(editor.objectAtAcrossPages(point), same(outside));
+      editor.selectLassoAcrossPages(around);
+      expect(editor.selectionForPage('b'), {'outside'});
+      editor.undo();
+      expect(editor.objectAtAcrossPages(point), isNull);
+      editor.redo();
+      expect(editor.objectAtAcrossPages(point), same(outside));
+    },
+  );
+
+  test('drag previews do not revisit objects on unrelated papers', () {
+    final distant = NotePage(
+      id: 'distant',
+      objects: [for (var i = 0; i < 100; i++) _ObservedObject('other$i')],
+    );
+    final object = NoteObject(
+      id: 'target',
+      type: ObjectType.shape,
+      width: 10,
+      height: 10,
+    );
+    final note = Notebook(
+      id: 'drag',
+      title: 'drag',
+      pages: [
+        NotePage(id: 'start', objects: [object]),
+        NotePage(id: 'end'),
+        distant,
+      ],
+    );
+    final editor = EditorController(note);
+    addTearDown(editor.dispose);
+    editor.selectIds([object.id]);
+    editor.beginTransaction();
+    editor.moveSelectionAcrossPages(const Offset(0, 5));
+    _ObservedObject.linkReads = 0;
+    for (var i = 1; i <= 10; i++) {
+      editor.moveSelectionAcrossPages(Offset(0, 90.0 * i));
+    }
+    editor.commitTransaction();
+    expect(_ObservedObject.linkReads, 0);
+    expect(editor.notebook.pages.last, same(distant));
+    expect(
+      editor.notebook.pages[1].objects.single.position,
+      const Offset(0, 34),
+    );
+    editor.undo();
+    expect(editor.page.objects.single, same(object));
+    editor.deleteSelection();
+    expect(editor.notebook.pages[1], same(note.pages[1]));
+    expect(editor.notebook.pages.last, same(distant));
+  });
+
+  test('a local ID cannot hijack an unrelated cross-page link', () {
+    final original = NoteObject(
+      id: 'same',
+      type: ObjectType.shape,
+      width: 10,
+      height: 10,
+    );
+    final other = original.copyWith(
+      id: 'different',
+      crossPageId: 'same',
+      locked: true,
+    );
+    final editor = EditorController(
+      Notebook(
+        id: 'book',
+        title: 'book',
+        pages: [
+          NotePage(id: 'a', objects: [original]),
+          NotePage(id: 'b', objects: [other]),
+        ],
+      ),
+    );
+    addTearDown(editor.dispose);
+    editor.selectIds(['same']);
+    editor.beginTransaction();
+    editor.moveSelectionAcrossPages(const Offset(0, 880));
+    editor.commitTransaction();
+    final target = editor.notebook.pages.last.objects;
+    expect(target.first, same(other));
+    expect(target.last.crossPageId, isNot('same'));
+    editor.deleteSelection();
+    expect(editor.notebook.pages.last.objects, [other]);
+  });
+
   test('linked batch property edit scans the library once, not per object', () {
     const selectedCount = 64, unrelatedCount = 2000;
     final editor = _fixture(selectedCount, unrelatedCount);

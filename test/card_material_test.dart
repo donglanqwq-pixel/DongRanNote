@@ -14,6 +14,7 @@ import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 import 'package:lightweight_notes/ui/note_snapshots_dialog.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
 
@@ -208,22 +209,14 @@ void main() {
     await Directory(_output).create(recursive: true);
     await File('$_output/pixels.txt')
         .writeAsString('Raw RGBA samples; JPEG is preview only.\n');
-    for (final font in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(font.key)..addFont(loadFontFixture(font.value))).load();
-    }
+    await loadTestFonts();
   });
 
   for (final brightness in Brightness.values) {
     testWidgets(
       'real library normal and selected source share menu material $brightness',
       (tester) async {
-        tester.view.physicalSize = const Size(1180, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1180, 900));
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.setLibraryBackground(null);
         final bitmap = img.Image(width: 12, height: 12);
@@ -381,9 +374,7 @@ void main() {
     testWidgets(
       'real snapshot ${selected ? 'selected' : 'normal'} source shares menu material',
       (tester) async {
-        tester.view.physicalSize = const Size(1180, 900);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        tester.useView(const Size(1180, 900));
         var now = DateTime.utc(2026, 11, 25);
         final store = await PageBlockStore.open(
           MemoryKeyValueStore(),

@@ -9,6 +9,13 @@ class SpyObject extends NoteObject {
   SpyObject()
     : super(id: 'spy', type: ObjectType.ink, points: [const InkPoint(1, 2)]);
   int encodes = 0;
+  int assetReads = 0;
+  @override
+  String? get assetId {
+    assetReads++;
+    return super.assetId;
+  }
+
   @override
   Map<String, dynamic> toJson() {
     encodes++;
@@ -48,6 +55,60 @@ class TypedFixture extends MemoryKeyValueStore implements PageModelStore {
 }
 
 void main() {
+  test(
+    'save checks the new references and validates the outline before commit',
+    () async {
+      final store = TypedFixture();
+      final repo = await LibraryRepository.open(store: store);
+      addTearDown(repo.close);
+      final spy = SpyObject();
+      final objects = <NoteObject>[spy];
+      final original = NotePage(id: 'a', objects: objects);
+      objects.clear();
+      final note = Notebook(
+        id: 'n',
+        title: 'delta',
+        pages: [
+          original,
+          NotePage(id: 'b'),
+        ],
+      );
+      await repo.saveNotebook(note);
+      expect(original.objects.single, same(spy));
+      spy.assetReads = 0;
+      final edited = note.copyWith(
+        pages: [
+          original,
+          note.pages.last.copyWith(label: 'changed'),
+        ],
+      );
+      await repo.saveNotebook(edited);
+      expect(spy.assetReads, 0);
+      expect(store.lastPages.keys, ['page/n/b']);
+      expect(edited.copyWith(title: 'rename').pages, same(edited.pages));
+      final entry = repo.catalogEntry('n');
+      final count = store.commitCount;
+      final invalid = [
+        edited.copyWith(pages: [original, original]),
+        edited.copyWith(
+          chapters: [NoteChapter(id: 'c', title: 'chapter', pageId: 'absent')],
+        ),
+        edited.copyWith(
+          pages: [
+            original.copyWith(objects: [spy.copyWith(assetId: 'missing')]),
+          ],
+        ),
+      ];
+      for (final value in invalid) {
+        await expectLater(repo.saveNotebook(value), throwsFormatException);
+        expect(store.commitCount, count);
+        expect(repo.catalogEntry('n'), same(entry));
+        expect(repo.notebook('n'), same(edited));
+      }
+      await repo.saveNotebook(edited);
+    },
+  );
+
   test('explicit typed capability receives unchanged model before any object serialization', () async {
     final store = TypedFixture();
     final repo = await LibraryRepository.open(store: store);

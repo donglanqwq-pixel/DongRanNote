@@ -13,6 +13,7 @@ import 'archive_digest_stub.dart'
 import 'archive_inflate_stub.dart'
     if (dart.library.js_interop) 'archive_inflate_web.dart';
 import 'compact_notebook_ink.dart';
+import 'cooperative_page_encoder.dart';
 import 'library_models.dart';
 import 'library_timeline.dart';
 import 'idle_page_scope.dart';
@@ -92,97 +93,151 @@ class _ArchiveRequest<T> {
   }
 }
 
-class SafeArchiveCodec {
-  const SafeArchiveCodec({this.limits = const ArchiveLimits()});
-  final ArchiveLimits limits;
+/// The document order comes from the catalog, never from worker completion.
+/// Both ZIP writers consume the same checked files, including prepared notes.
+class _ArchivePayload {
+  _ArchivePayload(
+    this.snapshot,
+    this.backup,
+    this.limits, {
+    this.prepared = const [],
+    List<String>? order,
+  }) : _noteIds = order == null
+           ? [
+               for (final n in snapshot.notebooks) n.id,
+               for (final n in prepared) n.id,
+             ]
+           : List.unmodifiable(order);
 
-  Uint8List encode(LibrarySnapshot snapshot, {required bool backup}) {
-    validateSnapshot(snapshot);
-    return _encodeValidated(snapshot, backup);
+  final List<PreparedNotebookExportEntry> prepared;
+  final LibrarySnapshot snapshot;
+  final bool backup;
+  final ArchiveLimits limits;
+  final files = <String, Uint8List>{};
+  final _declared = <String, Object>{};
+  final List<String> _noteIds;
+  int _expanded = 0;
+
+  void _add(String path, Uint8List bytes, String digest) {
+    _store(path, bytes);
+    _declared[path] = {'size': bytes.length, 'sha256': digest};
   }
 
-  Uint8List _encodeValidated(
-    LibrarySnapshot snapshot,
-    bool backup, [
-    Map<String, _NotebookEntry> prepared = const {},
-  ]) {
-    final files = <String, Uint8List>{};
-    final noteIds = <String>[];
-    for (final notebook in snapshot.notebooks) {
-      noteIds.add(notebook.id);
-      final path = 'notebooks/${notebook.id}.json';
-      files[path] = prepared[path]?.bytes ?? encodeJson(notebook.toJson());
+  void _store(String path, Uint8List bytes) {
+    _expanded += bytes.length;
+    if (bytes.length > limits.maxEntryBytes ||
+        _expanded > limits.maxExpandedBytes) {
+      throw const FormatException('导出超出单个归档的安全大小限制，请分本导出');
     }
-    final library = {
-      'notebooks': noteIds,
-      'folders': backup ? snapshot.folders.map((e) => e.toJson()).toList() : [],
-      'settings': backup ? snapshot.settings : <String, dynamic>{},
-      'recent': backup ? snapshot.recent : <String, String>{},
-      'assets': snapshot.assets.values.map((e) => e.toJson()).toList(),
-    };
-    files['library.json'] = encodeJson(library);
-    for (final entry in snapshot.assetBytes.entries) {
-      files['assets/${entry.key}'] = entry.value;
+    if (files.length >= limits.maxEntries) {
+      throw const FormatException('归档条目过多，请分本导出');
     }
-    // Asset bytes have already been verified against their metadata above.
-    final knownDigests = {
-      for (final e in prepared.entries) e.key: e.value.digest,
-      for (final a in snapshot.assets.values) 'assets/${a.id}': a.sha256,
-    };
-    final manifest = {
+    files[path] = bytes;
+  }
+
+  void addNotebook(String id, Uint8List bytes, String digest) {
+    _add('notebooks/$id.json', bytes, digest);
+  }
+
+  Uint8List libraryJson() => encodeJson({
+    'notebooks': _noteIds,
+    'folders': backup ? snapshot.folders.map((e) => e.toJson()).toList() : [],
+    'settings': backup ? snapshot.settings : <String, dynamic>{},
+    'recent': backup ? snapshot.recent : <String, String>{},
+    'assets': snapshot.assets.values.map((e) => e.toJson()).toList(),
+  });
+
+  void finish(Uint8List library, String digest) {
+    for (final note in prepared) {
+      addNotebook(note.id, note._json, note.digest);
+    }
+    // Check the manifest against the files actually produced, not a second
+    // model inventory assembled on the UI thread before the job even starts.
+    if (files.length != _noteIds.length ||
+        _noteIds.toSet().length != _noteIds.length ||
+        _noteIds.any((id) => !files.containsKey('notebooks/$id.json'))) {
+      throw const FormatException('备份顺序与笔记目录不一致');
+    }
+    _add('library.json', library, digest);
+    // Validation already compared every original against its declared digest.
+    for (final asset in snapshot.assetBytes.entries) {
+      _add(
+        'assets/${asset.key}',
+        asset.value,
+        snapshot.assets[asset.key]!.sha256,
+      );
+    }
+    final manifest = encodeJson({
       'format': backup
           ? 'lightweight-notes-backup'
           : 'lightweight-notes-document',
       'version': 1,
       'createdAt': DateTime.now().toUtc().toIso8601String(),
-      'files': {
-        for (final e in files.entries)
-          e.key: {
-            'size': e.value.length,
-            'sha256': knownDigests[e.key] ?? sha256.convert(e.value).toString(),
-          },
-      },
-    };
-    files['manifest.json'] = encodeJson(manifest);
-    if (files['manifest.json']!.length > 4 * 1024 * 1024) {
+      'files': _declared,
+    });
+    if (manifest.length > 4 * 1024 * 1024) {
       throw const FormatException('归档清单超过 4 MiB 限制，请分本导出');
     }
-    if (files.length > limits.maxEntries) {
-      throw const FormatException('归档条目过多，请分本导出');
+    _store('manifest.json', manifest);
+  }
+}
+
+class SafeArchiveCodec {
+  const SafeArchiveCodec({this.limits = const ArchiveLimits()});
+  final ArchiveLimits limits;
+
+  Uint8List encode(LibrarySnapshot snapshot, {required bool backup}) {
+    return _encodeLocal(_ArchivePayload(snapshot, backup, limits));
+  }
+
+  Uint8List _encodeLocal(_ArchivePayload payload) {
+    _validateSnapshot(payload.snapshot, null, payload.prepared);
+    for (final note in payload.snapshot.notebooks) {
+      final bytes = encodeJson(note.toJson());
+      payload.addNotebook(note.id, bytes, sha256.convert(bytes).toString());
     }
-    var totalBytes = 0;
+    return _zip(payload);
+  }
+
+  Uint8List _zip(_ArchivePayload payload) {
+    final library = payload.libraryJson();
+    payload.finish(library, sha256.convert(library).toString());
     final archive = Archive();
-    for (final entry in files.entries) {
-      totalBytes += entry.value.length;
-      if (entry.value.length > limits.maxEntryBytes ||
-          totalBytes > limits.maxExpandedBytes) {
-        throw const FormatException('导出超出单个归档的安全大小限制，请分本导出');
-      }
-      archive.addFile(ArchiveFile(entry.key, entry.value.length, entry.value));
+    for (final entry in payload.files.entries) {
+      archive.addFile(ArchiveFile.bytes(entry.key, entry.value));
     }
-    var result = ZipEncoder().encodeBytes(archive);
+    return _finishZip(ZipEncoder().encodeBytes(archive), payload.files).last!;
+  }
+
+  // Keep compressed streams and CRCs for ordinary entries. Only overly
+  // repetitive input needs to be stored verbatim to pass the import limits.
+  // The browser yields between repaired entries; the native worker drains it.
+  Iterable<Uint8List?> _finishZip(
+    Uint8List result,
+    Map<String, Uint8List> files,
+  ) sync* {
     if (result.length > limits.maxCompressedBytes) {
       throw const FormatException('归档过大，请分本导出');
     }
-    // Highly repetitive legitimate data must still satisfy our own import
-    // ratio limit. Store only those entries without compression, keeping the
-    // remaining JSON compression and never weakening the untrusted decoder.
     final overCompressed = <String>{};
     _preflight(result, overCompressed: overCompressed);
     if (overCompressed.isNotEmpty) {
-      // Parse our completed ZIP without inflating it. Unchanged entries retain
-      // their compressed streams and CRCs, so repairing one repetitive asset
-      // does not compress every other notebook and attachment a second time.
-      final repaired = ZipDecoder().decodeBytes(result);
-      for (final file in repaired) {
+      final output = OutputMemoryStream();
+      final encoder = ZipEncoder()..startEncode(output);
+      for (final file in ZipDecoder().decodeBytes(result)) {
         if (overCompressed.contains(file.name)) {
-          file.compression = CompressionType.none;
+          final data = files[file.name]!;
+          encoder.add(ArchiveFile.noCompress(file.name, data.length, data));
+        } else {
+          encoder.add(file);
         }
+        yield null;
       }
-      result = ZipEncoder().encodeBytes(repaired);
+      encoder.endEncode();
+      result = output.getBytes();
       _preflight(result);
     }
-    return result;
+    yield result;
   }
 
   Future<String> _digestWeb(Uint8List data) async {
@@ -212,85 +267,43 @@ class SafeArchiveCodec {
     return digest;
   }
 
-  Future<Uint8List> _encodeWeb(
-    LibrarySnapshot snapshot, {
-    required bool backup,
-    Map<String, _NotebookEntry> prepared = const {},
-    bool validated = false,
-  }) async {
+  Future<Uint8List> _encodeWeb(_ArchivePayload payload) async {
     if (!mayContinueIdleWork) throw const IdlePageWorkCancelled();
     markLibraryPhase('export.validate.begin');
+    final snapshot = payload.snapshot;
     final digests = <String, String>{};
     for (final entry in snapshot.assetBytes.entries) {
-      digests['assets/${entry.key}'] = validated
-          ? snapshot.assets[entry.key]!.sha256
-          : await _digestWeb(entry.value);
+      digests['assets/${entry.key}'] = await _digestWeb(entry.value);
     }
-    if (!validated) _validateSnapshot(snapshot, digests);
+    _validateSnapshot(snapshot, digests, payload.prepared);
     markLibraryPhase('export.validate.done');
-    digests.addAll({for (final e in prepared.entries) e.key: e.value.digest});
-    final files = <String, Uint8List>{};
     for (final notebook in snapshot.notebooks) {
-      final path = 'notebooks/${notebook.id}.json';
       markLibraryPhase('export.json.begin');
-      final body =
-          prepared[path]?.bytes ??
-          (await _encodeNotebookArchiveBody(
-            this,
-            notebook,
-            () => mayContinueIdleWork,
-            collectIndex: false,
-          ))?.bytes;
+      final body = await _encodeNotebookArchiveBody(
+        this,
+        notebook,
+        () => mayContinueIdleWork,
+        collectIndex: false,
+      );
       if (body == null) throw const IdlePageWorkCancelled();
-      files[path] = body;
       markLibraryPhase('export.json.done');
+      payload.addNotebook(
+        notebook.id,
+        body.bytes,
+        await _digestWeb(body.bytes),
+      );
       await yieldPageWork();
     }
-    files['library.json'] = encodeJson({
-      'notebooks': snapshot.notebooks.map((n) => n.id).toList(),
-      'folders': backup ? snapshot.folders.map((e) => e.toJson()).toList() : [],
-      'settings': backup ? snapshot.settings : <String, dynamic>{},
-      'recent': backup ? snapshot.recent : <String, String>{},
-      'assets': snapshot.assets.values.map((e) => e.toJson()).toList(),
-    });
-    for (final entry in snapshot.assetBytes.entries) {
-      files['assets/${entry.key}'] = entry.value;
-    }
-    final declared = <String, Object>{};
+    return _zipWeb(payload);
+  }
+
+  Future<Uint8List> _zipWeb(_ArchivePayload payload) async {
+    if (!mayContinueIdleWork) throw const IdlePageWorkCancelled();
     markLibraryPhase('export.manifest.begin');
-    var totalBytes = 0;
-    for (final entry in files.entries) {
-      if (!mayContinueIdleWork) throw const IdlePageWorkCancelled();
-      totalBytes += entry.value.length;
-      if (entry.value.length > limits.maxEntryBytes ||
-          totalBytes > limits.maxExpandedBytes) {
-        throw const FormatException('导出超出单个归档的安全大小限制，请分本导出');
-      }
-      final digest = digests[entry.key] ?? await _digestWeb(entry.value);
-      digests[entry.key] = digest;
-      declared[entry.key] = {'size': entry.value.length, 'sha256': digest};
-      await yieldPageWork();
-    }
-    files['manifest.json'] = encodeJson({
-      'format': backup
-          ? 'lightweight-notes-backup'
-          : 'lightweight-notes-document',
-      'version': 1,
-      'createdAt': DateTime.now().toUtc().toIso8601String(),
-      'files': declared,
-    });
-    if (files['manifest.json']!.length > 4 * 1024 * 1024) {
-      throw const FormatException('归档清单超过 4 MiB 限制，请分本导出');
-    }
-    totalBytes += files['manifest.json']!.length;
-    if (totalBytes > limits.maxExpandedBytes ||
-        files['manifest.json']!.length > limits.maxEntryBytes) {
-      throw const FormatException('导出超出单个归档的安全大小限制，请分本导出');
-    }
-    if (files.length > limits.maxEntries) {
-      throw const FormatException('归档条目过多，请分本导出');
-    }
+    final library = payload.libraryJson();
+    payload.finish(library, await _digestWeb(library));
     markLibraryPhase('export.manifest.done');
+    final files = payload.files;
     final output = OutputMemoryStream();
     final encoder = ZipEncoder()..startEncode(output);
     for (final entry in files.entries) {
@@ -345,38 +358,17 @@ class SafeArchiveCodec {
     if (!mayContinueIdleWork) throw const IdlePageWorkCancelled();
     markLibraryPhase('export.zip.finish.begin');
     encoder.endEncode();
-    final result = output.getBytes();
-    // The Dart fallback can also produce an excessive expansion ratio. Reuse
-    // the established store-only repair for those entries without changing
-    // any import checks.
-    final overCompressed = <String>{};
-    _preflight(result, overCompressed: overCompressed);
-    if (overCompressed.isNotEmpty) {
-      final archive = ZipDecoder().decodeBytes(result);
-      final repairedOutput = OutputMemoryStream();
-      final repairedEncoder = ZipEncoder()..startEncode(repairedOutput);
-      for (final file in archive) {
-        if (overCompressed.contains(file.name)) {
-          repairedEncoder.add(
-            ArchiveFile.noCompress(
-              file.name,
-              files[file.name]!.length,
-              files[file.name]!,
-            ),
-          );
-        } else {
-          repairedEncoder.add(file);
-        }
+    Uint8List? result;
+    for (final step in _finishZip(output.getBytes(), files)) {
+      if (step != null) {
+        result = step;
+      } else {
         await yieldPageWork();
+        if (!mayContinueIdleWork) throw const IdlePageWorkCancelled();
       }
-      repairedEncoder.endEncode();
-      final repaired = repairedOutput.getBytes();
-      _preflight(repaired);
-      markLibraryPhase('export.zip.finish.done');
-      return repaired;
     }
     markLibraryPhase('export.zip.finish.done');
-    return result;
+    return result!;
   }
 
   DecodedNoteArchive decode(Uint8List bytes, {bool? expectBackup}) {
@@ -601,8 +593,9 @@ class SafeArchiveCodec {
   // buffers. Synchronous export hashes the caller's actual asset bytes here.
   void _validateSnapshot(
     LibrarySnapshot snapshot,
-    Map<String, String>? verifiedDigests,
-  ) {
+    Map<String, String>? verifiedDigests, [
+    List<PreparedNotebookExportEntry> prepared = const [],
+  ]) {
     validateSettings(snapshot.settings);
     for (final id in settingsAssetIds(snapshot.settings)) {
       if (!snapshot.assets.containsKey(id) ||
@@ -613,36 +606,87 @@ class SafeArchiveCodec {
         throw const FormatException('笔记库背景图片超过 16 MiB');
       }
     }
+    validateDocuments(
+      snapshot.notebooks,
+      snapshot.folders,
+      snapshot.assets,
+      prepared: prepared,
+    );
+    if (snapshot.assets.length != snapshot.assetBytes.length) {
+      throw const FormatException('资源数据与索引不一致');
+    }
+    for (final entry in snapshot.assets.entries) {
+      _validateId(entry.key);
+      final data = snapshot.assetBytes[entry.key];
+      if (data == null) throw const FormatException('资源数据与索引不一致');
+      if (entry.value.id != entry.key ||
+          entry.value.size != data.length ||
+          entry.value.sha256 !=
+              (verifiedDigests == null
+                  ? sha256.convert(data).toString()
+                  : verifiedDigests['assets/${entry.key}'])) {
+        throw const FormatException('原始资源摘要不一致');
+      }
+    }
+  }
+
+  /// Shared by archive imports and incremental commits. Existing media need
+  /// not be copied into a new archive to validate the incoming documents.
+  void validateDocuments(
+    Iterable<Notebook> notes,
+    Iterable<NoteFolder> directories,
+    Map<String, AssetRecord> assets, {
+    List<PreparedNotebookExportEntry> prepared = const [],
+  }) {
     final ids = <String>{};
     void claim(String id, {bool object = false}) {
       _validateId(id, object: object);
       if (!ids.add(id)) throw const FormatException('包含重复文档、页面或对象 ID');
     }
 
-    final folders = {for (final folder in snapshot.folders) folder.id: folder};
-    if (folders.length != snapshot.folders.length) {
+    final folders = {for (final folder in directories) folder.id: folder};
+    if (folders.length != directories.length) {
       throw const FormatException('文件夹 ID 重复');
     }
-    for (final folder in snapshot.folders) {
+    final checked = <String>{};
+    for (final folder in directories) {
       claim(folder.id);
-      var parent = folder.parentId;
-      final visited = {folder.id};
-      while (parent != null) {
-        if (!visited.add(parent)) throw const FormatException('文件夹不能形成循环');
-        final next = folders[parent];
+      if (checked.contains(folder.id)) continue;
+      final path = <String>{};
+      String? id = folder.id;
+      while (id != null && !checked.contains(id)) {
+        if (!path.add(id)) throw const FormatException('文件夹不能形成循环');
+        final next = folders[id];
         if (next == null) throw const FormatException('文件夹引用不存在的父目录');
-        parent = next.parentId;
+        id = next.parentId;
       }
+      checked.addAll(path);
     }
     var pointCount = 0;
-    for (final notebook in snapshot.notebooks) {
+    void checkReferences(String? folder, Iterable<String> originals) {
+      if (folder != null && !folders.containsKey(folder)) {
+        throw const FormatException('笔记引用不存在的文件夹');
+      }
+      for (final id in originals) {
+        if (!assets.containsKey(id)) throw FormatException('笔记引用缺失资源：$id');
+      }
+    }
+
+    // The parser has already validated the cached entry itself. Its IDs,
+    // references and ink budget are shared with every live document.
+    for (final entry in prepared) {
+      for (final id in entry.ids) {
+        if (!ids.add(id)) throw const FormatException('包含重复文档、页面或对象 ID');
+      }
+      checkReferences(entry.folderId, entry.assetIds);
+      pointCount += entry.pointCount;
+      limits._checkInk(entry._peakPagePoints, pointCount);
+    }
+    for (final notebook in notes) {
       claim(notebook.id);
       if (notebook.pages.isEmpty) throw const FormatException('笔记至少需要一页');
       if (notebook.schemaVersion != 1) throw const FormatException('不支持的笔记版本');
-      if (notebook.folderId != null &&
-          !folders.containsKey(notebook.folderId)) {
-        throw const FormatException('笔记引用不存在的文件夹');
-      }
+      checkReferences(notebook.folderId, notebookAssetIds(notebook));
       for (final page in notebook.pages) {
         claim(page.id);
         if (!page.width.isFinite ||
@@ -670,34 +714,6 @@ class SafeArchiveCodec {
         }
         pointCount += pagePoints;
         limits._checkInk(pagePoints, pointCount);
-      }
-      for (final id in notebookAssetIds(notebook)) {
-        if (!snapshot.assets.containsKey(id) ||
-            !snapshot.assetBytes.containsKey(id)) {
-          throw FormatException('笔记引用缺失资源：$id');
-        }
-      }
-    }
-    if (snapshot.assets.keys
-            .toSet()
-            .difference(snapshot.assetBytes.keys.toSet())
-            .isNotEmpty ||
-        snapshot.assetBytes.keys
-            .toSet()
-            .difference(snapshot.assets.keys.toSet())
-            .isNotEmpty) {
-      throw const FormatException('资源数据与索引不一致');
-    }
-    for (final entry in snapshot.assets.entries) {
-      _validateId(entry.key);
-      final data = snapshot.assetBytes[entry.key]!;
-      if (entry.value.id != entry.key ||
-          entry.value.size != data.length ||
-          entry.value.sha256 !=
-              (verifiedDigests == null
-                  ? sha256.convert(data).toString()
-                  : verifiedDigests['assets/${entry.key}'])) {
-        throw const FormatException('原始资源摘要不一致');
       }
     }
   }
@@ -838,12 +854,6 @@ class _DeflatedArchiveContent extends FileContentMemory {
       : super.getStream(decompress: false);
 }
 
-class _ArchiveEncodeTask {
-  const _ArchiveEncodeTask(this.snapshot, this.backup);
-  final LibrarySnapshot snapshot;
-  final bool backup;
-}
-
 class _ArchiveDecodeTask {
   const _ArchiveDecodeTask(this.bytes, this.expectBackup);
   final Uint8List bytes;
@@ -858,23 +868,18 @@ Map<String, _NotebookEntry> _encodeNotebookGroup(List<Notebook> group) {
   for (final note in group) {
     final data = encoder.convert(note.toJson());
     final bytes = data is Uint8List ? data : Uint8List.fromList(data);
-    entries['notebooks/${note.id}.json'] = (
-      bytes: bytes,
-      digest: sha256.convert(bytes).toString(),
-    );
+    entries[note.id] = (bytes: bytes, digest: sha256.convert(bytes).toString());
   }
   return entries;
 }
 
-Future<Uint8List> _encodeArchiveWorker(_ArchiveEncodeTask task) async {
-  const codec = SafeArchiveCodec();
-  final snapshot = task.snapshot;
+Future<Uint8List> _encodeArchiveWorker(_ArchivePayload payload) async {
+  final codec = SafeArchiveCodec(limits: payload.limits);
+  final snapshot = payload.snapshot;
   final notes = snapshot.notebooks;
   // Tiny libraries cost less to encode locally than to copy to a worker.
   // Cap parallelism and keep one partition on this already-background isolate.
-  if (!task.backup || notes.length < 2) {
-    return codec.encode(snapshot, backup: task.backup);
-  }
+  if (!payload.backup || notes.length < 2) return codec._encodeLocal(payload);
   var samples = 0;
   const parallelMinSamples = 64000;
   count:
@@ -886,8 +891,8 @@ Future<Uint8List> _encodeArchiveWorker(_ArchiveEncodeTask task) async {
       }
     }
   }
-  if (samples < parallelMinSamples) return codec.encode(snapshot, backup: true);
-  codec.validateSnapshot(snapshot);
+  if (samples < parallelMinSamples) return codec._encodeLocal(payload);
+  codec._validateSnapshot(snapshot, null, payload.prepared);
   final groups = List.generate(
     notes.length < 3 ? notes.length : 3,
     (_) => <Notebook>[],
@@ -904,9 +909,12 @@ Future<Uint8List> _encodeArchiveWorker(_ArchiveEncodeTask task) async {
       ),
     Future.sync(() => _encodeNotebookGroup(groups.first)),
   ]);
-  return codec._encodeValidated(snapshot, true, {
-    for (final entries in partitions) ...entries,
-  });
+  final encoded = {for (final entries in partitions) ...entries};
+  for (final note in notes) {
+    final entry = encoded[note.id]!;
+    payload.addNotebook(note.id, entry.bytes, entry.digest);
+  }
+  return codec._zip(payload);
 }
 
 DecodedNoteArchive _decodeArchiveWorker(_ArchiveDecodeTask task) =>
@@ -940,14 +948,16 @@ Future<DecodedNoteArchive> decodeNoteImportArchiveAsync(Uint8List bytes) async {
 Future<Uint8List> encodeArchiveAsync(
   LibrarySnapshot snapshot, {
   required bool backup,
-}) async {
+}) => _encodeAsync(_ArchivePayload(snapshot, backup, const ArchiveLimits()));
+
+Future<Uint8List> _encodeAsync(_ArchivePayload payload) async {
   await Future<void>.delayed(Duration.zero);
   if (kIsWeb) {
-    return const SafeArchiveCodec()._encodeWeb(snapshot, backup: backup);
+    return SafeArchiveCodec(limits: payload.limits)._encodeWeb(payload);
   }
   return compute(
     _encodeArchiveWorker,
-    _ArchiveEncodeTask(snapshot, backup),
+    payload,
     debugLabel: 'notes.archive.encode',
   );
 }

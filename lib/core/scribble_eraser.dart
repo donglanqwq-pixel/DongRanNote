@@ -8,6 +8,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:lightweight_notes/core/convex_hull.dart';
 import 'package:lightweight_notes/core/geometry.dart';
 import 'package:lightweight_notes/core/ink.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -174,7 +175,8 @@ InkEraseResult _eraseRegion(
           (object.color >> 24) != 0)
         object.id: object,
   };
-  final search = index ?? (SpatialIndex()..rebuild(eligible.values.toList()));
+  late final source = eligible.values.toList();
+  final search = index ?? (SpatialIndex()..rebuild(eligible.values));
   final seeds = [
     for (final id in search.query(region.inflate(.001)))
       if (eligible[id] case final object?)
@@ -188,10 +190,7 @@ InkEraseResult _eraseRegion(
     // Large sweeps act on intrinsic blocks before any nib-contact graph is
     // built. A member outside those blocks is never clipped by this branch.
     final needsMatrixProof = largeSweep.kind == _LargeSweepKind.matrixEquation;
-    final context = prepareMemberContext(
-      eligible.values.toList(),
-      region: region,
-    );
+    final context = prepareMemberContext(source, region: region);
     if (context == null && !needsMatrixProof) return aborted(seeds.length);
     final budget = GeometryWorkBudget(limit: bodyOwnershipMaxWork);
     try {
@@ -252,26 +251,14 @@ InkEraseResult _eraseRegion(
     if (entry == null) return aborted(examined.length);
     entries.add(entry);
   }
-  final parents = List<int>.generate(entries.length, (i) => i);
-  int root(int i) {
-    while (parents[i] != i) {
-      parents[i] = parents[parents[i]];
-      i = parents[i];
-    }
-    return i;
-  }
-
-  final positions = {
-    for (var i = 0; i < entries.length; i++) entries[i].object.id: i,
-  };
+  final ink = _InkComponents(entries);
   var comparisons = 0;
   final intersectionBudget = _InkIntersectionBudget();
   for (var i = 0; i < entries.length; i++) {
     for (final id in search.query(entries[i].bounds)) {
       final object = eligible[id];
       if (object == null) continue;
-      var j = positions[id];
-      if (j != null && (j <= i || root(i) == root(j))) continue;
+      if (ink.alreadyChecked(i, id)) continue;
       if (!entries[i].bounds.overlaps(objectBounds(object))) continue;
       if (++comparisons > 20000) return aborted(entries.length);
       final other = inspect(object);
@@ -280,14 +267,7 @@ InkEraseResult _eraseRegion(
       // rectangle cannot connect two otherwise separate characters.
       final connected = _intersects(entries[i], other, intersectionBudget);
       if (connected == null) return aborted(examined.length);
-      if (!connected) continue;
-      if (j == null) {
-        j = entries.length;
-        positions[id] = j;
-        entries.add(other);
-        parents.add(j);
-      }
-      parents[root(j)] = root(i);
+      if (connected) ink.connect(i, other);
     }
   }
   final removed = <String>{};
@@ -299,11 +279,7 @@ InkEraseResult _eraseRegion(
   final protrusionBudget = _DirectContactBudget();
   final clipBoundaryBudget = _DirectContactBudget();
   final traceBudget = _DirectContactBudget();
-  final components = <int, List<_InkRegion>>{};
-  for (var i = 0; i < entries.length; i++) {
-    (components[root(i)] ??= []).add(entries[i]);
-  }
-  for (final component in components.values) {
+  for (final component in ink.groups) {
     final total = component.fold<double>(0, (n, e) => n + e.length);
     final covered = component.fold<double>(0, (n, e) => n + e.covered);
     if (covered <= 1e-7) continue;
@@ -337,12 +313,7 @@ InkEraseResult _eraseRegion(
         if (!protrusionBudget.take(e.display.length * hull.length)) {
           return aborted(entries.length);
         }
-        if (e.display.any((s) {
-          final p = objectToPage(e.object, s.point.offset);
-          return _inside(p, p, hull, inset: -allowance) == null;
-        })) {
-          continue;
-        }
+        if (!e.enclosed(-allowance)) continue;
       }
       removed.addAll(component.map((e) => e.object.id));
     } else if (hasInteriorOwnership ||
@@ -377,12 +348,7 @@ InkEraseResult _eraseRegion(
         // Its entire nib must clear every edge, not just its centerline.
         final inset = math.max(.5, e.nibWidth / 2 + .25);
         if (!enclosureBudget.take(hull.length * e.display.length)) continue;
-        if (e.display.every((sample) {
-          final p = objectToPage(e.object, sample.point.offset);
-          return _inside(p, p, hull, inset: inset) != null;
-        })) {
-          enclosed.add(e.object.id);
-        }
+        if (e.enclosed(inset)) enclosed.add(e.object.id);
       }
       if (continuous) {
         directlyClipped.addAll(
@@ -437,242 +403,178 @@ InkEraseResult _eraseRegion(
     }
     final allowance = (e.nibWidth * 1.5).clamp(1.5, 5.0);
     if (!completionBudget.take(e.display.length * hull.length)) break;
-    if (e.display.every((sample) {
-      final p = objectToPage(e.object, sample.point.offset);
-      return _inside(p, p, hull, inset: -allowance) != null;
-    })) {
-      completed.add(e.object.id);
-    }
+    if (e.enclosed(-allowance)) completed.add(e.object.id);
   }
   if (!completionBudget.exhausted) removed.addAll(completed);
   // Supplementary completion must never bootstrap another extension. Only
   // direct geometric ownership can anchor recall beyond the initial query.
   final recallAnchors = Set<String>.of(removed);
-  final diagnosticRows = <Map<String, dynamic>>[];
-  final learnedGeometryWork = entries
-      .where((e) => !removed.contains(e.object.id))
-      .fold<int>(0, (n, e) => n + 2 * e.display.length * hull.length);
+  late final learnedGeometryWork = entries
+      .where((e) => !recallAnchors.contains(e.object.id))
+      .fold<int>(0, (n, e) => n + 2 * e.page.length * hull.length);
   final learnedGeometryAllowed =
       allowLearned &&
       entries.length <= 256 &&
       learnedGeometryWork <= _DirectContactBudget.maxComparisons;
-  diagnosticRows.add({
-    'stage': 'before_rows',
-    'entries': [
-      for (final e in entries)
-        {
-          'id': e.object.id,
-          'length': e.length,
-          'covered': e.covered,
-          'bounds': [
-            e.bounds.left,
-            e.bounds.top,
-            e.bounds.right,
-            e.bounds.bottom,
-          ],
-          'removed': removed.contains(e.object.id),
-          'clipped': clipped.contains(e.object.id),
-          'turn': learnedGeometryAllowed && !removed.contains(e.object.id)
-              ? rangeTurnGeometry([
-                  for (final s in e.display)
-                    objectToPage(e.object, s.point.offset),
-                ], hull)
-              : null,
-          'vertical_reachable':
-              learnedGeometryAllowed &&
-              !removed.contains(e.object.id) &&
-              e.display.every((s) {
-                final p = objectToPage(e.object, s.point.offset);
-                final d = Offset(
-                  0,
-                  e.bounds.height * _rowVerticalCompletionRatio,
-                );
-                return _inside(p - d, p + d, hull) != null;
-              }),
-        },
-    ],
-  });
   final delimiters = _pairedDelimiterDecisions(entries, clipped, recallAnchors);
   final reserved = Set<String>.of(delimiters.reserved)..addAll(protectedMiddle);
-  removed.addAll(
-    _completeRowBoundaryStrokes(
-      entries,
-      eligible,
-      search,
-      inspect,
-      removed,
-      hull,
-      diagnosticRows,
-      ownershipBudget,
-      reserved,
-    ),
+  MemberContext? members(List<_InkRegion> strokes) => prepareMemberContext(
+    source,
+    region: region,
+    requiredIds: {for (final e in strokes) e.object.id},
+    projected: (object) => examined[object.id]?.page,
   );
-  if (learnedGeometryAllowed) {
-    final trace = diagnosticRows;
-    final candidates = (trace.first['entries'] as List)
-        .where(
-          (e) =>
-              !removed.contains(e['id']) &&
-              !reserved.contains(e['id']) &&
-              e['vertical_reachable'] == true,
-        )
-        .toList();
-    if (candidates.isNotEmpty || clipped.isNotEmpty) {
-      final context = prepareMemberContext(
-        eligible.values.toList(),
-        region: region,
-        requiredIds: {for (final e in entries) e.object.id},
-      );
-      final features = context?.features(
-        {for (final e in candidates) e['id'] as String},
-        [scribble],
-      );
-      if (features != null) {
-        for (final e in candidates) {
-          e['member_motion'] = features[e['id']];
-        }
-        removed.addAll(learnedWholeProposals(trace, removed));
-        // Preserve the original proposals before considering clipped members
-        // that cannot reach the hull by a vertical extension.
-        final extra = (trace.first['entries'] as List)
-            .where(
-              (e) =>
-                  !removed.contains(e['id']) &&
-                  !reserved.contains(e['id']) &&
-                  e['clipped'] == true &&
-                  e['vertical_reachable'] != true,
-            )
-            .toList();
-        if (extra.isNotEmpty) {
-          final featureIds = {
-            for (final e in [...candidates, ...extra]) e['id'] as String,
-          };
-          final segments = scribble.length - 1;
-          final work = featureIds.fold<int>(
-            0,
-            (n, id) => n + (4 * context!.geometry[id]!.length + 125) * segments,
-          );
-          if (work <= memberMaxDistanceChecks) {
-            final additional = context!.features(
-              {for (final e in extra) e['id'] as String},
-              [scribble],
+
+  // A row can include neighbors outside the contact graph. Only the ordinary
+  // range and recall passes use exactly the same set of required members.
+  late final context = members(entries);
+  final modelRows = learnedGeometryAllowed ? <_RangeRow>[] : null;
+  final rowCompleted = _completeRowBoundaryStrokes(
+    entries,
+    eligible,
+    search,
+    inspect,
+    removed,
+    hull,
+    modelRows,
+    members,
+    ownershipBudget,
+    reserved,
+  );
+  if (rowCompleted &&
+      modelRows != null &&
+      modelRows.fold<int>(0, (n, row) => n + row.members.length) <= 256) {
+    final candidates = <_InkRegion>[], extra = <_InkRegion>[];
+    for (final e in entries) {
+      final id = e.object.id;
+      if (removed.contains(id) || reserved.contains(id)) continue;
+      if (e.verticallyReachable) {
+        candidates.add(e);
+      } else if (clipped.contains(id)) {
+        extra.add(e);
+      }
+    }
+    if (candidates.isNotEmpty || extra.isNotEmpty) {
+      // Share a gesture index only when both batches fit the original estimate.
+      // Otherwise the primary alone may still fit the metered distance query.
+      final ids = {for (final e in candidates) e.object.id};
+      if (extra.isNotEmpty) {
+        final segments = scribble.length - 1;
+        final work = candidates
+            .followedBy(extra)
+            .fold<int>(
+              0,
+              (n, e) => n + memberDistanceWork(e.page.length, segments),
             );
-            if (additional != null) {
-              for (final e in extra) {
-                e['member_motion'] = additional[e['id']];
-              }
-              pendingClippedCompletion.addAll(
-                learnedWholeProposals(
-                  trace,
-                  removed,
-                  clippedNonVerticalOnly: true,
-                ),
-              );
-            }
-          }
+        if (work <= memberMaxDistanceChecks) {
+          ids.addAll(extra.map((e) => e.object.id));
         }
       }
-      diagnosticRows.add({
-        'stage': 'member_budget',
-        'allowed': features != null,
-      });
+      final features = context?.features(ids, [scribble]);
+      if (features != null && features.isNotEmpty) {
+        // Keep the frozen scorer's schema at its boundary. Only strokes with
+        // measured motion need turn geometry; the two votes remain independent.
+        final input = <Map<String, dynamic>>[
+          {
+            'stage': 'before_rows',
+            'entries': [
+              for (final e in entries)
+                if (features[e.object.id] case final motion?)
+                  e.modelInput(
+                    clipped: clipped.contains(e.object.id),
+                    motion: motion,
+                  ),
+            ],
+          },
+          for (final row in modelRows)
+            if (row.members.any((e) => ids.contains(e.object.id)))
+              row.modelInput(),
+          {'stage': 'row_end'},
+        ];
+        removed.addAll(learnedWholeProposals(input, removed));
+        if (ids.length > candidates.length) {
+          pendingClippedCompletion.addAll(
+            learnedWholeProposals(input, removed, clippedNonVerticalOnly: true),
+          );
+        }
+      }
     }
   }
-  diagnosticRows.add({
-    'stage': 'learned_budget',
-    'geometry_work': learnedGeometryWork,
-    'allowed': learnedGeometryAllowed,
-  });
-  final rowCompleted = diagnosticRows.any(
-    (row) =>
-        row['stage'] == 'row_end' &&
-        row['row_failed'] == false &&
-        row['row_budget'] == false &&
-        row['split_budget'] == false &&
-        row['glyph_budget'] == false,
-  );
-  if (recallAnchors.isNotEmpty && rowCompleted) {
-    final context = prepareMemberContext(
-      eligible.values.toList(),
-      region: region,
-      requiredIds: {for (final e in entries) e.object.id},
-    );
-    if (context != null) {
-      try {
-        final partition = _prepareOwnership(context, ownershipBudget);
+  if (rowCompleted && context != null) {
+    try {
+      final partition = _prepareOwnership(context, ownershipBudget);
+      removed.addAll(
+        recallOwnedMembers(
+          context,
+          partition,
+          recallAnchors,
+          hull,
+          ownershipBudget,
+          mostlyCovered: {
+            for (final e in entries)
+              if (e.length > 0 && e.covered > e.length / 2) e.object.id,
+          },
+        ),
+      );
+      removed.addAll(
+        _completeCoveredBodyTails(
+          entries,
+          clipped,
+          removed,
+          hull,
+          context,
+          ownershipBudget,
+          (id) => partition.roles[id] == 'body'
+              ? (
+                  scale: partition.localScales[id]!,
+                  center: partition.bodyCenters[id]!,
+                )
+              : null,
+        ),
+      );
+      if (continuous) {
         removed.addAll(
-          recallOwnedMembers(
+          recallThreeMarkSymbols(
             context,
             partition,
+            search,
             recallAnchors,
             hull,
-            ownershipBudget,
-            mostlyCovered: {
-              for (final e in entries)
-                if (e.length > 0 && e.covered > e.length / 2) e.object.id,
-            },
+            GeometryWorkBudget(limit: _DirectContactBudget.maxComparisons),
           ),
         );
+      }
+    } on GeometryWorkBudgetExceeded {
+      // Preserve proposals that completed before the bounded pass stopped.
+    }
+    if (continuous) {
+      try {
         removed.addAll(
-          _completeCoveredBodyTails(
-            entries,
-            clipped,
+          recallDetachedStemDots(
+            context,
+            search,
+            recallAnchors,
+            hull,
+            GeometryWorkBudget(limit: _DirectContactBudget.maxComparisons),
+          ),
+        );
+      } on GeometryWorkBudgetExceeded {
+        // Preserve prior proposals when the independent dot pass exceeds its budget.
+      }
+      try {
+        removed.addAll(
+          recallUpperRowMembers(
+            context,
+            search,
+            recallAnchors,
             removed,
             hull,
-            context,
-            ownershipBudget,
-            (id) => partition.roles[id] == 'body'
-                ? (
-                    scale: partition.localScales[id]!,
-                    center: partition.bodyCenters[id]!,
-                  )
-                : null,
+            region,
+            GeometryWorkBudget(limit: _DirectContactBudget.maxComparisons),
           ),
         );
-        if (continuous) {
-          removed.addAll(
-            recallThreeMarkSymbols(
-              context,
-              partition,
-              search,
-              recallAnchors,
-              hull,
-              GeometryWorkBudget(limit: _DirectContactBudget.maxComparisons),
-            ),
-          );
-        }
       } on GeometryWorkBudgetExceeded {
-        // Preserve proposals that completed before the bounded pass stopped.
-      }
-      if (continuous) {
-        try {
-          removed.addAll(
-            recallDetachedStemDots(
-              context,
-              search,
-              recallAnchors,
-              hull,
-              GeometryWorkBudget(limit: _DirectContactBudget.maxComparisons),
-            ),
-          );
-        } on GeometryWorkBudgetExceeded {
-          // Preserve prior proposals when the independent dot pass exceeds its budget.
-        }
-        try {
-          removed.addAll(
-            recallUpperRowMembers(
-              context,
-              search,
-              recallAnchors,
-              removed,
-              hull,
-              region,
-              GeometryWorkBudget(limit: _DirectContactBudget.maxComparisons),
-            ),
-          );
-        } on GeometryWorkBudgetExceeded {
-          // Keep the ordinary row and dot results.
-        }
+        // Keep the ordinary row and dot results.
       }
     }
   }
@@ -684,11 +586,6 @@ InkEraseResult _eraseRegion(
           e.object.id,
     };
     if (candidates.isNotEmpty) {
-      final context = prepareMemberContext(
-        eligible.values.toList(),
-        region: region,
-        requiredIds: {for (final e in entries) e.object.id},
-      );
       if (context != null) {
         try {
           // Two small tips can belong to a body enclosed in the gesture.
@@ -724,9 +621,12 @@ InkEraseResult _eraseRegion(
   // Range completion cannot promote a reserved delimiter, even through
   // content recall. Directly covered ink was never part of the reservation.
   removed.removeAll(reserved);
-  if (continuous) removed.addAll(delimiters.whole);
+  if (continuous) {
+    removed.addAll(
+      delimiters.whole.where((id) => !protectedMiddle.contains(id)),
+    );
+  }
   if (removed.isEmpty && clipped.isEmpty) return unchanged(entries.length);
-  final byId = {for (final e in entries) e.object.id: e};
   // Bound the supplementary cleanup for the whole action, not per object. If
   // too costly, keep every ordinary clipped fragment independent of input order.
   final excursionWork = clipped
@@ -734,7 +634,8 @@ InkEraseResult _eraseRegion(
       .fold<int>(
         0,
         // A segment can emit two outside pieces, each with two endpoints.
-        (n, id) => n + 4 * (byId[id]!.display.length - 1) * (hull.length + 1),
+        (n, id) =>
+            n + 4 * (examined[id]!.display.length - 1) * (hull.length + 1),
       );
   final cleanExcursions = excursionWork <= _DirectContactBudget.maxComparisons;
   // Supplemental whole deletion cannot alter ordinary recall decisions or
@@ -757,10 +658,6 @@ InkEraseResult _eraseRegion(
       // Keep all original proposals and their already-fixed cleanup budget.
     }
   }
-  // Later completion must not restore a deletion or fragment this group.
-  removed.removeAll(protectedMiddle);
-  clipped.removeAll(protectedMiddle);
-  if (removed.isEmpty && clipped.isEmpty) return unchanged(entries.length);
   final output = <NoteObject>[];
   var affected = 0;
   for (final object in objects) {
@@ -768,7 +665,7 @@ InkEraseResult _eraseRegion(
       affected++;
     } else if (clipped.contains(object.id)) {
       final fragments = _outsideFragments(
-        byId[object.id]!,
+        examined[object.id]!,
         hull,
         cleanExcursions: cleanExcursions,
       );
@@ -807,37 +704,43 @@ bool _isCenteredCompactGlyph(Rect tall, Rect short) {
 }
 
 /// Infer local horizontal ink rows from geometry, never from annotation IDs.
+class _RangeRow {
+  _RangeRow(this.members, this.anchors, this.coverage);
+
+  final List<_InkRegion> members;
+  final Set<String> anchors;
+  final double coverage;
+
+  Map<String, dynamic> modelInput() => {
+    'stage': 'row',
+    'member_bounds': {for (final e in members) e.object.id: e.modelBounds},
+    'members': [for (final e in members) e.object.id],
+    'coverage': coverage,
+    'anchors': anchors.toList(),
+  };
+}
+
 /// An already-owned member anchors the row. Completion can grow vertically
 /// through a clipped glyph, but cannot cross the scribble's horizontal reach.
 /// Short punctuation needs accepted members on both sides and stays within
 /// their vertical envelope. Budget exhaustion leaves the prior erase intact.
-Set<String> _completeRowBoundaryStrokes(
+bool _completeRowBoundaryStrokes(
   List<_InkRegion> entries,
   Map<String, NoteObject> eligible,
   SpatialIndex search,
   _InkRegion? Function(NoteObject) inspect,
   Set<String> removed,
   List<Offset> hull,
-  List<Map<String, dynamic>> diagnosticRows,
+  List<_RangeRow>? modelRows,
+  MemberContext? Function(List<_InkRegion>) members,
   GeometryWorkBudget ownershipBudget,
   Set<String> reserved,
 ) {
-  if (removed.isEmpty) return {};
+  if (removed.isEmpty) return false;
   final horizontalReach = boundsOfPoints(hull);
   final rowEntries = List<_InkRegion>.of(entries);
-  final rowParents = List<int>.generate(rowEntries.length, (i) => i);
-  final rowPositions = {
-    for (var i = 0; i < rowEntries.length; i++) rowEntries[i].object.id: i,
-  };
+  final rows = _InkComponents(rowEntries);
   var rowFailed = false, rowChecks = 0;
-  int rowRoot(int i) {
-    while (rowParents[i] != i) {
-      rowParents[i] = rowParents[rowParents[i]];
-      i = rowParents[i];
-    }
-    return i;
-  }
-
   for (var i = 0; i < rowEntries.length && !rowFailed; i++) {
     final a = rowEntries[i].bounds;
     final h = a.height;
@@ -848,8 +751,7 @@ Set<String> _completeRowBoundaryStrokes(
       }
       final object = eligible[id];
       if (object == null) continue;
-      var j = rowPositions[id];
-      if (j != null && (j <= i || rowRoot(i) == rowRoot(j))) continue;
+      if (rows.alreadyChecked(i, id)) continue;
       final b = objectBounds(object), small = math.min(h, b.height);
       final overlap = math.min(a.bottom, b.bottom) - math.max(a.top, b.top);
       final gap = math.max(
@@ -866,46 +768,22 @@ Set<String> _completeRowBoundaryStrokes(
         rowFailed = true;
         break;
       }
-      if (j == null) {
-        j = rowEntries.length;
-        rowPositions[id] = j;
-        rowEntries.add(other);
-        rowParents.add(j);
-      }
-      rowParents[rowRoot(j)] = rowRoot(i);
+      rows.connect(i, other);
     }
   }
 
   final rowProposals = <String>{};
-  MemberContext? rowContext;
-  var rowContextPrepared = false;
+  late final rowContext = members(rowEntries);
   ContentPartition? partition;
-  var partitionPrepared = false;
-  String? ownershipFailure;
-  bool permitsOwnership(_InkRegion e, List<_InkRegion> group, String source) {
+  bool permitsOwnership(_InkRegion e, _RangeRow row) {
     if (reserved.contains(e.object.id) || rowFailed) return false;
     try {
-      ownershipBudget.take(group.length);
-      final anchors = {
-        for (final a in group)
-          if (removed.contains(a.object.id)) a.object.id,
-      };
-      if (anchors.isEmpty) return true;
+      // Preserve the logical cost of checking every member of the original row.
+      ownershipBudget.take(row.members.length);
       ownershipBudget.take(3 * eligible.length);
-      // All row groups query the same completed member set and footprint.
-      // Retain the existing logical budget charge for each ownership check.
-      if (!rowContextPrepared) {
-        rowContext = prepareMemberContext(
-          eligible.values.toList(),
-          region: horizontalReach,
-          requiredIds: {for (final e in rowEntries) e.object.id},
-        );
-        rowContextPrepared = true;
-      }
       final context = rowContext;
       if (context == null) {
         rowFailed = true;
-        ownershipFailure = 'context_unavailable';
         return false;
       }
       // A block cannot have ALL body centers outside when this member's own
@@ -927,11 +805,7 @@ Set<String> _completeRowBoundaryStrokes(
       );
       ownershipBudget.take(hull.length);
       if (_inside(center, center, hull) != null) return true;
-      if (!partitionPrepared) {
-        partition = _prepareOwnership(context, ownershipBudget);
-        partitionPrepared = true;
-      }
-      final current = partition!;
+      final current = partition ??= _prepareOwnership(context, ownershipBudget);
       ContentBlock? block;
       for (final candidate in current.blocks) {
         ownershipBudget.take(candidate.members.length);
@@ -946,7 +820,7 @@ Set<String> _completeRowBoundaryStrokes(
       if (block == null ||
           block.bodies.length < 2 ||
           !block.bodies.contains(e.object.id) ||
-          block.members.any(anchors.contains) ||
+          block.members.any(row.anchors.contains) ||
           !block.bodies.any(
             (id) => id != e.object.id && !removed.contains(id),
           )) {
@@ -957,36 +831,19 @@ Set<String> _completeRowBoundaryStrokes(
         final center = current.bodyCenters[id]!;
         return _inside(center, center, hull) == null;
       });
-      if (allOutside) {
-        diagnosticRows.add({
-          'stage': 'body_ownership_rejection',
-          'id': e.object.id,
-          'source': source,
-          'anchors': anchors.toList(),
-          'bodies': block.bodies,
-          'hull': [
-            for (final p in hull) [p.dx, p.dy],
-          ],
-        });
-      }
       return !allOutside;
     } on GeometryWorkBudgetExceeded {
       rowFailed = true;
-      ownershipFailure = 'work_budget';
       return false;
     }
   }
 
   final centeredGlyphRows = <String, int>{};
-  final rowGroups = <int, List<_InkRegion>>{};
-  for (var i = 0; i < rowEntries.length; i++) {
-    (rowGroups[rowRoot(i)] ??= []).add(rowEntries[i]);
-  }
   final rowBudget = _DirectContactBudget();
   final splitBudget = _DirectContactBudget();
   final glyphBudget = _DirectContactBudget();
   if (!rowFailed) {
-    for (final (wholeGroup, shortMarks) in rowGroups.values.expand(
+    for (final (wholeGroup, shortMarks) in rows.groups.expand(
       (g) => _splitTallRowGroup(g, splitBudget),
     )) {
       // Keep row identity, but judge ownership only where this action reaches.
@@ -1001,35 +858,18 @@ Set<String> _completeRowBoundaryStrokes(
       if (group.isEmpty) continue;
       final total = group.fold<double>(0, (n, e) => n + e.length);
       final covered = group.fold<double>(0, (n, e) => n + e.covered);
-      diagnosticRows.add({
-        'stage': 'row',
-        'member_bounds': {
-          for (final e in group)
-            e.object.id: [
-              e.bounds.left,
-              e.bounds.top,
-              e.bounds.right,
-              e.bounds.bottom,
-            ],
-        },
-        'members': [for (final e in group) e.object.id],
-        'short_marks': [for (final e in shortMarks) e.object.id],
-        'coverage': covered / total,
-        'anchors': [
-          for (final e in group)
-            if (removed.contains(e.object.id)) e.object.id,
-        ],
-      });
-      if (covered < total * _rowMinimumCoverage ||
-          !group.any((e) => removed.contains(e.object.id))) {
-        continue;
-      }
+      final anchors = {
+        for (final e in group)
+          if (removed.contains(e.object.id)) e.object.id,
+      };
+      final row = _RangeRow(group, anchors, covered / total);
+      modelRows?.add(row);
+      if (covered < total * _rowMinimumCoverage || anchors.isEmpty) continue;
       final heights = group.map((e) => e.bounds.height).toList()..sort();
       final median = heights[heights.length ~/ 2];
       final box = group
           .map((e) => e.bounds)
           .reduce((a, b) => a.expandToInclude(b));
-      diagnosticRows.last['height_ratio'] = box.height / median;
       if (box.height > median * _rowMaximumHeightRatio) continue;
       final accepted = group
           .where((e) => removed.contains(e.object.id))
@@ -1044,11 +884,9 @@ Set<String> _completeRowBoundaryStrokes(
           rowFailed = true;
           break;
         }
-        if (reachable) {
-          if (permitsOwnership(e, group, 'row_member')) {
-            rowProposals.add(e.object.id);
-            accepted.add(e);
-          }
+        if (reachable && permitsOwnership(e, row)) {
+          rowProposals.add(e.object.id);
+          accepted.add(e);
         }
       }
       if (rowFailed) break;
@@ -1079,15 +917,8 @@ Set<String> _completeRowBoundaryStrokes(
         });
         if (!anchored) continue;
         if (!glyphBudget.take(e.display.length * hull.length)) break;
-        final allowance = Offset(
-          0,
-          e.bounds.height * _rowVerticalCompletionRatio,
-        );
-        if (e.display.every((sample) {
-          final p = objectToPage(e.object, sample.point.offset);
-          return _inside(p - allowance, p + allowance, hull) != null;
-        })) {
-          if (!permitsOwnership(e, group, 'centered_glyph')) continue;
+        if (e.verticallyReachable) {
+          if (!permitsOwnership(e, row)) continue;
           centeredGlyphRows.update(
             e.object.id,
             (n) => n + 1,
@@ -1112,7 +943,7 @@ Set<String> _completeRowBoundaryStrokes(
         }
         final left = accepted.any((a) => a.bounds.center.dx < e.bounds.left);
         final right = accepted.any((a) => a.bounds.center.dx > e.bounds.right);
-        if (left && right && permitsOwnership(e, group, 'short_mark')) {
+        if (left && right && permitsOwnership(e, row)) {
           rowProposals.add(e.object.id);
         }
       }
@@ -1123,23 +954,10 @@ Set<String> _completeRowBoundaryStrokes(
       centeredGlyphRows.entries.where((e) => e.value == 1).map((e) => e.key),
     );
   }
-  diagnosticRows.add({
-    'stage': 'body_ownership_budget',
-    'used': ownershipBudget.used,
-    'limit': ownershipBudget.limit,
-    'failure': ownershipFailure,
-  });
-  diagnosticRows.add({
-    'stage': 'row_end',
-    'row_failed': rowFailed,
-    'row_budget': rowBudget.exhausted,
-    'split_budget': splitBudget.exhausted,
-    'glyph_budget': glyphBudget.exhausted,
-    'proposals': rowProposals.toList(),
-  });
-  return !rowFailed && !rowBudget.exhausted && !splitBudget.exhausted
-      ? rowProposals
-      : {};
+  if (rowFailed || rowBudget.exhausted || splitBudget.exhausted) return false;
+  // Glyph overflow excludes only the optional glyphs and further expansion.
+  removed.addAll(rowProposals);
+  return !glyphBudget.exhausted;
 }
 
 /// Keep the original predicate and charge whenever its full check fits.
@@ -1151,26 +969,20 @@ bool? _rowMemberReachable(
   List<Offset> hull,
   _DirectContactBudget budget,
 ) {
-  final allowance = Offset(
-    0,
-    entry.bounds.height * _rowVerticalCompletionRatio,
-  );
-  bool reachable(Offset point) =>
-      _inside(point - allowance, point + allowance, hull) != null;
   final fullWork = entry.display.length * hull.length;
   if (fullWork <= budget.remaining) {
     budget.take(fullWork);
-    return entry.display.every(
-      (sample) => reachable(objectToPage(entry.object, sample.point.offset)),
-    );
+    return entry.verticallyReachable;
   }
   // Use actual display bounds, including smoothing and object transforms.
   // Charge the point scan, hull bounds and four complete polygon checks.
   final proofWork = entry.display.length + 5 * hull.length;
   if (!budget.take(proofWork)) return null;
-  final bounds = boundsOfPoints(
-    entry.display.map((s) => objectToPage(entry.object, s.point.offset)),
+  final allowance = Offset(
+    0,
+    entry.bounds.height * _rowVerticalCompletionRatio,
   );
+  final bounds = boundsOfPoints(entry.page);
   return rangeVerticalBoundsProof(bounds, hull, allowance) ? true : null;
 }
 
@@ -1271,13 +1083,7 @@ Set<String> _completeColumnMembers(
     final allowance = math.min(aboveWidth, belowWidth) * .35;
     if (allowance <= 0) continue;
     if (!work.take(e.display.length * hull.length)) return {};
-    final side = Offset(allowance, 0);
-    if (e.display.every((s) {
-      final p = objectToPage(e.object, s.point.offset);
-      return _inside(p - side, p + side, hull) != null;
-    })) {
-      proposals.add(e.object.id);
-    }
+    if (e.reaches(Offset(allowance, 0))) proposals.add(e.object.id);
   }
   return proposals;
 }
@@ -1294,15 +1100,7 @@ Iterable<(List<_InkRegion>, List<_InkRegion>)> _splitTallRowGroup(
     yield (group, const []);
     return;
   }
-  final parents = List<int>.generate(group.length, (i) => i);
-  int root(int i) {
-    while (parents[i] != i) {
-      parents[i] = parents[parents[i]];
-      i = parents[i];
-    }
-    return i;
-  }
-
+  final rows = _InkComponents(group);
   for (var i = 0; i < group.length; i++) {
     final a = group[i].bounds;
     for (var j = i + 1; j < group.length; j++) {
@@ -1318,15 +1116,11 @@ Iterable<(List<_InkRegion>, List<_InkRegion>)> _splitTallRowGroup(
           math.max(a.height, b.height) <= small * _rowMaximumHeightRatio &&
           overlap >= small * _rowMinimumOverlap &&
           gap <= small * _rowMaximumGapInHeights) {
-        parents[root(j)] = root(i);
+        rows.connect(i, group[j]);
       }
     }
   }
-  final rows = <int, List<_InkRegion>>{};
-  for (var i = 0; i < group.length; i++) {
-    (rows[root(i)] ??= []).add(group[i]);
-  }
-  for (final row in rows.values) {
+  for (final row in rows.groups) {
     final rowHeights = row.map((e) => e.bounds.height).toList()..sort();
     final median = rowHeights[rowHeights.length ~/ 2];
     // Tall structural strokes (matrix brackets, separators) cannot own nearby
@@ -1380,9 +1174,8 @@ bool _directInteriorContact(
   final contacts = <Offset>[];
   final separation = math.max(4.0, nib * 4);
   final separationSquared = separation * separation;
-  for (var i = 1; i < entry.points.length; i++) {
-    final a = objectToPage(entry.object, entry.points[i - 1].offset);
-    final b = objectToPage(entry.object, entry.points[i].offset);
+  for (var i = 1; i < entry.page.length; i++) {
+    final a = entry.page[i - 1], b = entry.page[i];
     if (!budget.take(polygon.length)) return false;
     final interior = _inside(a, b, polygon, inset: inset);
     if (interior == null || interior.$2 - interior.$1 < 1e-8) continue;
@@ -1453,20 +1246,7 @@ List<Offset> _hull(List<Offset> source) {
     if (unique.isEmpty || p != unique.last) unique.add(p);
   }
   if (unique.length < 3) return unique;
-  List<Offset> half(Iterable<Offset> sequence) {
-    final result = <Offset>[];
-    for (final p in sequence) {
-      while (result.length >= 2 &&
-          cross(result.last - result[result.length - 2], p - result.last) <=
-              0) {
-        result.removeLast();
-      }
-      result.add(p);
-    }
-    return result..removeLast();
-  }
-
-  final result = [...half(unique), ...half(unique.reversed)];
+  final result = sortedConvexHull(unique);
   if (result.length <= 128) return result;
   return [
     for (var i = 0; i < 128; i++) result[(i * result.length / 128).floor()],
@@ -1533,8 +1313,7 @@ bool? _hasInteriorNibSupport(
         inkNibMinorRatio(current.point, entry.object.brushPreset) *
         scale /
         2;
-    final a = objectToPage(entry.object, previous.point.offset);
-    final b = objectToPage(entry.object, current.point.offset);
+    final a = entry.page[math.max(0, i - 1)], b = entry.page[i];
     // Closed endpoint support has the same meaning in either stored direction.
     if (_inside(a, b, hull, inset: startRadius, endInset: endRadius) != null) {
       return true;
@@ -1543,11 +1322,59 @@ bool? _hasInteriorNibSupport(
   return false;
 }
 
+/// Both contact and row searches grow as they discover neighboring strokes.
+/// Preserve first-seen order, including the order of disconnected groups.
+class _InkComponents {
+  _InkComponents(this.entries)
+    : _positions = {
+        for (var i = 0; i < entries.length; i++) entries[i].object.id: i,
+      },
+      _parents = List.generate(entries.length, (i) => i);
+
+  final List<_InkRegion> entries;
+  final Map<String, int> _positions;
+  final List<int> _parents;
+
+  int _root(int i) {
+    while (_parents[i] != i) {
+      _parents[i] = _parents[_parents[i]];
+      i = _parents[i];
+    }
+    return i;
+  }
+
+  bool alreadyChecked(int i, String id) {
+    final j = _positions[id];
+    return j != null && (j <= i || _root(i) == _root(j));
+  }
+
+  void connect(int i, _InkRegion other) {
+    final id = other.object.id;
+    var j = _positions[id];
+    if (j == null) {
+      j = entries.length;
+      _positions[id] = j;
+      entries.add(other);
+      _parents.add(j);
+    }
+    _parents[_root(j)] = _root(i);
+  }
+
+  Iterable<List<_InkRegion>> get groups {
+    final result = <int, List<_InkRegion>>{};
+    for (var i = 0; i < entries.length; i++) {
+      (result[_root(i)] ??= []).add(entries[i]);
+    }
+    return result.values;
+  }
+}
+
 class _InkRegion {
-  _InkRegion(this.object, List<Offset> polygon) {
+  _InkRegion(this.object, this.polygon) {
     display = inkDisplaySamples(object);
-    points = display.map((s) => s.point).toList();
-    final page = points.map((p) => objectToPage(object, p.offset)).toList();
+    page = [
+      for (final sample in display) objectToPage(object, sample.point.offset),
+    ];
     nibWidth =
         display.map((s) => s.width).reduce(math.max) *
         math.max(object.scaleX.abs(), object.scaleY.abs());
@@ -1572,11 +1399,44 @@ class _InkRegion {
   }
   final NoteObject object;
   late final List<InkDisplaySample> display;
-  late final List<InkPoint> points;
+  final List<Offset> polygon;
+  late final List<Offset> page;
+  late final bool verticallyReachable = reaches(
+    Offset(0, bounds.height * _rowVerticalCompletionRatio),
+  );
+
+  bool reaches(Offset delta) =>
+      page.every((p) => _inside(p - delta, p + delta, polygon) != null);
+
+  bool enclosed(double inset) =>
+      page.every((p) => _inside(p, p, polygon, inset: inset) != null);
+
   late final double nibWidth;
   double length = 0, covered = 0;
   Offset weightedCenter = Offset.zero;
   late final Rect bounds = objectBounds(object);
+  List<double> get modelBounds => [
+    bounds.left,
+    bounds.top,
+    bounds.right,
+    bounds.bottom,
+  ];
+
+  Map<String, dynamic> modelInput({
+    required bool clipped,
+    required List<double> motion,
+  }) => {
+    'id': object.id,
+    'length': length,
+    'covered': covered,
+    'bounds': modelBounds,
+    'clipped': clipped,
+    'turn': rangeTurnGeometry(page, polygon),
+    'vertical_reachable': verticallyReachable,
+    'member_motion': motion,
+  };
+
+  late final Float64List _matrix = _pageTransform(object);
   static const samplesPerPiece = 16;
   late final List<(Rect, Path)> pieces = [
     for (final path in buildInkOutlinePieces(
@@ -1585,7 +1445,7 @@ class _InkRegion {
       samplesPerPiece: samplesPerPiece,
     ))
       (() {
-        final page = path.transform(_pageTransform(object));
+        final page = path.transform(_matrix);
         return (page.getBounds(), page);
       })(),
   ];
@@ -1596,14 +1456,13 @@ class _InkRegion {
       _subBounds.putIfAbsent(pieceIndex, () {
         final start = pieceIndex * samplesPerPiece;
         final end = math.min(start + samplesPerPiece, display.length);
-        final matrix = _pageTransform(object);
         return [
           for (final path in buildInkOutlinePieces(
             display.sublist(start == 0 ? 0 : start - 1, end),
             object.brushPreset,
             samplesPerPiece: 1,
           ))
-            path.transform(matrix).getBounds().inflate(1e-6),
+            path.transform(_matrix).getBounds().inflate(1e-6),
         ];
       });
   final _detailPieces = <int, List<(Rect, Path)>>{};
@@ -1619,11 +1478,10 @@ class _InkRegion {
           object.brushPreset,
           samplesPerPiece: 1,
         );
-        final matrix = _pageTransform(object);
         return [
           for (final path in start == 0 ? paths : paths.skip(1))
             (() {
-              final page = path.transform(matrix);
+              final page = path.transform(_matrix);
               return (page.getBounds(), page);
             })(),
         ];
@@ -1832,7 +1690,7 @@ List<NoteObject> _outsideFragments(
   required bool cleanExcursions,
 }) {
   final object = entry.object, samples = entry.display;
-  final groups = <List<InkPoint>>[];
+  final fragments = <NoteObject>[];
   var current = <InkDisplaySample>[];
   var startsAtCut = false;
   void finish({bool endsAtCut = false}) {
@@ -1863,7 +1721,18 @@ List<NoteObject> _outsideFragments(
               (p) => _inside(p, p, polygon, inset: -localNib / 2) != null,
             );
       }
-      if (!discard) groups.add(current.map((s) => s.point).toList());
+      if (!discard) {
+        // These are rendered centerline samples. Smoothing them again would
+        // move the protected remainder.
+        fragments.add(
+          inkFragment(
+            object,
+            current.map((s) => s.point).toList(),
+            first: fragments.isEmpty,
+            smoothing: 0,
+          ),
+        );
+      }
     }
     current = [];
     startsAtCut = false;
@@ -1880,11 +1749,7 @@ List<NoteObject> _outsideFragments(
 
   for (var i = 1; i < samples.length; i++) {
     final a = samples[i - 1], b = samples[i];
-    final cut = _inside(
-      objectToPage(object, a.point.offset),
-      objectToPage(object, b.point.offset),
-      polygon,
-    );
+    final cut = _inside(entry.page[i - 1], entry.page[i], polygon);
     if (cut == null || cut.$2 - cut.$1 < 1e-8) {
       append(a, b);
       continue;
@@ -1896,30 +1761,7 @@ List<NoteObject> _outsideFragments(
     }
   }
   finish();
-  return [
-    for (var i = 0; i < groups.length; i++)
-      _fragment(object, groups[i], i == 0 ? object.id : newId('ink')),
-  ];
-}
-
-NoteObject _fragment(NoteObject object, List<InkPoint> points, String id) {
-  final bounds = boundsOfPoints(points.map((p) => p.offset));
-  final width = math.max(.01, bounds.width),
-      height = math.max(.01, bounds.height);
-  final center = objectToPage(
-    object,
-    bounds.topLeft + Offset(width / 2, height / 2),
-  );
-  return object.copyWith(
-    id: id,
-    position: center - Offset(width / 2, height / 2),
-    width: width,
-    height: height,
-    // The cut is taken through the rendered centerline. Smoothing these
-    // sampled points again would move and shorten the protected remainder.
-    smoothing: 0,
-    points: points.map((p) => p.translated(-bounds.topLeft)).toList(),
-  );
+  return fragments;
 }
 
 /// Reserve facing delimiters for an enclosure decision, rather than letting a
@@ -1945,9 +1787,7 @@ NoteObject _fragment(NoteObject object, List<InkPoint> points, String id) {
     }
     final samples = e.display.length;
     if (!work.take(samples * (3 + samples.bitLength))) return empty;
-    final points = [
-      for (final s in e.display) objectToPage(e.object, s.point.offset),
-    ];
+    final points = e.page;
     final bounds = boundsOfPoints(points);
     if (bounds.width <= 1e-8 ||
         (points.first.dy - points.last.dy).abs() < .8 * bounds.height) {

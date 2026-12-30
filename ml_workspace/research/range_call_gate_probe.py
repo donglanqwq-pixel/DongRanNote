@@ -100,11 +100,11 @@ def stage(source, output):
     text = replace_once(text, '      final features = context?.features(', '''
       researchSelectionTrace.add({'stage':'initial_feature_gate',
         'candidate_count':candidates.length,
-        'clipped_candidate_count':candidates.where((e)=>e['clipped']==true).length,
+        'clipped_candidate_count':candidates.where((e)=>clipped.contains(e.object.id)).length,
         'work':context==null?null:candidates.fold<int>(0,(sum,e)=>sum+
-          (4*context.geometry[e['id']]!.length+125)*(scribble.length-1)),
-        'clipped_work':context==null?null:candidates.where((e)=>e['clipped']==true).fold<int>(0,(sum,e)=>sum+
-          (4*context.geometry[e['id']]!.length+125)*(scribble.length-1)),
+          memberDistanceWork(e.page.length, scribble.length - 1)),
+        'clipped_work':context==null?null:candidates.where((e)=>clipped.contains(e.object.id)).fold<int>(0,(sum,e)=>sum+
+          memberDistanceWork(e.page.length, scribble.length - 1)),
         'limit':memberMaxDistanceChecks});
       final features = context?.features(''')
     predictor = (source / 'scribble_range/range_predictor.dart').read_text(encoding='utf-8')

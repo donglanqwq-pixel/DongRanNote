@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -14,38 +15,49 @@ class InkRasterCache extends ChangeNotifier {
   InkRasterCache({this.maxBytes = 32 * 1024 * 1024});
 
   final int maxBytes;
-  final _entries = <Object, _InkRaster>{};
-  // A cropped sharp image must not erase the broad preview that made a pinch
-  // or pan responsive. At most one wider old image is retained per source.
-  final _fallbacks = <Object, _InkRaster>{};
-  final _changes = <Object, ChangeNotifier>{};
-  final _owners = <Object, Object>{};
-  final _peakPaperScale = <Object, double>{};
-  final _queued = <Object, _RasterRequest>{};
-  final _demands = <Object, _RasterRequest>{};
-  final _visibility = <Object, Set<Object>>{};
-  final _requestedByOwner = <Object, Set<Object>>{};
-  final _visible = <Object>{};
+  // A slot is the lifetime of one immutable source. A late image still
+  // points to the retired slot, never to a new use of the same object key.
+  final _slots = <Object, _RasterSlot>{};
+  int _sequence = 0;
+  _RasterSlot _slot(Object key) =>
+      _slots.putIfAbsent(key, () => _RasterSlot(key, ++_sequence));
+
+  final _views = <Object, ({Set<Object> visible, Set<Object> wanted})>{};
+  final _queue = SplayTreeSet<_RasterSlot>((a, b) {
+    final byPriority = b.priority.compareTo(a.priority);
+    return byPriority != 0 ? byPriority : a.order.compareTo(b.order);
+  });
+  final _blocked = <_RasterSlot>{};
+  int _activeCount = 0;
   final _clock = Stopwatch()..start();
   Timer? _timer;
-  final _active = <Object, _RasterRequest>{};
   int _lastStart = -8;
   int maxPrepareSliceMicros = 0, prepareSlices = 0;
   int maxRecordingSliceMicros = 0, recordingYields = 0;
-  final vectorFallbackMicros = <Object, int>{};
-  final vectorFallbackCalls = <Object, int>{};
+  Map<Object, int> get vectorFallbackMicros => {
+    for (final slot in _slots.values)
+      if (slot.fallbackCalls > 0) slot.key: slot.fallbackMicros,
+  };
+  Map<Object, int> get vectorFallbackCalls => {
+    for (final slot in _slots.values)
+      if (slot.fallbackCalls > 0) slot.key: slot.fallbackCalls,
+  };
   Map<Object, ({double scale, ui.Rect region, ui.Rect? fallback})>
   get rasterSnapshot => {
-    for (final e in _entries.entries)
-      e.key: (
-        scale: e.value.scale,
-        region: e.value.region,
-        fallback: _fallbacks[e.key]?.region,
-      ),
+    for (final slot in _slots.values)
+      if (slot.image case final image?)
+        slot.key: (
+          scale: image.scale,
+          region: image.region,
+          fallback: slot.preview?.region,
+        ),
   };
   void recordVectorFallback(Object key, int microseconds) {
-    vectorFallbackMicros[key] = (vectorFallbackMicros[key] ?? 0) + microseconds;
-    vectorFallbackCalls[key] = (vectorFallbackCalls[key] ?? 0) + 1;
+    if (_disposed) return;
+    final slot = _slots[key];
+    if (slot == null) return;
+    slot.fallbackMicros += microseconds;
+    slot.fallbackCalls++;
   }
 
   void _reportWorkSlice(int microseconds) {
@@ -55,67 +67,66 @@ class InkRasterCache extends ChangeNotifier {
 
   bool _disposed = false;
   int bytes = 0, builds = 0, hits = 0, failures = 0, reservedBytes = 0;
-  int get entryCount => _entries.length;
-  int get visibleDemandCount =>
-      _demands.values.where((r) => !r.prefetch).length;
+  int get entryCount =>
+      _slots.values.where((slot) => slot.image != null).length;
+  Iterable<_RasterRequest> get _visibleDemands => _slots.values
+      .map((slot) => slot.demand)
+      .whereType<_RasterRequest>()
+      .where((request) => !request.prefetch);
+  int get visibleDemandCount => _visibleDemands.length;
   int get unfinishedVisibleCount =>
-      _demands.values.where((r) => !r.prefetch && !_satisfied(r)).length;
-  int get pendingCount => _queued.length + _active.length;
-  bool hasPendingFor(Object key) =>
-      _queued.containsKey(key) || _active.containsKey(key);
-  bool contains(Object key) => _entries.containsKey(key);
-  double? pixelScaleFor(Object key) => _entries[key]?.scale;
-  double? paperPixelScaleFor(Object key) => _peakPaperScale[key];
-  int? generationFor(Object key) => _entries[key]?.generation;
-  Listenable changesFor(Object key) =>
-      _changes.putIfAbsent(key, ChangeNotifier.new);
+      _visibleDemands.where((request) => !_satisfied(request)).length;
+  int get pendingCount => _queue.length + _activeCount;
+  bool hasPendingFor(Object key) {
+    final slot = _slots[key];
+    return slot != null && (slot.active != null || _queue.contains(slot));
+  }
+
+  bool contains(Object key) => _slots[key]?.image != null;
+  double? pixelScaleFor(Object key) => _slots[key]?.image?.scale;
+  double? paperPixelScaleFor(Object key) => _slots[key]?.peakPaperScale;
+  int? generationFor(Object key) => _slots[key]?.image?.generation;
+  Listenable changesFor(Object key) => _slot(key).changes ??= ChangeNotifier();
 
   void retainVisible(Object owner, Set<Object> keys, {Set<Object>? requested}) {
-    final wantedKeys = requested ?? keys;
-    // Viewport density changes much more often than the set of visible strokes.
-    // Demand updates below already handle those changes; rebuilding every
-    // owner's union and retrying all old demands here just repeats that work.
-    if (setEquals(_visibility[owner] ?? const <Object>{}, keys) &&
-        setEquals(_requestedByOwner[owner] ?? const <Object>{}, wantedKeys)) {
+    final wanted = requested ?? keys;
+    final previous = _views[owner];
+    if (setEquals(previous?.visible, keys) &&
+        setEquals(previous?.wanted, wanted)) {
       return;
     }
-    if (keys.isEmpty) {
-      _visibility.remove(owner);
+    if (wanted.isEmpty && keys.isEmpty) {
+      _views.remove(owner);
     } else {
-      _visibility[owner] = keys;
+      _views[owner] = (visible: keys, wanted: wanted);
     }
-    _visible
-      ..clear()
-      ..addAll(_visibility.values.expand((keys) => keys));
-    if (wantedKeys.isEmpty) {
-      _requestedByOwner.remove(owner);
-    } else {
-      _requestedByOwner[owner] = wantedKeys;
+    for (final key in previous?.wanted ?? const <Object>{}) {
+      if (!wanted.contains(key) &&
+          !_views.values.any((v) => v.wanted.contains(key))) {
+        final slot = _slots[key];
+        if (slot != null) _withdraw(slot);
+      }
     }
-    final wanted = _requestedByOwner.values.expand((keys) => keys).toSet();
-    _queued.removeWhere((key, _) => !wanted.contains(key));
-    _demands.removeWhere((key, _) => !wanted.contains(key));
-    _retryDemands();
+    _resumeBlocked();
+  }
+
+  void _withdraw(_RasterSlot slot) {
+    _queue.remove(slot);
+    _blocked.remove(slot);
+    slot.demand = null;
   }
 
   void _makeRoom(int cost, Object protected) {
-    for (final key in _entries.keys.toList()) {
-      if (cost <= maxBytes - bytes - reservedBytes) break;
-      if (key != protected && !_visible.contains(key)) {
-        final entry = _entries.remove(key)!;
-        _drop(entry);
-        final fallback = _fallbacks.remove(key);
-        if (fallback != null) _drop(fallback);
+    if (cost <= maxBytes - bytes - reservedBytes) return;
+    for (final slot in _slots.values) {
+      if (slot.key != protected &&
+          slot.image != null &&
+          !_views.values.any((view) => view.visible.contains(slot.key))) {
+        _discardPixels(slot);
+        if (cost <= maxBytes - bytes - reservedBytes) return;
       }
     }
-    // Broad previews for visible sources stay alive through navigation. A
-    // temporarily sharp crop must not make the following pan lose its base.
   }
-
-  // Rotation is an outer transform: the transparent source pixels do not
-  // change. Tiny singular-value rounding must not request another image.
-  bool needsRaster(Object key, double pixelScale, double rotation) =>
-      (_entries[key]?.scale ?? 0) * 1.01 < pixelScale;
 
   static double samplingDensity(double density, {required bool settled}) =>
       settled
@@ -127,12 +138,36 @@ class InkRasterCache extends ChangeNotifier {
     double density, {
     required bool settled,
   }) =>
-      (_entries[key]?.scale ?? 0) * (settled ? 1.01 : math.sqrt2 * 1.000001) <
+      (_slots[key]?.image?.scale ?? 0) *
+              (settled ? 1.01 : math.sqrt2 * 1.000001) <
           density ||
-      (_entries[key]?.scale ?? 0) > density * 2;
+      (_slots[key]?.image?.scale ?? 0) > density * 2;
+
+  // For a complete, stationary source the next camera position has nothing
+  // to predict. Don't replace a fulfilled request with two new paint closures.
+  bool hasCompleteRaster(
+    Object key,
+    ui.Size size,
+    double scale, {
+    required bool settled,
+  }) {
+    final slot = _slots[key];
+    final image = slot?.image;
+    if (slot == null ||
+        image == null ||
+        slot.active != null ||
+        slot.demand?.prefetch != false ||
+        _queue.contains(slot)) {
+      return false;
+    }
+    final minimum = settled ? scale : scale / math.sqrt2;
+    return image.scale * 1.01 >= minimum &&
+        image.scale <= samplingDensity(scale, settled: settled) * 2 &&
+        _contains(image.region, ui.Offset.zero & size);
+  }
 
   bool covers(Object key, ui.Rect visible) {
-    final entry = _entries[key];
+    final entry = _slots[key]?.image;
     return entry != null && _contains(entry.region, visible);
   }
 
@@ -152,7 +187,6 @@ class InkRasterCache extends ChangeNotifier {
     double? paperPixelScale,
     required double rotation,
     bool canRasterize = true,
-    bool canCreateRaster = false,
     ui.Rect? viewport,
     bool refineDuringMotion = false,
     required void Function(ui.Canvas) draw,
@@ -171,57 +205,30 @@ class InkRasterCache extends ChangeNotifier {
         !origin.dy.isFinite) {
       return false;
     }
-    if (viewport != null) {
-      return _paintVisible(
-        canvas,
-        key,
-        size,
-        origin,
-        pixelScale,
-        paperScale,
-        viewport,
-        canRasterize || canCreateRaster || refineDuringMotion,
-        canRasterize,
-        draw,
-        prepareVector,
+    final bounds = ui.Offset.zero & size;
+    final visible = viewport?.intersect(bounds) ?? bounds;
+    if (visible.isEmpty || !visible.isFinite) return true;
+    if (canRasterize || refineDuringMotion) {
+      requestVisible(
+        key: key,
+        size: size,
+        origin: origin,
+        pixelScale: pixelScale,
+        paperPixelScale: paperScale,
+        viewport: viewport ?? bounds,
+        settled: canRasterize,
+        draw: draw,
+        prepareVector: prepareVector,
       );
     }
-    var entry = _entries[key];
-    if (entry == null ||
-        (canRasterize && needsRaster(key, pixelScale, rotation))) {
-      if (entry == null && !canRasterize && !canCreateRaster) return false;
-      final region = _pixelRegion(ui.Offset.zero & size, origin, pixelScale);
-      final width = (region.width * pixelScale).round();
-      final height = (region.height * pixelScale).round();
-      final cost = width * height * 8;
-      if (width <= 4096 &&
-          height <= 4096 &&
-          cost <= maxBytes - bytes - reservedBytes + (entry?.bytes ?? 0)) {
-        final recorder = ui.PictureRecorder();
-        ui.Picture? picture;
-        try {
-          draw(
-            ui.Canvas(recorder)
-              ..scale(pixelScale)
-              ..translate(-region.left, -region.top),
-          );
-          picture = recorder.endRecording();
-          final image = picture.toImageSync(width, height);
-          final next = _InkRaster(image, pixelScale, cost, region, paperScale);
-          _replace(key, next);
-          entry = next;
-        } finally {
-          if (recorder.isRecording) recorder.endRecording().dispose();
-          picture?.dispose();
-        }
-      }
-      // An oversized or unaffordable refinement never destroys a usable image.
-      if (entry == null) return false;
-    } else {
-      hits++;
-    }
-    _drawImage(canvas, entry);
-    return true;
+    return _paintEntry(
+      canvas,
+      _slots[key]?.image,
+      visible,
+      bounds,
+      draw,
+      fallback: _slots[key]?.preview,
+    );
   }
 
   static ui.Rect _pixelRegion(ui.Rect region, ui.Offset origin, double scale) =>
@@ -252,14 +259,14 @@ class InkRasterCache extends ChangeNotifier {
     final bounds = ui.Offset.zero & size;
     final visible = viewport.intersect(bounds);
     if (visible.isEmpty || !visible.isFinite) return;
-    final previous = _demands[key];
+    final slot = _slot(key);
+    final previous = slot.demand;
     final now = _clock.elapsedMilliseconds;
     var coverage = visible;
     var observedAt = now;
     if (!prefetch && !settled && previous != null && !previous.prefetch) {
       if (viewport == previous.view) {
-        // Build and paint register the same input. Preserve the forecast instead
-        // of erasing it on publication-driven repaints at a stationary pointer.
+        // Repeated requests at a stationary pointer keep the last forecast.
         coverage = previous.coverage.intersect(bounds);
         observedAt = previous.observedAt;
       } else if ((viewport.width - previous.view.width).abs() <
@@ -285,10 +292,8 @@ class InkRasterCache extends ChangeNotifier {
     final region = prefetch
         ? visible
         : coverage.inflate(96 / pixelScale).intersect(bounds);
-    final owner = _owners.putIfAbsent(key, Object.new);
     final request = _RasterRequest(
-      key,
-      owner,
+      slot,
       region,
       scale,
       paperPixelScale * scale / pixelScale,
@@ -303,20 +308,38 @@ class InkRasterCache extends ChangeNotifier {
       origin: origin,
       prepareVector: prepareVector,
     );
-    _demands[key] = request;
-    if (_ready(request)) {
-      _queued.remove(key);
+    if (previous != null &&
+        previous.sameDemand(request) &&
+        (slot.image != null ||
+            slot.active != null ||
+            _blocked.contains(slot) ||
+            _queue.contains(slot))) {
       return;
     }
-    final active = _active[key];
-    if (active != null && _requestCovers(active, request)) return;
-    // A blocked request waits for capacity changes instead of spinning timers.
-    if (previous == null ||
-        !previous.sameDemand(request) ||
-        _queued.containsKey(key)) {
-      _queued[key] = request;
-      _schedule();
+    slot.demand = request;
+    _blocked.remove(slot);
+    _enqueue(slot);
+    _schedule();
+  }
+
+  // Prioritize a demand only when it changes. Publishing an atlas should
+  // never sort every remaining stroke or scan a page of completed requests.
+  void _enqueue(_RasterSlot slot) {
+    _queue.remove(slot);
+    final request = slot.demand;
+    if (request == null) return;
+    if (_ready(request)) {
+      // The demand can outlive hundreds of later edits. Its callbacks capture
+      // the painter and the entire page revision that requested the image.
+      request.draw = null;
+      request.prepareVector = null;
+      return;
     }
+    if (slot.active case final active? when _requestCovers(active, request)) {
+      return;
+    }
+    slot.priority = _urgency(request);
+    _queue.add(slot);
   }
 
   static ui.Rect _refillThreshold(_RasterRequest request) {
@@ -336,7 +359,7 @@ class InkRasterCache extends ChangeNotifier {
       _contains(a.region, _refillThreshold(b));
 
   bool _satisfied(_RasterRequest request) {
-    final entry = _entries[request.key];
+    final entry = request.slot.image;
     return entry != null &&
         entry.scale * 1.01 >= request.minimumScale &&
         (request.prefetch || entry.scale <= request.scale * 2) &&
@@ -345,63 +368,20 @@ class InkRasterCache extends ChangeNotifier {
 
   bool _ready(_RasterRequest request) =>
       _satisfied(request) &&
-      _contains(_entries[request.key]!.region, _refillThreshold(request));
+      _contains(request.slot.image!.region, _refillThreshold(request));
 
-  void _retryDemands({Set<Object> excluded = const {}}) {
-    if (_disposed) return;
-    for (final request in _demands.values) {
-      if (!request.prefetch &&
-          !excluded.contains(request.key) &&
-          !_ready(request) &&
-          !_active.containsKey(request.key)) {
-        _queued[request.key] = request;
-      }
+  void _resumeBlocked() {
+    if (_disposed || _blocked.isEmpty) return;
+    for (final slot in _blocked) {
+      _enqueue(slot);
     }
+    _blocked.clear();
     _schedule();
-  }
-
-  bool _paintVisible(
-    ui.Canvas canvas,
-    Object key,
-    ui.Size size,
-    ui.Offset origin,
-    double density,
-    double paperScale,
-    ui.Rect viewport,
-    bool mayRefine,
-    bool settled,
-    void Function(ui.Canvas) draw,
-    InkRasterPreparation? prepareVector,
-  ) {
-    final bounds = ui.Offset.zero & size;
-    final visible = viewport.intersect(bounds);
-    if (visible.isEmpty || !visible.isFinite) return true;
-    if (mayRefine) {
-      requestVisible(
-        key: key,
-        size: size,
-        origin: origin,
-        pixelScale: density,
-        paperPixelScale: paperScale,
-        viewport: viewport,
-        settled: settled,
-        draw: draw,
-        prepareVector: prepareVector,
-      );
-    }
-    return _paintEntry(
-      canvas,
-      _entries[key],
-      visible,
-      bounds,
-      draw,
-      fallback: _fallbacks[key],
-    );
   }
 
   double _urgency(_RasterRequest request) {
     if (request.prefetch) return -1000;
-    final entry = _entries[request.key];
+    final entry = request.slot.image;
     if (entry == null) {
       final pixels =
           request.visible.width *
@@ -459,7 +439,7 @@ class InkRasterCache extends ChangeNotifier {
     }
     if (scale <= 0 || !scale.isFinite) return null;
     region = _pixelRegion(region, request.origin, scale);
-    final entry = _entries[request.key];
+    final entry = request.slot.image;
     final shrinking = entry != null && entry.scale > request.scale * 2;
     if (entry != null &&
         !shrinking &&
@@ -474,12 +454,11 @@ class InkRasterCache extends ChangeNotifier {
       return null;
     }
     return _RasterRequest(
-      request.key,
-      request.owner,
+      request.slot,
       region,
       scale,
       request.paperScale * scale / request.scale,
-      request.draw,
+      request.draw!,
       visible: request.visible,
       coverage: request.coverage,
       view: request.view,
@@ -583,7 +562,7 @@ class InkRasterCache extends ChangeNotifier {
   }
 
   void _schedule() {
-    if (_disposed || _active.isNotEmpty || _timer != null || _queued.isEmpty) {
+    if (_disposed || _activeCount != 0 || _timer != null || _queue.isEmpty) {
       return;
     }
     final delay = math.max(0, 8 - (_clock.elapsedMilliseconds - _lastStart));
@@ -594,10 +573,8 @@ class InkRasterCache extends ChangeNotifier {
   }
 
   Future<void> _buildNext() async {
-    if (_disposed || _queued.isEmpty) return;
-    final requests = _queued.values.toList()
-      ..sort((a, b) => _urgency(b).compareTo(_urgency(a)));
-    final first = requests.first;
+    if (_disposed || _queue.isEmpty) return;
+    final first = _queue.first.demand!;
     final desiredCost =
         ((first.region.width * first.scale).round() + 4) *
         ((first.region.height * first.scale).round() + 4) *
@@ -606,15 +583,15 @@ class InkRasterCache extends ChangeNotifier {
     _makeRoom(reserve + math.min(maxBytes ~/ 3, desiredCost), first.key);
     final slots = <(_RasterRequest, int, int, int)>[];
     var width = 0, height = 0;
-    final available = maxBytes - reserve - bytes;
-    for (final desired in requests) {
-      if (_ready(desired)) {
-        _queued.remove(desired.key);
-        continue;
-      }
+    final bytesBeforeBatch = bytes;
+    final available = maxBytes - reserve - bytesBeforeBatch;
+    while (_queue.isNotEmpty) {
+      final slot = _queue.first;
+      final desired = slot.demand!;
       final request = _fitRequest(desired, available);
       if (request == null) {
-        _queued.remove(desired.key);
+        _queue.remove(slot);
+        if (!desired.prefetch) _blocked.add(slot);
         continue;
       }
       final w = (request.region.width * request.scale).round() + 4;
@@ -624,17 +601,21 @@ class InkRasterCache extends ChangeNotifier {
       final batchLimit = math.max(1024 * 1024, w * h * 8);
       if (nextHeight > 4096 || cost > available || cost > batchLimit) {
         if (slots.isNotEmpty) break;
-        _queued.remove(desired.key);
+        _queue.remove(slot);
+        if (!desired.prefetch) _blocked.add(slot);
         continue;
       }
+      _queue.remove(slot);
+      slot.active = request;
       slots.add((request, height, w, h));
       width = nextWidth;
       height = nextHeight;
-      // Cached vectors are cheap to record but pencil tessellation still costs
-      // raster time. Keep interactive GPU jobs small as well as yielding Dart.
+      // Cap interactive work by surface area. Two tiny handwriting strokes
+      // should not consume the same 8 ms dispatch interval as two large crops.
       if (!first.settled &&
           request.prepareVector != null &&
-          slots.length == 2) {
+          slots.length >= 2 &&
+          cost >= 64 * 1024) {
         break;
       }
       if (slots.length == 32) break;
@@ -643,27 +624,18 @@ class InkRasterCache extends ChangeNotifier {
       _schedule();
       return;
     }
-    for (final slot in slots) {
-      _queued.remove(slot.$1.key);
-      _active[slot.$1.key] = slot.$1;
-    }
+    _activeCount = slots.length;
     _lastStart = _clock.elapsedMilliseconds;
     reservedBytes = width * height * 8;
     final recorder = ui.PictureRecorder();
     ui.Picture? picture;
-    final recorded = <Object>{};
-    final failed = <Object>{};
-    bool currentOverlap(_RasterRequest request, _RasterRequest latest) =>
-        request.region.overlaps(latest.visible);
+    final recorded = <_RasterSlot>{};
+    final failed = <_RasterSlot>{};
     bool stillRelevant(_RasterRequest request) {
-      final latest = _demands[request.key];
-      if (_disposed ||
-          !identical(_owners[request.key], request.owner) ||
-          latest == null) {
-        return false;
-      }
-      final preview = request.prefetch && !_entries.containsKey(request.key);
-      return currentOverlap(request, latest) &&
+      final latest = request.slot.demand;
+      if (_disposed || latest == null) return false;
+      final preview = request.prefetch && request.slot.image == null;
+      return request.region.overlaps(latest.visible) &&
           // Capacity fitting may lower the raster density well below the
           // original demand. Compare demand with demand when rejecting stale
           // jobs; otherwise a valid budget-fitted first image is discarded
@@ -674,7 +646,7 @@ class InkRasterCache extends ChangeNotifier {
     }
 
     bool preservesVisiblePixels(_RasterRequest request, _RasterRequest latest) {
-      final old = _entries[request.key];
+      final old = request.slot.image;
       if (old == null) return true;
       final needed = old.region.intersect(latest.visible);
       if (needed.isEmpty) return true;
@@ -683,7 +655,7 @@ class InkRasterCache extends ChangeNotifier {
           old.scale <= latest.scale * 2) {
         return false;
       }
-      final fallback = _fallbacks[request.key];
+      final fallback = request.slot.preview;
       final retained =
           fallback != null && _contains(request.region, fallback.region)
           ? null
@@ -711,7 +683,7 @@ class InkRasterCache extends ChangeNotifier {
           canvas.clipRect(padded);
           final prepare = request.prepareVector;
           if (prepare == null) {
-            request.draw(canvas);
+            request.draw!(canvas);
           } else {
             final prepared = await prepare(padded, (microseconds) {
               _reportWorkSlice(microseconds);
@@ -731,13 +703,13 @@ class InkRasterCache extends ChangeNotifier {
             // Preparation reports synchronous slices, not asynchronous waits.
             slice.reset();
           }
-          recorded.add(request.key);
+          recorded.add(request.slot);
         } on _RasterObsolete {
           // The newest demand is already retained; do not waste the rest of
           // this batch on a crop that just moved offscreen or became obsolete.
         } catch (_) {
           failures++;
-          failed.add(request.key);
+          failed.add(request.slot);
         } finally {
           canvas.restore();
           // A cancelled preparation also awaited other event-loop work. Never
@@ -763,7 +735,7 @@ class InkRasterCache extends ChangeNotifier {
       picture = recorder.endRecording();
       var actualWidth = 0, actualHeight = 0;
       for (final (request, top, w, h) in slots) {
-        if (recorded.contains(request.key)) {
+        if (recorded.contains(request.slot)) {
           actualWidth = math.max(actualWidth, w);
           actualHeight = math.max(actualHeight, top + h);
         }
@@ -771,18 +743,17 @@ class InkRasterCache extends ChangeNotifier {
       final image = await picture.toImage(actualWidth, actualHeight);
       reservedBytes = 0;
       final surface = _RasterSurface(image, actualWidth * actualHeight * 8);
-      final published = <Object>[];
+      final published = <_RasterSlot>[];
       for (final (request, top, _, _) in slots) {
-        final latest = _demands[request.key];
-        if (recorded.contains(request.key) &&
+        final latest = request.slot.demand;
+        if (recorded.contains(request.slot) &&
             !_disposed &&
-            identical(_owners[request.key], request.owner) &&
             latest != null &&
-            currentOverlap(request, latest) &&
+            request.region.overlaps(latest.visible) &&
             preservesVisiblePixels(request, latest) &&
             !_ready(latest)) {
           _replace(
-            request.key,
+            request.slot,
             _InkRaster.onSurface(
               surface,
               request.scale,
@@ -792,13 +763,13 @@ class InkRasterCache extends ChangeNotifier {
                   ui.Offset(2 / request.scale, (top + 2) / request.scale),
             ),
           );
-          if (!latest.prefetch) published.add(request.key);
+          if (!latest.prefetch) published.add(request.slot);
         }
       }
       if (surface.references == 0) image.dispose();
       // All members own the surface before any callback can release an entry.
-      for (final key in published) {
-        _changes[key]?.notifyListeners();
+      for (final slot in published) {
+        slot.changes?.notifyListeners();
       }
       if (!_disposed) notifyListeners();
     } catch (_) {
@@ -809,20 +780,19 @@ class InkRasterCache extends ChangeNotifier {
       if (recorder.isRecording) recorder.endRecording().dispose();
       picture?.dispose();
       reservedBytes = 0;
-      // A latency cutoff may leave admitted slots unrecorded. Nearby previews
-      // are intentionally not globally retried, so return these original tasks
-      // explicitly rather than silently losing them with the active batch.
+      _activeCount = 0;
       for (final (request, _, _, _) in slots) {
-        if (!recorded.contains(request.key) &&
-            !failed.contains(request.key) &&
-            stillRelevant(request)) {
-          _queued[request.key] = _demands[request.key]!;
+        final slot = request.slot;
+        slot.active = null;
+        final latest = slot.demand;
+        if (latest == null || failed.contains(request.slot)) continue;
+        // Refresh only this batch: a newer viewport can supersede an active
+        // request, and a cooperative yield can leave atlas members undrawn.
+        if (!latest.prefetch || !recorded.contains(request.slot)) {
+          _enqueue(slot);
         }
       }
-      _active.clear();
-      // Publication may have freed a large old surface. Retry demands at their
-      // original target density, not a previously budget-degraded density.
-      _retryDemands(excluded: failed);
+      if (bytes < bytesBeforeBatch) _resumeBlocked();
       _schedule();
     }
   }
@@ -843,78 +813,72 @@ class InkRasterCache extends ChangeNotifier {
       old.region.width * old.region.height > next.width * next.height * 1.25 &&
       (retained == null || _contains(old.region, retained.region));
 
-  void _replace(Object key, _InkRaster next) {
-    final old = _entries[key];
-    _entries[key] = next;
+  void _replace(_RasterSlot slot, _InkRaster next) {
+    final old = slot.image;
+    slot.image = next;
     if (next.surface.references++ == 0) bytes += next.surface.bytes;
-    final fallback = _fallbacks[key];
-    if (fallback != null && _contains(next.region, fallback.region)) {
-      _fallbacks.remove(key);
+    if (slot.preview case final fallback?
+        when _contains(next.region, fallback.region)) {
       _drop(fallback);
+      slot.preview = null;
     }
-    final retained = _fallbacks[key];
-    if (old != null && _keepOldPreview(old, next.region, retained)) {
-      if (retained != null) _drop(retained);
-      _fallbacks[key] = old;
+    if (old != null && _keepOldPreview(old, next.region, slot.preview)) {
+      if (slot.preview case final preview?) _drop(preview);
+      slot.preview = old;
     } else if (old != null) {
       _drop(old);
     }
-    builds++;
-    next.generation = builds;
-    _peakPaperScale[key] = math.max(_peakPaperScale[key] ?? 0, next.paperScale);
+    next.generation = ++builds;
+    slot.peakPaperScale = math.max(slot.peakPaperScale ?? 0, next.paperScale);
+  }
+
+  void _discardPixels(_RasterSlot slot) {
+    if (slot.image case final image?) _drop(image);
+    if (slot.preview case final preview?) _drop(preview);
+    slot.image = slot.preview = null;
   }
 
   void release(Object key) {
-    final changes = _changes.remove(key);
-    // A publication listener may release its own source. Finish that dispatch
-    // before disposing its notifier; new owners receive a different notifier.
-    if (changes != null) scheduleMicrotask(changes.dispose);
-    _owners.remove(key);
-    _peakPaperScale.remove(key);
-    _queued.remove(key);
-    _demands.remove(key);
-    vectorFallbackMicros.remove(key);
-    vectorFallbackCalls.remove(key);
+    final slot = _slots.remove(key);
+    if (slot == null) return;
+    _withdraw(slot);
+    if (slot.changes case final changes?) {
+      // A listener may release its own source during publication.
+      slot.changes = null;
+      scheduleMicrotask(changes.dispose);
+    }
     final previousBytes = bytes;
-    final entry = _entries.remove(key);
-    if (entry != null) _drop(entry);
-    final fallback = _fallbacks.remove(key);
-    if (fallback != null) _drop(fallback);
-    // Native retained groups are composed of per-stroke raster leaves. Dropping
-    // a group without pixels, or one member of a shared atlas, frees no capacity.
-    // Retry blocked demands only when the last surface reference is released.
-    if (bytes < previousBytes) _retryDemands();
+    _discardPixels(slot);
+    if (bytes < previousBytes) _resumeBlocked();
   }
 
   @override
   void dispose() {
     _disposed = true;
     _timer?.cancel();
-    _timer = null;
-    _owners.clear();
-    _peakPaperScale.clear();
-    _queued.clear();
-    _demands.clear();
-    vectorFallbackMicros.clear();
-    vectorFallbackCalls.clear();
-    _visibility.clear();
-    _requestedByOwner.clear();
-    _visible.clear();
-    for (final changes in _changes.values) {
-      changes.dispose();
+    _queue.clear();
+    _blocked.clear();
+    _views.clear();
+    for (final slot in _slots.values) {
+      slot.demand = null;
+      slot.changes?.dispose();
+      _discardPixels(slot);
     }
-    _changes.clear();
-    for (final entry in _entries.values) {
-      _drop(entry);
-    }
-    _entries.clear();
-    for (final fallback in _fallbacks.values) {
-      _drop(fallback);
-    }
-    _fallbacks.clear();
-    bytes = 0;
+    _slots.clear();
     super.dispose();
   }
+}
+
+class _RasterSlot {
+  _RasterSlot(this.key, this.order);
+  final Object key;
+  final int order;
+  double priority = 0;
+  double? peakPaperScale;
+  ChangeNotifier? changes;
+  _RasterRequest? demand, active;
+  _InkRaster? image, preview;
+  int fallbackCalls = 0, fallbackMicros = 0;
 }
 
 class _RasterSurface {
@@ -925,16 +889,6 @@ class _RasterSurface {
 }
 
 class _InkRaster {
-  _InkRaster(
-    ui.Image image,
-    this.scale,
-    int bytes,
-    this.region,
-    this.paperScale, {
-    ui.Offset? imageOrigin,
-  }) : surface = _RasterSurface(image, bytes),
-       gutter = 0,
-       imageOrigin = imageOrigin ?? region.topLeft;
   _InkRaster.onSurface(
     this.surface,
     this.scale,
@@ -945,8 +899,6 @@ class _InkRaster {
   final _RasterSurface surface;
   final int gutter;
   ui.Image get image => surface.image;
-  // Replacing one atlas member cannot reclaim a surface still used by others.
-  int get bytes => surface.references == 1 ? surface.bytes : 0;
   final double scale, paperScale;
   final ui.Rect region;
   final ui.Offset imageOrigin;
@@ -955,8 +907,7 @@ class _InkRaster {
 
 class _RasterRequest {
   _RasterRequest(
-    this.key,
-    this.owner,
+    this.slot,
     this.region,
     this.scale,
     this.paperScale,
@@ -971,16 +922,17 @@ class _RasterRequest {
     required this.origin,
     this.prepareVector,
   });
-  final Object key, owner;
+  final _RasterSlot slot;
+  Object get key => slot.key;
   final ui.Rect region;
   final double scale, paperScale;
-  final void Function(ui.Canvas) draw;
+  void Function(ui.Canvas)? draw;
   final ui.Rect visible, coverage, view;
   final int observedAt;
   final ui.Offset origin;
   final bool settled, prefetch;
   final double minimumScale;
-  final InkRasterPreparation? prepareVector;
+  InkRasterPreparation? prepareVector;
   bool sameDemand(_RasterRequest other) =>
       region == other.region &&
       visible == other.visible &&

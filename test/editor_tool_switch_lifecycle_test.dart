@@ -16,6 +16,7 @@ import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -28,20 +29,8 @@ void main() {
       'native double tap restores the visible tool (cancelled=$cancelled)',
       (tester) async {
         if (Platform.environment.containsKey('ERASER_BUFFER_CAPTURE')) {
-          tester.view.physicalSize = const Size(1100, 850);
-          tester.view.devicePixelRatio = 1;
-          addTearDown(tester.view.reset);
-          await tester.runAsync(() async {
-            for (final font in {
-              'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-              'packages/lucide_icons_flutter/Lucide':
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-            }.entries) {
-              await (FontLoader(
-                font.key,
-              )..addFont(loadFontFixture(font.value))).load();
-            }
-          });
+          tester.useView(const Size(1100, 850));
+          await tester.runAsync(loadTestFonts);
         }
         final banners = <String>[];
         messenger.setMockMethodCallHandler(channel, (call) async {
@@ -141,9 +130,7 @@ void main() {
       const samples = MethodChannel('lightweight_notes/pencil_samples');
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      tester.view.physicalSize = const Size(2200, 1800);
-      tester.view.devicePixelRatio = 2;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(2200, 1800), pixelRatio: 2);
       final firstRead = Completer<Map<String, Object>>();
       final claimed = <int>[];
       final banners = <String>[];

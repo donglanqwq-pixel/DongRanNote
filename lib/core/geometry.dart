@@ -66,31 +66,36 @@ Rect boundsOfPoints(Iterable<Offset> points) {
 }
 
 Rect objectBounds(NoteObject object) {
-  final b = boundsOfPoints(
-    (object.type == ObjectType.shape && object.shape == ShapeKind.arrow
-            ? [
-                Offset.zero,
-                Offset(object.width, object.height),
-                ...arrowHeadPoints(object),
-              ]
-            : [
-                Offset.zero,
-                Offset(object.width, 0),
-                Offset(object.width, object.height),
-                Offset(0, object.height),
-              ])
-        .map((p) => objectToPage(object, p)),
-  );
-  final radius = object.type == ObjectType.ink
+  final type = object.type;
+  final Rect bounds;
+  if (type == ObjectType.shape && object.shape == ShapeKind.arrow) {
+    bounds = boundsOfPoints(
+      [
+        Offset.zero,
+        Offset(object.width, object.height),
+        ...arrowHeadPoints(object),
+      ].map((p) => objectToPage(object, p)),
+    );
+  } else {
+    // Project the two half-axes instead of rotating all four corners.
+    final center = object.center;
+    final x = object.width.abs() / 2 * object.scaleX.abs();
+    final y = object.height.abs() / 2 * object.scaleY.abs();
+    final angle = object.rotation;
+    final c = angle == 0 ? 1.0 : math.cos(angle).abs();
+    final s = angle == 0 ? 0.0 : math.sin(angle).abs();
+    final half = Offset(x * c + y * s, x * s + y * c);
+    bounds = Rect.fromPoints(center - half, center + half);
+  }
+  if (type != ObjectType.ink && type != ObjectType.shape) return bounds;
+  final radius = type == ObjectType.ink
       ? inkRadiusFactor(object.brushPreset)
       : 0.5;
-  return object.type == ObjectType.ink || object.type == ObjectType.shape
-      ? b.inflate(
-          object.strokeWidth *
-              math.max(object.scaleX.abs(), object.scaleY.abs()) *
-              radius,
-        )
-      : b;
+  return bounds.inflate(
+    object.strokeWidth *
+        math.max(object.scaleX.abs(), object.scaleY.abs()) *
+        radius,
+  );
 }
 
 /// Maximum nib radius in multiples of brush width, including full side contact.
@@ -333,9 +338,13 @@ bool hitTestObject(NoteObject object, Offset point, {double tolerance = 6}) {
 
 /// Intersecting a lasso is sufficient; a long stroke is selectable even when
 /// neither endpoint falls inside the polygon.
-bool objectIntersectsLasso(NoteObject object, List<Offset> polygon) {
+bool objectIntersectsLasso(
+  NoteObject object,
+  List<Offset> polygon, {
+  Rect? polygonBounds,
+}) {
   if (polygon.length < 3) return false;
-  final box = boundsOfPoints(polygon);
+  final box = polygonBounds ?? boundsOfPoints(polygon);
   if (!objectBounds(object).overlaps(box) && !box.contains(object.center)) {
     return false;
   }
@@ -432,26 +441,27 @@ bool objectIntersectsLasso(NoteObject object, List<Offset> polygon) {
 class SpatialIndex {
   SpatialIndex({this.cellSize = 96});
   final double cellSize;
-  final Map<String, Set<String>> _cells = {};
+  final Map<(int, int), Set<String>> _cells = {};
   final Map<String, Rect> _bounds = {};
-  final Map<String, List<String>> _objectCells = {};
   final Set<String> _overflow = {};
   int get length => _bounds.length;
   bool containsId(String id) => _bounds.containsKey(id);
   void clear() {
     _cells.clear();
     _bounds.clear();
-    _objectCells.clear();
     _overflow.clear();
   }
 
-  Iterable<String> _keys(Rect r) sync* {
+  int _cellBudget(Rect r) =>
+      ((r.width / cellSize).ceil() + 2) * ((r.height / cellSize).ceil() + 2);
+
+  Iterable<(int, int)> _keys(Rect r) sync* {
     final l = (r.left / cellSize).floor(), t = (r.top / cellSize).floor();
     final right = (r.right / cellSize).floor(),
         bottom = (r.bottom / cellSize).floor();
     for (var x = l; x <= right; x++) {
       for (var y = t; y <= bottom; y++) {
-        yield '$x,$y';
+        yield (x, y);
       }
     }
   }
@@ -464,57 +474,42 @@ class SpatialIndex {
   }
 
   void insert(NoteObject object) {
-    remove(object.id);
-    final b = objectBounds(object);
-    _bounds[object.id] = b;
-    final count =
-        ((b.width / cellSize).ceil() + 2) * ((b.height / cellSize).ceil() + 2);
-    if (count > 4096) {
-      _overflow.add(object.id);
+    final id = object.id;
+    remove(id);
+    final bounds = _bounds[id] = objectBounds(object);
+    if (_cellBudget(bounds) > 4096) {
+      _overflow.add(id);
       return;
     }
-    final keys = _keys(b).toList();
-    _objectCells[object.id] = keys;
-    for (final key in keys) {
-      (_cells[key] ??= {}).add(object.id);
+    for (final key in _keys(bounds)) {
+      (_cells[key] ??= {}).add(id);
     }
   }
 
   void remove(String id) {
-    final keys = _objectCells.remove(id);
-    if (keys != null) {
-      for (final key in keys) {
-        final ids = _cells[key];
-        ids?.remove(id);
-        if (ids?.isEmpty ?? false) _cells.remove(key);
-      }
+    // The stored rectangle and fixed cell size already describe membership.
+    final bounds = _bounds.remove(id);
+    if (bounds == null || _overflow.remove(id)) return;
+    for (final key in _keys(bounds)) {
+      final ids = _cells[key]!..remove(id);
+      if (ids.isEmpty) _cells.remove(key);
     }
-    _bounds.remove(id);
-    _overflow.remove(id);
   }
 
   Set<String> query(Rect region) {
-    final count =
-        ((region.width / cellSize).ceil() + 2) *
-        ((region.height / cellSize).ceil() + 2);
-    if (count > 16384) {
-      return _bounds.entries
-          .where(
-            (e) => e.value.overlaps(region) || region.contains(e.value.center),
-          )
-          .map((e) => e.key)
-          .toSet();
+    final ids = <String>{};
+    if (_cellBudget(region) > 16384) {
+      ids.addAll(_bounds.keys);
+    } else {
+      ids.addAll(_overflow);
+      for (final key in _keys(region)) {
+        if (_cells[key] case final cell?) ids.addAll(cell);
+      }
     }
-    final ids = <String>{..._overflow};
-    for (final key in _keys(region)) {
-      ids.addAll(_cells[key] ?? const <String>{});
-    }
-    return ids
-        .where(
-          (id) =>
-              _bounds[id]!.overlaps(region) ||
-              region.contains(_bounds[id]!.center),
-        )
-        .toSet();
+    ids.removeWhere((id) {
+      final bounds = _bounds[id]!;
+      return !bounds.overlaps(region) && !region.contains(bounds.center);
+    });
+    return ids;
   }
 }

@@ -75,9 +75,7 @@ void main() {
       const id = 'note-export_original';
       expect(await send(id), isTrue);
       expect(await outbox.stagingDirectory.list().toList(), isEmpty);
-      final first = NoteFileTransfer.fromJson(
-        noteFileTransferSnapshot(store, id)!,
-      );
+      final first = noteFileTransferSnapshot(store, id)!;
       expect(first.stage, NoteFileDeliveryStage.queued);
       expect(first.canCancel, isTrue);
       expect(first.recipient.deviceId, 'target');
@@ -100,8 +98,8 @@ void main() {
       store.close();
       store = sdk.openBatchStore(options());
       final restored = noteFileTransferSnapshots(store).single;
-      expect(restored['requestId'], id);
-      expect((restored['recipient'] as Map)['deviceId'], 'target');
+      expect(restored.requestId, id);
+      expect(restored.recipient.deviceId, 'target');
       expect(
         store.dispatchPlan(id)!.targets.single.installationId,
         'gs-install',
@@ -109,7 +107,7 @@ void main() {
       expect(store.dispatchPlan(id)!.groupId, 'group');
       expect(store.reconcile('note-export_absent'), isFalse);
       store.cancel(id);
-      expect(noteFileTransferSnapshot(store, id)!['stage'], 'cancelled');
+      expect(noteFileTransferSnapshot(store, id)!.stage.name, 'cancelled');
     },
     skip: !Platform.isWindows,
   );
@@ -125,7 +123,7 @@ void main() {
       await send('note-export_independent');
       final tasks = noteFileTransferSnapshots(store);
       expect(tasks, hasLength(1));
-      expect(tasks.single['requestId'], 'note-export_independent');
+      expect(tasks.single.requestId, 'note-export_independent');
       expect(noteFileTransferSnapshot(store, 'note-batch'), isNull);
     },
     skip: !Platform.isWindows,
@@ -155,18 +153,18 @@ void main() {
       final index = NoteSyncOutboundIndex(store);
       void expectHistory(NoteSyncOutboundIndex current) {
         final tasks = noteFileTransferSnapshots(store, index: current);
-        expect(tasks.map((task) => task['requestId']), [
+        expect(tasks.map((task) => task.requestId), [
           'note-export_active',
           'note-export_middle-active',
           'note-export_old-active',
           for (var i = 21; i >= 2; i--) 'note-export_$i',
         ]);
         expect(
-          tasks.take(3).map((task) => task['stage']),
+          tasks.take(3).map((task) => task.stage.name),
           everyElement('queued'),
         );
         expect(
-          tasks.skip(3).map((task) => task['stage']),
+          tasks.skip(3).map((task) => task.stage.name),
           everyElement('cancelled'),
         );
       }
@@ -188,7 +186,7 @@ void main() {
       noteFileTransferSnapshots(
         store,
         index: index,
-      ).map((task) => task['stage']),
+      ).map((task) => task.stage.name),
       ['queued', 'queued'],
     );
     for (var i = 0; i < 21; i++) {
@@ -198,14 +196,14 @@ void main() {
     }
     store.cancel('note-export_cancel-later');
     final tasks = noteFileTransferSnapshots(store, index: index);
-    expect(tasks.map((task) => task['requestId']), [
+    expect(tasks.map((task) => task.requestId), [
       'note-export_old-active',
       for (var i = 20; i >= 1; i--) 'note-export_completed-$i',
     ]);
-    expect(tasks.first['stage'], 'queued');
+    expect(tasks.first.stage.name, 'queued');
     // The original remains queryable even when outside the history window.
     expect(
-      noteFileTransferSnapshot(store, 'note-export_cancel-later')!['stage'],
+      noteFileTransferSnapshot(store, 'note-export_cancel-later')!.stage.name,
       'cancelled',
     );
   }, skip: !Platform.isWindows);

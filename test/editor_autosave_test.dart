@@ -10,7 +10,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/platform/close_guard.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'package:lightweight_notes/ui/settings_screen.dart' as settings;
 // ignore: depend_on_referenced_packages
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 

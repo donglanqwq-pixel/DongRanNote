@@ -1,9 +1,10 @@
+import 'support/test_view.dart';
+import 'support/font_fixtures.dart';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -18,18 +19,8 @@ void main() {
         testWidgets(
           'axis morph paints a narrow capsule not its AABB $width dark=$dark scrolled=$scrolled',
           (tester) async {
-            tester.view.physicalSize = Size(width, 844);
-            tester.view.devicePixelRatio = 1;
-            addTearDown(tester.view.reset);
-            await tester.runAsync(() async {
-              await (FontLoader('packages/lucide_icons_flutter/Lucide')
-                    ..addFont(
-                      rootBundle.load(
-                        'packages/lucide_icons_flutter/assets/lucide.ttf',
-                      ),
-                    ))
-                  .load();
-            });
+            tester.useView(Size(width, 844));
+            await tester.runAsync(() => loadTestFonts([FixtureFont.lucide]));
             final boundary = GlobalKey(), root = GlobalKey();
             final geometry = FloatingToolbarGeometry();
             await tester.pumpWidget(

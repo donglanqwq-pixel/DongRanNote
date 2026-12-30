@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -9,8 +10,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/brush_popover.dart';
 import 'package:lightweight_notes/ui/editor_dialogs.dart';
 import 'package:lightweight_notes/ui/tool_properties.dart';
-import 'package:lightweight_notes/ui/settings_screen.dart' as screen;
-import 'package:lightweight_notes/ui/settings_base.dart';
+import 'package:lightweight_notes/ui/settings_screen.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 void main() {
@@ -52,9 +52,7 @@ void main() {
   testWidgets('rendered dialog arrows and selected format glyph use Lucide', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1180, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1180, 900));
     late BuildContext context;
     await tester.pumpWidget(
       MaterialApp(
@@ -141,9 +139,7 @@ void main() {
   testWidgets(
     'standalone settings back button and all visible selector arrows use Lucide',
     (tester) async {
-      tester.view.physicalSize = const Size(1180, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1180, 900));
       final repository = await LibraryRepository.open(
         store: MemoryKeyValueStore(),
       );
@@ -160,7 +156,7 @@ void main() {
       );
       final closed = Navigator.of(context).push<void>(
         MaterialPageRoute(
-          builder: (_) => screen.SettingsScreen(repository: repository),
+          builder: (_) => SettingsScreen(repository: repository),
         ),
       );
       await tester.pumpAndSettle();

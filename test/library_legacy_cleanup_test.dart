@@ -6,6 +6,13 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/data/page_block_store.dart';
 
 class _CleanupStore extends MemoryKeyValueStore {
+  int scans = 0;
+  @override
+  Future<List<String>> keys() {
+    scans++;
+    return super.keys();
+  }
+
   final reads = <String>[];
   final deletionBatches = <Set<String>>[];
 
@@ -116,10 +123,13 @@ void main() {
         'sync/applied-v1/old': Uint8List.fromList([8]),
       });
       raw.reads.clear();
+      final scans = raw.scans;
       while (repo.hasIdleWork) {
         await repo.prepareIdleStep(() => true);
       }
       expect(raw.reads.where((key) => key.startsWith('sync/')), isEmpty);
+      expect(raw.scans, scans, reason: 'reuse the block inventory');
+      expect(raw.records.keys.where((key) => key.startsWith('sync/')), isEmpty);
       expect(await repo.readAsset(asset.id), [1, 2, 3, 4]);
       expect(
         (await repo.noteSnapshotPage(note.id, snapshot.id, 'page')).id,

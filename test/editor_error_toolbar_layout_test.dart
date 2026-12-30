@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
@@ -33,19 +32,7 @@ void main() {
             addTearDown(
               tester.platformDispatcher.clearTextScaleFactorTestValue,
             );
-            await tester.runAsync(() async {
-              await (FontLoader('NotoSansSC')..addFont(
-                    loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-                  ))
-                  .load();
-              await (FontLoader('packages/lucide_icons_flutter/Lucide')
-                    ..addFont(
-                      rootBundle.load(
-                        'packages/lucide_icons_flutter/assets/lucide.ttf',
-                      ),
-                    ))
-                  .load();
-            });
+            await tester.runAsync(loadTestFonts);
             final raw = MemoryKeyValueStore();
             final repo = await LibraryRepository.open(store: raw);
             await repo.saveSettings({

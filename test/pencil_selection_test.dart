@@ -1,9 +1,7 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
-import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -17,23 +15,13 @@ void main() {
       testWidgets('Pencil selection retains commands $theme $width', (
         tester,
       ) async {
-        tester.view.physicalSize = Size(width, 844);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
-        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 24);
-        addTearDown(tester.view.reset);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-            'MaterialIcons': 'fonts/MaterialIcons-Regular.otf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          Size(width, 844),
+          safeArea: const FakeViewPadding(top: 24, bottom: 24),
+        );
+        await tester.runAsync(
+          () => loadTestFonts([FixtureFont.sans, FixtureFont.lucide, FixtureFont.material]),
+        );
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': theme});
         final note = Notebook(
@@ -83,22 +71,10 @@ void main() {
           expect(surface.width, lessThan(570));
         }
         Future<void> capture(String stage) => tester.runAsync(() async {
-          final image =
-              await (boundary.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          try {
-            final bytes = await image.toByteData(
-              format: ui.ImageByteFormat.png,
-            );
-            final file = File(
-              'artifacts/reports/verification/pencil/selection/$theme-${width.toInt()}-$stage.png',
-            );
-            await file.parent.create(recursive: true);
-            await file.writeAsBytes(bytes!.buffer.asUint8List());
-          } finally {
-            image.dispose();
-          }
+          await saveTestFrame(
+            boundary,
+            'artifacts/reports/verification/pencil/selection/$theme-${width.toInt()}-$stage.png',
+          );
         });
         await capture('selected');
         await tester.ensureVisible(find.byTooltip('排列与对齐'));

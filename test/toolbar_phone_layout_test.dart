@@ -1,18 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
 import 'package:lightweight_notes/ui/tool_properties.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 import 'package:lightweight_notes/ui/input_tool_button.dart';
@@ -20,15 +18,7 @@ import 'package:lightweight_notes/ui/toolbar_connected_glass.dart';
 
 void main() {
   setUpAll(() async {
-    for (final entry in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(
-        entry.key,
-      )..addFont(loadFontFixture(entry.value))).load();
-    }
+    await loadTestFonts();
   });
   for (final config in [
     (390.0, 844.0, Brightness.light, 1.0),
@@ -46,10 +36,10 @@ void main() {
     testWidgets('phone toolbar layout ${config.$1}x${config.$2}', (
       tester,
     ) async {
-      tester.view.physicalSize = Size(config.$1, config.$2);
-      tester.view.devicePixelRatio = 1;
-      tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
-      addTearDown(tester.view.reset);
+      tester.useView(
+        Size(config.$1, config.$2),
+        padding: const FakeViewPadding(top: 24, bottom: 24),
+      );
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final note = await repo.createNotebook('工具比例');
       if (config.$1 == 400) {
@@ -66,23 +56,12 @@ void main() {
         const output = String.fromEnvironment('NOTE_RENDER_DIR');
         if (output.isEmpty) return;
         await tester.runAsync(() async {
-          final image =
-              await (key.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await image.toByteData(
-            format: ui.ImageByteFormat.rawRgba,
-          ))!;
-          final decoded = img.Image.fromBytes(
-            width: image.width,
-            height: image.height,
-            bytes: bytes.buffer,
-            numChannels: 4,
+          await saveTestFrame(
+            key,
+            '$output/${config.$1}x${config.$2}$suffix.jpg',
+            jpegQuality: 82,
+            rawRgba: true,
           );
-          await Directory(output).create(recursive: true);
-          await File('$output/${config.$1}x${config.$2}$suffix.jpg')
-              .writeAsBytes(img.encodeJpg(decoded, quality: 82));
-          image.dispose();
         });
       }
 

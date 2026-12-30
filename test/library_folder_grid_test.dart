@@ -1,15 +1,14 @@
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/library_actions.dart';
 
-import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:image/image.dart' as img;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -30,10 +29,7 @@ void main() {
     GlobalKey? boundary,
     TargetPlatform platform = TargetPlatform.windows,
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(size);
     await tester.pumpWidget(
       RepaintBoundary(
         key: boundary,
@@ -82,35 +78,18 @@ void main() {
     GlobalKey key,
     String name,
   ) => tester.runAsync(() async {
-    final image =
-        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-            .toImage();
-    final data = await image.toByteData(format: ui.ImageByteFormat.png);
-    final file = File(
+    await saveTestFrame(
+      key,
       'artifacts/reports/verification/library-card-no-overflow-20261125/$name.jpg',
+      jpegQuality: 88,
     );
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(
-      img.encodeJpg(img.decodePng(data!.buffer.asUint8List())!, quality: 88),
-    );
-    image.dispose();
   });
 
   for (final dark in [true, false]) {
     testWidgets('phone swipe drawer and drag to trash, dark=$dark', (
       tester,
     ) async {
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      await tester.runAsync(loadTestFonts);
 
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final folder = await repo.createFolder('课程资料');
@@ -359,17 +338,7 @@ void main() {
     testWidgets('folder baseline, selection motion and item menus $width', (
       tester,
     ) async {
-      await tester.runAsync(() async {
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              rootBundle.load(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-      });
+      await tester.runAsync(loadTestFonts);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final folder = await repo.createFolder('资料');
       final inside = await repo.createNotebook('文件夹笔记', folderId: folder.id);
@@ -650,18 +619,7 @@ void main() {
       testWidgets('shared grid ${brightness.name} $width scale 1.6', (
         tester,
       ) async {
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final folder = await repo.createFolder('课堂资料');
         final note = await repo.createNotebook('物理课堂');
@@ -732,22 +690,11 @@ void main() {
         }
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {
-          final image =
-              await (key.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          final file = File(
+          await saveTestFrame(
+            key,
             'artifacts/reports/verification/library-card-no-overflow-20261125/${brightness.name}-${width.toInt()}-1.6.jpg',
+            jpegQuality: 88,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            img.encodeJpg(
-              img.decodePng(data!.buffer.asUint8List())!,
-              quality: 88,
-            ),
-          );
-          image.dispose();
         });
         await tester.tap(find.byKey(const ValueKey('library-select')));
         await tester.pumpAndSettle();

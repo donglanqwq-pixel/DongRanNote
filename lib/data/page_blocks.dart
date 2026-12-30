@@ -206,8 +206,7 @@ class PageBlockCodec {
     Map<List<InkPoint>, PageBlockPointSource>? reusedPoints,
   }) sync* {
     if (page.objects.length > _maxObjects) _fail('对象数量超限');
-    final pageJson = page.copyWith(objects: const []).toJson()
-      ..remove('objects');
+    final pageJson = page.toJsonFields();
     _page(pageJson);
     final records = <String, Uint8List>{};
     final states = <String, _ObjectState>{};
@@ -267,11 +266,7 @@ class PageBlockCodec {
         yield null;
         continue;
       }
-      final metadata =
-          object
-              .copyWith(points: const [], inkCompacted: object.inkCompacted)
-              .toJson()
-            ..remove('points');
+      final metadata = object.toJsonFields();
       _object(metadata);
       aggregateBytes += object.points.length * _pointBytes;
       _aggregate(aggregateBytes);

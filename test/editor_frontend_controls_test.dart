@@ -1,12 +1,8 @@
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -16,36 +12,37 @@ import 'package:lightweight_notes/ui/brush_popover.dart';
 import 'package:lightweight_notes/ui/input_tool_button.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   for (final width in [390.0, 1100.0]) {
     for (final theme in ['light', 'dark']) {
       testWidgets('page rail and direct jump $width $theme', (tester) async {
-        tester.view.physicalSize = Size(width, 900);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          Size(width, 900),
+          safeArea: const FakeViewPadding(top: 44, bottom: 34),
+          textScale: 1.6,
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': theme});
         final note = await repo.createNotebook('页面控件');
         final pages = [
           for (var i = 0; i < 5; i++)
-            NotePage(id: 'control-page-$i', automaticBlank: i >= 3),
+            NotePage(
+              id: 'control-page-$i',
+              automaticBlank: i >= 3,
+              objects: [
+                if (i < 3)
+                  NoteObject(
+                    id: 'ink-$i',
+                    type: ObjectType.ink,
+                    points: const [InkPoint(40, 50), InkPoint(180, 160)],
+                  ),
+              ],
+            ),
         ];
         await repo.saveNotebook(note.copyWith(pages: pages));
         final capture = GlobalKey();
@@ -60,21 +57,11 @@ void main() {
         await tester.pumpAndSettle();
         final canvas = tester.widget<NoteCanvas>(find.byType(NoteCanvas));
         Future<void> shot(String phase) => tester.runAsync(() async {
-          final image =
-              await (capture.currentContext!.findRenderObject()!
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await image.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final out = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/frontend-toolbar-round/editor/$width-$theme-$phase.jpg',
+            jpegQuality: 86,
           );
-          await out.parent.create(recursive: true);
-          await out.writeAsBytes(
-            img.encodeJpg(img.decodePng(bytes)!, quality: 86),
-          );
-          image.dispose();
         });
         await tester.ensureVisible(find.byTooltip('更多工具'));
         await tester.tap(find.byTooltip('更多工具'));
@@ -228,9 +215,7 @@ void main() {
   testWidgets(
     'recent colors commit only the final color on closing pen panel',
     (tester) async {
-      tester.view.physicalSize = const Size(1100, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(1100, 900));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({
         'recentBrushColors': [0xff123456, 0xffabcdef],
@@ -305,9 +290,7 @@ void main() {
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    tester.view.physicalSize = const Size(1100, 900);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(1100, 900));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.createNotebook('端点拖动');
     await tester.pumpWidget(NotesApp(repository: repo));

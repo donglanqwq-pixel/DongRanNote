@@ -1,3 +1,5 @@
+import 'support/test_view.dart';
+
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -13,6 +15,7 @@ import 'package:lightweight_notes/data/media_service.dart';
 import 'package:lightweight_notes/ui/ink_raster_cache.dart';
 
 import 'retained_paper_paint_test.dart' as f;
+import 'ink_raster_progressive_test.dart' show drain;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -20,9 +23,7 @@ void main() {
   testWidgets(
     'partial clipping after zoom-out retains resolution across new fragment identities',
     (tester) async {
-      tester.view.physicalSize = const ui.Size(320, 200);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const ui.Size(320, 200));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final h = f.PaperHarness(MediaService(repo));
       final cache = InkRasterCache();
@@ -56,12 +57,19 @@ void main() {
           height: 200,
           objects: [original],
         );
-        await h.show(tester, page, rasterCache: cache, pixelScale: 3.25);
+        await h.show(
+          tester,
+          page,
+          rasterCache: cache,
+          settleRaster: true,
+          pixelScale: 3.25,
+        );
         expect(cache.builds, 1);
         await h.show(
           tester,
           page,
           rasterCache: cache,
+          settleRaster: true,
           pixelScale: .85,
           canRasterize: false,
         );
@@ -91,6 +99,7 @@ void main() {
           tester,
           clipped,
           rasterCache: cache,
+          settleRaster: true,
           pixelScale: .85,
           canRasterize: false,
           allowReplacementRaster: true,
@@ -98,8 +107,8 @@ void main() {
         final after = await h.pixels(tester);
         expect(
           cache.builds,
-          2,
-          reason: 'rebuild the changed group once at its displayed resolution',
+          3,
+          reason: 'rasterize both immutable fragments at their displayed resolution',
         );
         // Compare the same clipped geometry at the original resolution. A
         // rebased diagonal may round an edge pixel differently from its uncut
@@ -108,6 +117,7 @@ void main() {
           tester,
           clipped,
           rasterCache: referenceCache,
+          settleRaster: true,
           pixelScale: 3.25,
         );
         final reference = await h.pixels(tester);
@@ -179,9 +189,7 @@ void main() {
   testWidgets(
     'clipping does not inherit a selection texture magnification as paper scale',
     (tester) async {
-      tester.view.physicalSize = const ui.Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const ui.Size(320, 240));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final h = f.PaperHarness(MediaService(repo));
       final cache = InkRasterCache(maxBytes: 1024 * 1024);
@@ -193,12 +201,24 @@ void main() {
           height: 240,
           objects: objects,
         );
-        await h.show(tester, page, chunkSize: 1, rasterCache: cache);
+        await h.show(
+          tester,
+          page,
+          chunkSize: 1,
+          rasterCache: cache,
+          settleRaster: true,
+        );
         expect(cache.builds, 2);
         page = page.copyWith(
           objects: [objects.first.copyWith(scaleX: 8, scaleY: 8), objects.last],
         );
-        await h.show(tester, page, chunkSize: 1, rasterCache: cache);
+        await h.show(
+          tester,
+          page,
+          chunkSize: 1,
+          rasterCache: cache,
+          settleRaster: true,
+        );
         expect(cache.builds, 3);
         page = page.copyWith(
           objects: [
@@ -206,11 +226,17 @@ void main() {
             objects.last,
           ],
         );
-        await h.show(tester, page, chunkSize: 1, rasterCache: cache);
+        await h.show(
+          tester,
+          page,
+          chunkSize: 1,
+          rasterCache: cache,
+          settleRaster: true,
+        );
         expect(
           cache.builds,
-          3,
-          reason: 'shrinking retains the already detailed source texture',
+          4,
+          reason: 'the source viewport reclaims oversampling while retaining paper density history',
         );
         final target = objects.last;
         final fragments = [
@@ -226,12 +252,13 @@ void main() {
           page,
           chunkSize: 1,
           rasterCache: cache,
+          settleRaster: true,
           canRasterize: false,
           allowReplacementRaster: true,
         );
         expect(
           cache.builds,
-          5,
+          6,
           reason: 'both fragments must fit the unchanged one-MiB budget',
         );
         expect(cache.entryCount, 3);
@@ -249,11 +276,12 @@ void main() {
             ),
             chunkSize: 1,
             rasterCache: cache,
+            settleRaster: true,
             canRasterize: false,
           );
           expect(
             cache.builds,
-            5,
+            6,
             reason: 'later movement must not rebuild fragment textures',
           );
         }
@@ -271,9 +299,7 @@ void main() {
   testWidgets('live clipping previews do not allocate replacement rasters', (
     tester,
   ) async {
-    tester.view.physicalSize = const ui.Size(320, 240);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const ui.Size(320, 240));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final h = f.PaperHarness(MediaService(repo));
     final cache = InkRasterCache();
@@ -285,7 +311,7 @@ void main() {
         height: 240,
         objects: [source],
       );
-      await h.show(tester, page, rasterCache: cache);
+      await h.show(tester, page, rasterCache: cache, settleRaster: true);
       expect(cache.builds, 1);
       for (var frame = 1; frame <= 3; frame++) {
         page = page.copyWith(
@@ -293,7 +319,13 @@ void main() {
             source.copyWith(points: source.points.take(11 - frame).toList()),
           ],
         );
-        await h.show(tester, page, rasterCache: cache, canRasterize: false);
+        await h.show(
+          tester,
+          page,
+          rasterCache: cache,
+          settleRaster: true,
+          canRasterize: false,
+        );
         expect(
           cache.builds,
           1,
@@ -301,7 +333,7 @@ void main() {
         );
         await h.matches(tester, page);
       }
-      await h.show(tester, page, rasterCache: cache);
+      await h.show(tester, page, rasterCache: cache, settleRaster: true);
       expect(
         cache.builds,
         2,
@@ -320,9 +352,7 @@ void main() {
   testWidgets(
     'a low-resolution replacement does not inherit unrelated high paper scale',
     (tester) async {
-      tester.view.physicalSize = const ui.Size(320, 240);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const ui.Size(320, 240));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final h = f.PaperHarness(MediaService(repo));
       final cache = InkRasterCache(maxBytes: 256 * 1024);
@@ -353,6 +383,7 @@ void main() {
           tester,
           page,
           rasterCache: cache,
+          settleRaster: true,
           pixelScale: 4,
           chunkSize: 1,
         );
@@ -362,10 +393,11 @@ void main() {
           tester,
           page,
           rasterCache: cache,
+          settleRaster: true,
           pixelScale: 1,
           chunkSize: 1,
         );
-        expect(cache.builds, 2);
+        expect(cache.builds, 3);
         page = page.copyWith(
           objects: [
             high,
@@ -390,13 +422,14 @@ void main() {
           tester,
           page,
           rasterCache: cache,
+          settleRaster: true,
           chunkSize: 1,
           canRasterize: false,
           allowReplacementRaster: true,
         );
         expect(
           cache.builds,
-          4,
+          5,
           reason: 'both low-density fragments fit the 256-KiB budget',
         );
         expect(cache.entryCount, 3);
@@ -425,6 +458,26 @@ void main() {
       );
     }
 
+    void request(Object key, double scale) => cache.requestVisible(
+      key: key,
+      size: const ui.Size(16, 16),
+      pixelScale: scale,
+      paperPixelScale: scale,
+      viewport: const ui.Rect.fromLTWH(0, 0, 16, 16),
+      settled: true,
+      draw: draw,
+    );
+    cache.retainVisible(Object(), {'a', 'b'});
+    request('a', 1);
+    await drain(tester, cache);
+    expect(cache.builds, 1);
+    final retainedScale = cache.pixelScaleFor('a')!;
+    expect(
+      retainedScale,
+      lessThan(1),
+      reason: 'atlas gutters fit the same 4-KiB budget',
+    );
+
     final recorder = ui.PictureRecorder();
     final canvas = ui.Canvas(recorder);
     bool paint(Object key, {double scale = 1, double rotation = 0}) =>
@@ -434,33 +487,51 @@ void main() {
           size: const ui.Size(16, 16),
           pixelScale: scale,
           rotation: rotation,
+          canRasterize: false,
           draw: draw,
         );
     expect(paint('a'), isTrue);
     canvas.translate(20, 0);
     expect(paint('a'), isTrue);
     expect(draws, 1);
-    expect(cache.hits, 1);
+    expect(cache.hits, 2);
     canvas.save();
     canvas.translate(20, 0);
     expect(paint('a', scale: .5), isTrue);
     canvas.restore();
-    expect(cache.needsRaster('a', .5, 0), false);
+    expect(cache.needsVisibleRaster('a', .5, settled: true), false);
     expect(draws, 1, reason: 'zoom-out keeps the already sharper image');
-    expect(paint('b', scale: 10), isFalse);
-    expect(cache.bytes, 2048);
+    canvas.translate(40, 0);
+    expect(paint('b', scale: 10), isTrue);
+    expect(draws, 2, reason: 'an uncached source supplies its vector fallback');
+    expect(cache.contains('b'), isFalse);
+    expect(
+      cache.bytes + cache.reservedBytes,
+      lessThanOrEqualTo(cache.maxBytes),
+    );
     final picture = recorder.endRecording();
     await tester.runAsync(() async {
-      final image = await picture.toImage(40, 16);
+      final image = await picture.toImage(80, 16);
       final data = (await image.toByteData())!.buffer.asUint8List();
       expect(data[3], 0, reason: 'no opaque white backing');
-      final first = (4 * 40 + 4) * 4;
-      final second = (4 * 40 + 24) * 4;
+      final first = (4 * 80 + 4) * 4;
+      final second = (4 * 80 + 24) * 4;
+      final fallback = (4 * 80 + 64) * 4;
       expect(data.sublist(first, first + 4), data.sublist(second, second + 4));
       expect(data[first + 3], 128);
+      expect(data.sublist(fallback, fallback + 4), [112, 24, 48, 128]);
       image.dispose();
     });
     picture.dispose();
+    request('b', 10);
+    await drain(tester, cache);
+    expect(cache.contains('a'), isTrue);
+    expect(cache.pixelScaleFor('a'), retainedScale);
+    expect(
+      cache.bytes + cache.reservedBytes,
+      lessThanOrEqualTo(cache.maxBytes),
+    );
+    cache.release('b');
     cache.release('a');
     expect(cache.bytes, 0);
     cache.dispose();
@@ -469,9 +540,7 @@ void main() {
   testWidgets('budget-exhausted vector groups retain during view transforms', (
     tester,
   ) async {
-    tester.view.physicalSize = const ui.Size(320, 240);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const ui.Size(320, 240));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     final h = f.PaperHarness(MediaService(repo));
     final cache = InkRasterCache(maxBytes: 0);
@@ -482,13 +551,20 @@ void main() {
       objects: f.strokes(BrushKind.brush, 12),
     );
     try {
-      await h.show(tester, page, rasterCache: cache, canRasterize: false);
+      await h.show(
+        tester,
+        page,
+        rasterCache: cache,
+        settleRaster: true,
+        canRasterize: false,
+      );
       final original = f.runPictures(tester);
       for (var frame = 1; frame <= 5; frame++) {
         await h.show(
           tester,
           page,
           rasterCache: cache,
+          settleRaster: true,
           canRasterize: false,
           pixelScale: 1 + frame * .1,
           rotation: frame * .03,
@@ -517,9 +593,7 @@ void main() {
     testWidgets('$kind appends only rasterize tail; translate retains pixels', (
       tester,
     ) async {
-      tester.view.physicalSize = const ui.Size(320, 480);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      tester.useView(const ui.Size(320, 480));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final h = f.PaperHarness(MediaService(repo));
       final cache = InkRasterCache();
@@ -531,10 +605,10 @@ void main() {
           height: 480,
           objects: objects.take(50).toList(),
         );
-        await h.show(tester, page, rasterCache: cache);
+        await h.show(tester, page, rasterCache: cache, settleRaster: true);
         expect(
           cache.builds,
-          2,
+          50,
           reason:
               '$kind bytes=${cache.bytes}; '
               '${tester.widgetList<Positioned>(find.byType(Positioned)).map((w) => '${w.width}x${w.height}')}',
@@ -542,16 +616,22 @@ void main() {
         for (var count = 51; count <= 55; count++) {
           page = page.copyWith(objects: objects.take(count).toList());
           final before = cache.builds;
-          await h.show(tester, page, rasterCache: cache);
+          await h.show(tester, page, rasterCache: cache, settleRaster: true);
           expect(
             cache.builds - before,
             1,
-            reason: 'append must reuse the sealed 32-stroke prefix',
+            reason: 'append must reuse every unchanged immutable source',
           );
-          expect(cache.entryCount, 2);
+          expect(cache.entryCount, count);
         }
         final builds = cache.builds;
-        await h.show(tester, page, rasterCache: cache, pdfPixels: 2400);
+        await h.show(
+          tester,
+          page,
+          rasterCache: cache,
+          settleRaster: true,
+          pdfPixels: 2400,
+        );
         expect(
           cache.builds,
           builds,
@@ -567,24 +647,32 @@ void main() {
               ],
             ),
             rasterCache: cache,
+            settleRaster: true,
           );
           expect(cache.builds, builds);
         }
-        await h.show(tester, page, rasterCache: cache, pixelScale: 2);
-        expect(cache.builds, builds + 2);
         await h.show(
           tester,
           page,
           rasterCache: cache,
+          settleRaster: true,
+          pixelScale: 2,
+        );
+        expect(cache.builds, builds + 55);
+        await h.show(
+          tester,
+          page,
+          rasterCache: cache,
+          settleRaster: true,
           pixelScale: 2,
           rotation: math.pi / 6,
         );
         expect(
           cache.builds,
-          builds + 2,
+          builds + 55,
           reason: 'rotation reuses source pixels at the same density',
         );
-        await h.show(tester, page, rasterCache: cache);
+        await h.show(tester, page, rasterCache: cache, settleRaster: true);
         // Save the rendered candidate, not a mock layout, for visual review.
         final pixels = await h.pixels(tester);
         await tester.runAsync(() async {
@@ -595,7 +683,9 @@ void main() {
             numChannels: 4,
             order: img.ChannelOrder.rgba,
           );
-          final dir = Directory('artifacts/reports/verification/ink-raster-20261123');
+          final dir = Directory(
+            'artifacts/reports/verification/ink-raster-20261123',
+          );
           await dir.create(recursive: true);
           await File('${dir.path}/${kind.name}.jpg')
               .writeAsBytes(img.encodeJpg(output, quality: 85));
@@ -615,7 +705,9 @@ void main() {
           reason: 'raster/vector channel error $mean, maximum $maximum',
         );
         await tester.runAsync(() async {
-          final dir = Directory('artifacts/reports/verification/ink-raster-20261123');
+          final dir = Directory(
+            'artifacts/reports/verification/ink-raster-20261123',
+          );
           final output = img.Image.fromBytes(
             width: 320,
             height: 480,
@@ -627,7 +719,7 @@ void main() {
               .writeAsBytes(img.encodeJpg(output, quality: 85));
           await File('${dir.path}/${kind.name}-metrics.txt').writeAsString(
             '55 strokes; append builds=1 per stroke; translate builds=0; '
-            'scale/rotation invalidates; mean channel error=$mean; maximum=$maximum\n',
+            'scale refines all 55 sources; rotation reuses pixels; mean channel error=$mean; maximum=$maximum\n',
           );
         });
         await tester.pumpWidget(const SizedBox());

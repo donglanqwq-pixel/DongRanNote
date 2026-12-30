@@ -9,6 +9,7 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/common.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -18,9 +19,7 @@ void main() {
         testWidgets(
           'shared notice wraps content width=$width dark=$dark long=$long',
           (tester) async {
-            tester.view.physicalSize = Size(width, 740);
-            tester.view.devicePixelRatio = 1;
-            addTearDown(tester.view.reset);
+            tester.useView(Size(width, 740));
             await tester.runAsync(
               () => loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
             );

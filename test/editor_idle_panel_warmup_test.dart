@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'package:lightweight_notes/ui/settings_screen.dart' as settings;
 
 void main() {
   testWidgets('idle panel mounts retain the unchanged canvas widget', (
@@ -48,6 +48,29 @@ void main() {
       await pen.up();
       await tester.pumpAndSettle();
       final canvas = tester.widget<NoteCanvas>(find.byType(NoteCanvas));
+      final editor = canvas.editor;
+      final before = editor.page.objects.length;
+      final layout = editor.pageLayout;
+      for (var n = 0; n < 3; n++) {
+        final next = await tester.startGesture(
+          Offset(410, 310.0 + n * 12),
+          kind: ui.PointerDeviceKind.stylus,
+        );
+        await next.moveBy(
+          const Offset(20, 2),
+          timeStamp: const Duration(milliseconds: 10),
+        );
+        await next.up(timeStamp: const Duration(milliseconds: 20));
+        await tester.pump();
+        expect(editor.page.objects.length, before + n + 1);
+        expect(editor.pageLayout.pages[editor.pageIndex], same(editor.page));
+        expect(editor.pageLayout.bounds, same(layout.bounds));
+        expect(
+          tester.widget<NoteCanvas>(find.byType(NoteCanvas)),
+          same(canvas),
+          reason: 'Additional ink changes the paper, not the window controls',
+        );
+      }
       for (var i = 0; i < 20 && workspace.evaluate().isEmpty; i++) {
         await tester.pump(const Duration(milliseconds: 100));
         expect(
@@ -60,6 +83,14 @@ void main() {
       expect(workspace, findsOneWidget);
       expect(panel.hitTestable(), findsNothing);
       expect(workspace.hitTestable(), findsNothing);
+      await state.openSettings();
+      await tester.pumpAndSettle();
+      expect(panel.hitTestable(), findsOneWidget);
+      expect(tester.widget<NoteCanvas>(find.byType(NoteCanvas)), same(canvas));
+      await tester.tap(find.byTooltip('关闭设置'));
+      await tester.pumpAndSettle();
+      expect(panel.hitTestable(), findsNothing);
+      expect(tester.widget<NoteCanvas>(find.byType(NoteCanvas)), same(canvas));
       expect(tester.takeException(), isNull);
     } finally {
       await tester.pumpWidget(const SizedBox());

@@ -51,10 +51,12 @@ class InkCompaction {
       widths.add(inkPointWidth(p, i == 0 ? null : points[i - 1], brush));
     }
     // Reject a costly original mesh before even doing the reduction search.
-    if (!_withinDisplayBudget([
-      for (var i = 0; i < points.length; i++)
-        InkDisplaySample(points[i], widths[i]),
-    ], brush.smoothing)) {
+    if (!_withinDisplayBudget(
+      points.indexed.map(
+        (entry) => InkDisplaySample(entry.$2, widths[entry.$1]),
+      ),
+      brush.smoothing,
+    )) {
       return unchanged;
     }
     final keep = <int>{0, points.length - 1};
@@ -124,8 +126,9 @@ class InkCompaction {
     if (keep.length == points.length) return unchanged;
     final original = _display(
       points,
-      List.generate(points.length, (i) => i),
+      Iterable<int>.generate(points.length),
       brush,
+      originalWidths: widths,
     );
     if (original == null) return unchanged;
     // Refinement is bounded: preserve the offending neighborhood, then verify
@@ -160,22 +163,25 @@ class InkCompaction {
 
   static List<InkDisplaySample>? _display(
     List<InkPoint> points,
-    List<int> indices,
-    BrushPreset brush,
-  ) {
+    Iterable<int> indices,
+    BrushPreset brush, {
+    List<double>? originalWidths,
+  }) {
     final raw = <InkDisplaySample>[];
     InkPoint? previous;
     for (final i in indices) {
       final point = points[i];
-      final width = raw.isNotEmpty && sameInkGeometrySample(previous!, point)
+      final repeated =
+          previous != null && sameInkGeometrySample(previous, point);
+      final width = repeated
           ? raw.last.width
-          : inkPointWidth(point, previous, brush);
+          : originalWidths?[i] ?? inkPointWidth(point, previous, brush);
       // Phase is only a comparison parameter, never stored or used for speed.
       final sample = InkDisplaySample(
         point.copyWith(time: i.toDouble()),
         width,
       );
-      if (raw.isNotEmpty && sameInkGeometrySample(previous!, point)) {
+      if (repeated) {
         raw[raw.length - 1] = sample;
       } else {
         raw.add(sample);
@@ -186,29 +192,17 @@ class InkCompaction {
     return smoothInkDisplaySamples(raw, brush.smoothing);
   }
 
-  // Count before allocating any flattened mesh, using the rendering algorithm's
-  // exact subdivision rule. Overestimation from duplicate anchors is safe.
   static bool _withinDisplayBudget(
-    List<InkDisplaySample> raw,
+    Iterable<InkDisplaySample> raw,
     double smoothing,
   ) {
-    final radius = inkSmoothingRadius(smoothing);
-    var displayCount = raw.length < 2 ? raw.length : 3;
-    if (radius == 0) return raw.length <= _maxDisplaySamples;
-    if (raw.length >= 2) {
-      var start = InkDisplaySample.lerp(raw[0], raw[1], radius);
-      for (var i = 1; i < raw.length - 1; i++) {
-        if (radius < .5) {
-          displayCount++;
-          start = InkDisplaySample.lerp(raw[i], raw[i - 1], radius);
-        }
-        final end = InkDisplaySample.lerp(raw[i], raw[i + 1], radius);
-        displayCount += InkBezierSegment(start, raw[i], end).subdivisions;
-        if (displayCount > _maxDisplaySamples) return false;
-        start = end;
-      }
+    final sampler = InkDisplaySampler(smoothing);
+    var remaining = _maxDisplaySamples;
+    for (final sample in raw) {
+      remaining -= sampler.addSample(sample, null);
+      if (remaining < 0) return false;
     }
-    return true;
+    return sampler.tailEnd == null || remaining > 0;
   }
 
   static List<double> _failures(

@@ -1,39 +1,22 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/note_square_palette.dart';
 import 'package:lightweight_notes/ui/paper_style_controls.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 Future<void> capture(GlobalKey key, String name) async {
-  final frame =
-      await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
-          .toImage();
-  try {
-    final data = (await frame.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-    final raster = img.Image.fromBytes(
-      width: frame.width,
-      height: frame.height,
-      bytes: data.buffer,
-      numChannels: 4,
-      order: img.ChannelOrder.rgba,
-    );
-    final file = File(
-      'artifacts/reports/verification/paper-controls-motion-20261125/$name.jpg',
-    );
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(img.encodeJpg(raster, quality: 88));
-  } finally {
-    frame.dispose();
-  }
+  await saveTestFrame(
+    key,
+    'artifacts/reports/verification/paper-controls-motion-20261125/$name.jpg',
+    jpegQuality: 88,
+    rawRgba: true,
+  );
 }
 
 void main() {
@@ -44,20 +27,10 @@ void main() {
     testWidgets('paper choices retain breathing room at $width $scale', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(900, 1000);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.runAsync(() async {
-        await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-              loadFontFixture(
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-              ),
-            ))
-            .load();
-        await (FontLoader('NotoSansSC')
-              ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-            .load();
-      });
+      tester.useView(const Size(900, 1000));
+      await tester.runAsync(
+        () => loadTestFonts([FixtureFont.lucide, FixtureFont.sans]),
+      );
       final root = GlobalKey();
       var value = PaperStyle(
         width: 595,
@@ -135,9 +108,7 @@ void main() {
   testWidgets('one paper selection frame moves and retargets continuously', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(640, 500);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(640, 500));
     final root = GlobalKey();
     var selected = 0;
     final colors = List.generate(

@@ -114,10 +114,20 @@ class NoteSnapshotContent {
   final Map<String, AssetRecord> assets;
 }
 
+/// A single verified index for one operation. No mutable current-page state.
+abstract interface class NoteSnapshotReader {
+  Map<String, AssetRecord> get assets;
+  Future<List<String>> visiblePageIds();
+  Future<NotePage> readPage(String id, {bool Function()? shouldContinue});
+  Future<Notebook> readNotebook();
+  Future<Uint8List> readAsset(String id);
+}
+
 /// History is created inside ordinary atomic saves, never by a manual action.
 /// Restoring protects the current saved state in the same transaction.
 abstract interface class NoteSnapshotStore {
   Future<List<NoteSnapshotInfo>> listNoteSnapshots(String noteId);
+  Future<NoteSnapshotReader> openNoteSnapshot(String noteId, String snapshotId);
   Future<NoteSnapshotContent> readNoteSnapshot(
     String noteId,
     String snapshotId,
@@ -131,12 +141,6 @@ abstract interface class NoteSnapshotStore {
     String noteId,
     String snapshotId,
   );
-  Future<NotePage> readNoteSnapshotPage(
-    String noteId,
-    String snapshotId,
-    String pageId, {
-    bool Function()? shouldContinue,
-  });
   Future<String> commitNoteRestore(
     String noteId,
     Map<String, NotePage> pages, {

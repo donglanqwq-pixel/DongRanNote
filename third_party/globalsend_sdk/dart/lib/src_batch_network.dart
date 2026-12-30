@@ -68,7 +68,39 @@ typedef _BatchSendDart = int Function(
   Pointer<Int32>,
 );
 
+typedef _FolderManifestSendC = Int32 Function(
+  Uint64,
+  Uint64,
+  _IdentityView,
+  Uint64,
+  Uint64,
+  _IdentityView,
+  Uint32,
+  Uint32,
+  Pointer<Void>,
+  Pointer<NativeFunction<_KnownRevokedC>>,
+);
+
+typedef _FolderManifestSendDart = int Function(
+  int,
+  int,
+  _IdentityView,
+  int,
+  int,
+  _IdentityView,
+  int,
+  int,
+  Pointer<Void>,
+  Pointer<NativeFunction<_KnownRevokedC>>,
+);
+
 extension GlobalSendDirectoryBatch on GlobalSendNative {
+  bool get supportsWindowsFolderManifest =>
+      abiVersion >= 0x00010087 &&
+      (featureBits & 1) != 0 &&
+      supportsWindowsDirectoryBatch &&
+      _library.providesSymbol('gs_center_send_listed_folder_manifest_windows');
+
   bool get supportsWindowsBatchAttachmentOffer =>
       abiVersion >= 0x00010016 &&
       supportsWindowsDirectoryBatch &&
@@ -261,6 +293,113 @@ T _withBatchAttachmentAuthorization<T>(
 }
 
 extension NativeDirectoryBatchDelivery on NativeDirectoryPage {
+  /// Delivery into a volatile receiver slot only. Application is acknowledged
+  /// by the business transaction, never this transport return value.
+  void sendListedObjectFrame({
+    required String installationId,
+    required NativeBatchStore store,
+    required int round,
+    required Uint8List frame,
+    required int connectTimeoutMs,
+    required int ioTimeoutMs,
+    required NativeKnownRevoked knownRevoked,
+  }) {
+    final core = _center._api.core;
+    if (!core._library.providesSymbol('gs_object_exchange_begin')) {
+      throw const GlobalSendNativeException(4);
+    }
+    _sendExchangeFrame(
+      installationId,
+      store,
+      round,
+      frame,
+      connectTimeoutMs,
+      ioTimeoutMs,
+      knownRevoked,
+      core.supportsAppleDirectoryBatch
+          ? 'gs_center_send_listed_object_frame_apple'
+          : 'gs_center_send_listed_folder_manifest_windows',
+    );
+  }
+
+  /// Sends one temporary directory page to this verified syncBatch installation.
+  /// Run on the owning worker. Keep the original local round alive; no batch is
+  /// queued and success is not a file receipt or a confirmed common baseline.
+  /// Status 4 means unsupported/upgrade required; transport failures stay distinct.
+  void sendListedFolderManifest({
+    required String installationId,
+    required NativeBatchStore store,
+    required int round,
+    required Uint8List manifest,
+    required int connectTimeoutMs,
+    required int ioTimeoutMs,
+    required NativeKnownRevoked knownRevoked,
+  }) {
+    if (!_center._api.core.supportsWindowsFolderManifest)
+      throw const GlobalSendNativeException(4);
+    _sendExchangeFrame(
+      installationId,
+      store,
+      round,
+      manifest,
+      connectTimeoutMs,
+      ioTimeoutMs,
+      knownRevoked,
+      'gs_center_send_listed_folder_manifest_windows',
+    );
+  }
+
+  void _sendExchangeFrame(
+    String installationId,
+    NativeBatchStore store,
+    int round,
+    Uint8List manifest,
+    int connectTimeoutMs,
+    int ioTimeoutMs,
+    NativeKnownRevoked knownRevoked,
+    String symbol,
+  ) {
+    _requireLive();
+    store._requireLive();
+    final core = _center._api.core;
+    if (!core._library.providesSymbol(symbol))
+      throw const GlobalSendNativeException(4);
+    _unsigned(round, 'round');
+    if (round == 0 || manifest.isEmpty || manifest.length > 256 * 1024)
+      throw const GlobalSendNativeException(1);
+    for (final timeout in [connectTimeoutMs, ioTimeoutMs]) {
+      if (timeout < 1 || timeout > 0xffffffff)
+        throw const GlobalSendNativeException(1);
+    }
+    final send = core._library
+        .lookupFunction<_FolderManifestSendC, _FolderManifestSendDart>(symbol);
+    _withBatchRevocation(knownRevoked, (revoked, rethrowFailure) {
+      _center._sendingListedLink = true;
+      store._networkActive = true;
+      try {
+        using((arena) {
+          final status = send(
+            _center._handle,
+            _handle,
+            _linkString(installationId, 128, arena),
+            store._handle,
+            round,
+            _identityBytes(manifest, arena),
+            connectTimeoutMs,
+            ioTimeoutMs,
+            nullptr,
+            revoked,
+          );
+          rethrowFailure();
+          _textCheck(status);
+        });
+      } finally {
+        store._networkActive = false;
+        _center._sendingListedLink = false;
+      }
+    });
+  }
+
   /// Reuses this verified picker page and the original durable batch. Selects
   /// the destination from the directory, not caller-supplied IP/certificate.
   NativeBatchNetworkStatus sendListedBatch({

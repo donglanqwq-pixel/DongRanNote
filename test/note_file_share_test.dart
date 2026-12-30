@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -54,9 +55,7 @@ void main() {
   testWidgets('share origin follows the painted bounds during a transform', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(400, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    tester.useView(const Size(400, 800));
     final platform = _SharePlatform();
     late BuildContext context;
     await tester.pumpWidget(
@@ -109,9 +108,7 @@ void main() {
     testWidgets('clips the live button to the logical viewport: $source', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(800, 1600);
-      tester.view.devicePixelRatio = 2;
-      addTearDown(tester.view.reset);
+      tester.useView(const Size(800, 1600), pixelRatio: 2);
       final platform = _SharePlatform();
       late BuildContext context;
       await tester.pumpWidget(

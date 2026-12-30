@@ -1,12 +1,8 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:image/image.dart' as img;
 import 'package:lightweight_notes/ui/note_selection_checkbox.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/ui/app_theme.dart';
@@ -14,6 +10,7 @@ import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_menu.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -22,19 +19,11 @@ void main() {
     GlobalKey boundary,
     String name,
   ) => tester.runAsync(() async {
-    final image =
-        await (boundary.currentContext!.findRenderObject()!
-                as RenderRepaintBoundary)
-            .toImage();
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    final file = File(
+    await saveTestFrame(
+      boundary,
       'artifacts/reports/verification/library-card-no-overflow-20261125/selection-style-$name.jpg',
+      jpegQuality: 88,
     );
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(
-      img.encodeJpg(img.decodePng(bytes!.buffer.asUint8List())!, quality: 88),
-    );
-    image.dispose();
   });
 
   for (final brightness in Brightness.values) {
@@ -50,18 +39,7 @@ void main() {
         });
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
-        await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                rootBundle.load(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
-        });
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         final folder = await repo.createFolder('课堂资料');
         final note = await repo.createNotebook('11.5 线代作业（标注）');

@@ -1,3 +1,4 @@
+import 'support/test_view.dart';
 import 'support/editor_navigation.dart';
 import 'support/library_actions.dart';
 
@@ -29,10 +30,7 @@ void main() {
   testWidgets(
     'library create -> stylus ink -> editable text -> cross-page copy -> restart',
     (tester) async {
-      tester.view.physicalSize = const Size(1500, 1100);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1500, 1100));
       final store = MemoryKeyValueStore();
       final repo = await LibraryRepository.open(store: store);
       await tester.pumpWidget(NotesApp(repository: repo));
@@ -156,10 +154,7 @@ void main() {
   testWidgets(
     'library search, rename, recycle and restore keep editable content',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1200, 900));
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       final mechanics = await repo.createNotebook('力学课堂');
       await repo.createNotebook('旅行草稿');
@@ -235,10 +230,7 @@ void main() {
   );
 
   testWidgets('narrow library and editor do not overflow', (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.useView(const Size(390, 844));
     final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
     await repo.createNotebook('窄屏笔记');
     await tester.pumpWidget(NotesApp(repository: repo));

@@ -109,6 +109,55 @@ class AppleSyncPreparation(unittest.TestCase):
                 self.assertNotRegex(path.read_text(encoding='utf-8'),
                                     r'objc_precise_lifetime\)\)\s+(?:const\s+)?auto\b')
 
+    def test_bundle_requires_new_production_sync_and_peer_inputs(self):
+        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        for relative in ('src/folder/pair_stream.cpp', 'src/folder/pair_store.cpp',
+                         'src/transfer/pair_stream_channel.cpp'):
+            member = production.CORE + '/' + relative
+            self.assertIn(member, production.REQUIRED_FILES)
+            with self.subTest(member=member), ZipFile(bundle) as original:
+                stripped = self.root / 'missing-production-input.zip'
+                with ZipFile(stripped, 'w') as target:
+                    for entry in original.infolist():
+                        if entry.filename != member:
+                            target.writestr(entry, original.read(entry))
+                with self.assertRaisesRegex(ValueError, 'Incomplete Apple SDK'):
+                    prepare.validate_bundle(stripped)
+
+    def test_required_account_and_file_exports_remain_in_official_source(self):
+        with ZipFile(prepare.PROJECT / prepare.BUNDLED_SOURCE) as archive:
+            declarations = '\n'.join(archive.read(name).decode('utf-8')
+                                     for name in archive.namelist()
+                                     if name.startswith(production.CORE + '/include/globalsend/')
+                                     and name.endswith('.h'))
+            implementations = '\n'.join(archive.read(name).decode('utf-8')
+                                        for name in archive.namelist()
+                                        if name.startswith(production.CORE + '/src/')
+                                        and name.endswith('.cpp'))
+        for symbol in prepare.REQUIRED_EXPORTS:
+            with self.subTest(symbol=symbol):
+                self.assertRegex(declarations, r'\b' + symbol + r'\s*\(')
+                self.assertRegex(implementations, r'\b' + symbol + r'\s*\(')
+
+    def test_object_exchange_exports_and_apple_production_link_are_required(self):
+        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        cases = [(production.CORE + '/src/' + source, symbol.encode())
+                 for symbol, _, source in prepare.OBJECT_EXPORT_SOURCES]
+        cases.append((production.CORE + '/CMakeLists.txt',
+                      b'GS_HAS_FOLDER_MANIFEST=1 GS_OBJECT_ONLY=1'))
+        for member, token in cases:
+            with self.subTest(member=member), ZipFile(bundle) as archive:
+                original_read = archive.read
+
+                def read(name, *args, **kwargs):
+                    content = original_read(name, *args, **kwargs)
+                    return content.replace(token, b'removed_object_support') if name == member else content
+
+                with patch.object(archive, 'read', side_effect=read), \
+                        patch.object(prepare, 'ZipFile', return_value=archive), \
+                        self.assertRaises(ValueError):
+                    prepare.validate_bundle(bundle)
+
     def update_source(self, *, previous_abi=False):
         source = self.root / 'new-official.zip'
         with ZipFile(prepare.PROJECT / prepare.BUNDLED_SOURCE) as original, \
@@ -122,7 +171,7 @@ class AppleSyncPreparation(unittest.TestCase):
                         b'__attribute__((objc_precise_lifetime)) dispatch_data_t const mapped =',
                         b'__attribute__((objc_precise_lifetime)) const auto mapped =')
                 if previous_abi and entry.filename == production.CORE + '/include/globalsend/gs.h':
-                    content = content.replace(b'0x00010086', b'0x00010085')
+                    content = content.replace(b'0x0001008a', b'0x00010089')
                 target.writestr(entry, content)
         return source
 
@@ -162,7 +211,7 @@ class AppleSyncPreparation(unittest.TestCase):
         shutil.copyfile(prepare.PROJECT / prepare.BUNDLED_SOURCE, destination)
         original = destination.read_bytes()
         with patch.object(prepare, 'PROJECT', self.root), \
-                self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.134'):
+                self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.138'):
             prepare.update_bundle(source)
         self.assertEqual(destination.read_bytes(), original)
 
@@ -242,8 +291,8 @@ class AppleSyncPreparation(unittest.TestCase):
     def test_bundle_abi_accepts_upper_and_lowercase_hex_and_rejects_previous_abi(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         header_name = 'packages/globalsend_core/include/globalsend/gs.h'
-        for value, accepted in (('0X00010086', True), ('0x00010086', True),
-                                ('0x00010085', False)):
+        for value, accepted in (('0X0001008A', True), ('0x0001008a', True),
+                                ('0x00010089', False)):
             with self.subTest(value=value), ZipFile(bundle) as archive:
                 original_read = archive.read
 
@@ -257,7 +306,7 @@ class AppleSyncPreparation(unittest.TestCase):
                     if accepted:
                         prepare.validate_bundle(bundle)
                     else:
-                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.134'):
+                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.138'):
                             prepare.validate_bundle(bundle)
 
     def test_source_staging_preserves_the_official_script_and_does_not_configure_runner(self):

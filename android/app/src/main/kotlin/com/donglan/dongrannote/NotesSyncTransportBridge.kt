@@ -36,6 +36,7 @@ internal class NotesSyncTransportBridge(
     }
     private val bindings = mutableMapOf<Long, Binding>()
     private val active = mutableSetOf<CompletableFuture<Void>>()
+    private val objects = NotesSyncObjectTransport(identity)
     private var nextBinding = 1L
     private var pumping = false
     private var pumpingFile = false
@@ -105,6 +106,10 @@ internal class NotesSyncTransportBridge(
         "serveAttachment" -> serveAttachment(args)
         "updateAttachmentScopes" -> { updateAttachmentScopes(args); null }
         "closeBinding" -> { closeBinding(args.long("bindingId")); null }
+        "openObjects" -> objects.open(args)
+        "serveObject" -> { objects.serve(); null }
+        "sendObject" -> { objects.send(args); null }
+        "closeObjects" -> { objects.close(); null }
         else -> throw IllegalArgumentException()
     }
 
@@ -235,10 +240,12 @@ internal class NotesSyncTransportBridge(
         cleaner.execute {
             try {
                 // Stop accepting new attachments and retain owners until in-flight calls return.
+                objects.close()
                 synchronized(gate) { bindings.values.toList() }.forEach {
                     try { releaseBinding(it) } catch (_: Exception) { /* final pass retries */ }
                 }
                 CompletableFuture.allOf(*accepted).join()
+                objects.close()
                 var failed = false
                 synchronized(gate) { bindings.values.toList() }.forEach {
                     try { releaseBinding(it) } catch (_: Exception) { failed = true }
@@ -305,7 +312,7 @@ internal class NotesSyncTransportBridge(
         private const val APPLICATION_ID = "com.donglan.dongrannote"
         private const val SPACE_ID = "library"
         private val METHODS = setOf("openBinding", "pump", "pumpFile", "serveAttachment",
-            "updateAttachmentScopes", "closeBinding")
+            "updateAttachmentScopes", "closeBinding", "openObjects", "serveObject", "sendObject", "closeObjects")
     }
 }
 
@@ -339,6 +346,7 @@ internal class NotesSyncTransportValues(value: Any?) {
     }
     fun port(name: String): Int = long(name).also { require(it in 0..65535) }.toInt()
     fun list(name: String) = map[name] as? List<*> ?: throw IllegalArgumentException()
+    fun bytes(name: String) = map[name] as? ByteArray ?: throw IllegalArgumentException()
     companion object {
         fun requireIpv4(address: String) {
             val parts = address.split('.')

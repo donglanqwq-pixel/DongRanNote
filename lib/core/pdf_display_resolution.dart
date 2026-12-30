@@ -1,6 +1,9 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
+/// Beyond this long edge the editor refines only the visible part of the PDF.
+const pdfPreviewLimit = 2048;
+
 /// Full-source resolution needed by a cropped page at its current screen scale.
 /// Quantized to avoid a new PDF render for every pinch sample. MediaService's
 /// shared decoded-memory budget may choose a smaller actual bitmap.

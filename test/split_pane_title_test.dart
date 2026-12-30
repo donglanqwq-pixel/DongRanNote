@@ -1,5 +1,4 @@
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -8,24 +7,19 @@ import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/note_dialog.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
   setUpAll(() async {
-    await (FontLoader(
-      'NotoSansSC',
-    )..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'))).load();
+    await loadTestFonts([FixtureFont.sans]);
   });
 
   for (final theme in ['light', 'dark']) {
     testWidgets('split titles retain distinctive tails at large scale $theme', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      tester.platformDispatcher.textScaleFactorTestValue = 1.8;
-      addTearDown(tester.view.reset);
-      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      tester.useView(const Size(390, 844), textScale: 1.8);
       final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
       await repo.saveSettings({'theme': theme, 'toolbarDock': 'bottom'});
       const names = {'a': '01_函数、数列极限与连续性_题目', 'b': '01_函数、数列极限与连续性_解析'};

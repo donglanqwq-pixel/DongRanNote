@@ -7,7 +7,7 @@ import 'package:lightweight_notes/data/library_repository.dart';
 import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as base;
+import 'package:lightweight_notes/ui/settings_screen.dart' as base;
 import 'package:lightweight_notes/platform/close_guard.dart';
 
 class _DelayedStore extends MemoryKeyValueStore {
@@ -53,6 +53,27 @@ void main() {
         )
         .onChanged!;
   }
+
+  test(
+    'response updates merge with a queued pen edit, not an old snapshot',
+    () async {
+      final store = _DelayedStore();
+      final repo = await LibraryRepository.open(store: store);
+      addTearDown(repo.close);
+      store.gate = Completer<void>();
+      final first = repo.saveSettings({
+        'currentBrush': {'width': 8.5, 'color': 0xffb13349},
+      });
+      final response = repo.saveBrushResponse({'pressureEnabled': false});
+      store.gate!.complete();
+      await Future.wait([first, response]);
+      expect(repo.settings['currentBrush'], {
+        'width': 8.5,
+        'color': 0xffb13349,
+        'pressureEnabled': false,
+      });
+    },
+  );
 
   testWidgets(
     'rapid response edits coalesce while a durable commit is delayed',

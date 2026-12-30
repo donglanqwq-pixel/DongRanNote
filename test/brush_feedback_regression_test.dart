@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
 import 'package:lightweight_notes/core/models.dart';
@@ -10,6 +9,7 @@ import 'package:lightweight_notes/ui/brush_popover.dart';
 import 'package:lightweight_notes/ui/note_color_controls.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -24,15 +24,8 @@ void main() {
     ValueChanged<BrushPreset>? onChanged,
     bool dark = false,
   }) async {
-    tester.view.physicalSize = const Size(380, 1000);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.runAsync(() async {
-      await (FontLoader('NotoSansSC')
-            ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-          .load();
-    });
+    tester.useView(const Size(380, 1000));
+    await tester.runAsync(() => loadTestFonts([FixtureFont.sans]));
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(

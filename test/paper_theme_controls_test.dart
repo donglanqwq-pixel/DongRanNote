@@ -1,10 +1,4 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as image;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/core/editor_controller.dart';
@@ -15,6 +9,8 @@ import 'package:lightweight_notes/ui/note_canvas.dart';
 import 'package:lightweight_notes/ui/paper_style_controls.dart';
 import 'package:lightweight_notes/ui/note_square_palette.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 void main() {
@@ -323,24 +319,12 @@ void main() {
     testWidgets(
       'retained theme action and dark presets narrow large text dark=$dark',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 1000);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 34);
-        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-        await tester.runAsync(() async {
-          for (final font in {
-            'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-            'packages/lucide_icons_flutter/Lucide':
-                'packages/lucide_icons_flutter/assets/lucide.ttf',
-          }.entries) {
-            await (FontLoader(
-              font.key,
-            )..addFont(loadFontFixture(font.value))).load();
-          }
-        });
+        tester.useView(
+          const Size(390, 1000),
+          safeArea: const FakeViewPadding(top: 44, bottom: 34),
+          textScale: 1.6,
+        );
+        await tester.runAsync(loadTestFonts);
         final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
         await repo.saveSettings({'theme': dark ? 'dark' : 'light'});
         await repo.createNotebook('纸张主题验收');
@@ -371,21 +355,11 @@ void main() {
         expect(panel, findsOneWidget);
         expect(find.text('纸张主题 · 暗色'), findsOneWidget);
         Future<void> shot(String suffix) => tester.runAsync(() async {
-          final frame =
-              await (capture.currentContext!.findRenderObject()
-                      as RenderRepaintBoundary)
-                  .toImage();
-          final bytes = (await frame.toByteData(
-            format: ui.ImageByteFormat.png,
-          ))!.buffer.asUint8List();
-          final file = File(
+          await saveTestFrame(
+            capture,
             'artifacts/reports/verification/paper-theme-20261117/controls-390-$dark-$suffix.jpg',
+            jpegQuality: 86,
           );
-          await file.parent.create(recursive: true);
-          await file.writeAsBytes(
-            image.encodeJpg(image.decodePng(bytes)!, quality: 86),
-          );
-          frame.dispose();
         });
         await shot('action');
         await tester.ensureVisible(find.byTooltip('纸张样式'));

@@ -1,9 +1,6 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
@@ -14,6 +11,7 @@ import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/floating_toolbar.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
 
+import 'support/test_frame.dart';
 import 'support/font_fixtures.dart';
 
 const _backKey = ValueKey('tablet-entry-back');
@@ -50,18 +48,10 @@ Future<void> _capture(
 ) async {
   if (Platform.environment['TABLET_BACK_CAPTURE'] != '1') return;
   await tester.runAsync(() async {
-    final image =
-        await (boundary.currentContext!.findRenderObject()
-                as RenderRepaintBoundary)
-            .toImage();
-    try {
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      final file = File('artifacts/reports/tablet-entry-back/$name.png');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(bytes!.buffer.asUint8List());
-    } finally {
-      image.dispose();
-    }
+    await saveTestFrame(
+      boundary,
+      'artifacts/reports/tablet-entry-back/$name.png',
+    );
   });
 }
 
@@ -90,15 +80,7 @@ Future<LibraryRepository> _open(
     tester.view.reset();
     tester.platformDispatcher.clearTextScaleFactorTestValue();
   });
-  await tester.runAsync(() async {
-    for (final font in {
-      'NotoSansSC': 'assets/fonts/NotoSansSC-Regular.ttf',
-      'packages/lucide_icons_flutter/Lucide':
-          'packages/lucide_icons_flutter/assets/lucide.ttf',
-    }.entries) {
-      await (FontLoader(font.key)..addFont(loadFontFixture(font.value))).load();
-    }
-  });
+  await tester.runAsync(loadTestFonts);
   final repo = await LibraryRepository.open(store: MemoryKeyValueStore());
   await repo.saveSettings({
     'theme': dark ? 'dark' : 'light',

@@ -4,7 +4,6 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -20,6 +19,8 @@ import 'package:lightweight_notes/ui/app_theme.dart';
 import 'package:lightweight_notes/ui/editor_dialogs.dart';
 import 'package:lightweight_notes/ui/export_preview.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 import 'support/host_pdfium.dart';
 
@@ -103,6 +104,59 @@ void main() {
       expect(calls.length, lessThan(10));
       expect(maximum, 1);
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'a running preview survives scrolling but not a changed appearance or page',
+    (tester) async {
+      final pages = [
+        for (var i = 0; i < 6; i++) (number: i + 1, page: NotePage(id: 'p$i')),
+      ];
+      final calls = <String>[];
+      final first = Completer<Uint8List>();
+      Future<Uint8List> render(NotePage page, ExportOptions options) async {
+        calls.add(page.id);
+        if (calls.length == 1) return first.future;
+        return Uint8List.fromList(_png);
+      }
+
+      await tester.pumpWidget(_host(pages, render));
+      await tester.pump(const Duration(milliseconds: 160));
+      final scroll = tester
+          .widget<ListView>(find.byKey(const ValueKey('export-preview-pages')))
+          .controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pump();
+      expect(find.text('第 1 页'), findsNothing);
+      final bytes = Uint8List.fromList(_png);
+      first.complete(bytes);
+      await _settle(tester);
+      expect(tester.binding.imageCache.containsKey(MemoryImage(bytes)), isTrue);
+      scroll.jumpTo(0);
+      await _settle(tester);
+      expect(calls.where((id) => id == 'p0'), hasLength(1));
+
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pump();
+      const dark = ExportOptions(paperTheme: PaperTheme.dark);
+      await tester.pumpWidget(_host(pages, render, options: dark));
+      expect(
+        tester.binding.imageCache.containsKey(MemoryImage(bytes)),
+        isFalse,
+      );
+      scroll.jumpTo(0);
+      await _settle(tester);
+      expect(calls.where((id) => id == 'p0'), hasLength(2));
+      final changed = [...pages]
+        ..first = (number: 1, page: pages.first.page.copyWith());
+      await tester.pumpWidget(_host(changed, render, options: dark));
+      await _settle(tester);
+      expect(calls.where((id) => id == 'p0'), hasLength(3));
+      final key = tester.widgetList<Image>(find.byType(Image)).first.image;
+      expect(tester.binding.imageCache.containsKey(key), isTrue);
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.binding.imageCache.containsKey(key), isFalse);
     },
   );
 
@@ -247,24 +301,13 @@ void main() {
     testWidgets(
       'real export dialog pages and options ${spec.width} ${spec.dark}',
       (tester) async {
-        tester.view.physicalSize = Size(spec.width, spec.height);
-        tester.view.devicePixelRatio = 1;
-        tester.view.padding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 20);
-        tester.platformDispatcher.textScaleFactorTestValue = spec.text;
-        addTearDown(tester.view.reset);
-        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.useView(
+          Size(spec.width, spec.height),
+          safeArea: const FakeViewPadding(top: 24, bottom: 20),
+          textScale: spec.text,
+        );
         await tester.runAsync(() async {
-          await (FontLoader('NotoSansSC')..addFont(
-                loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf'),
-              ))
-              .load();
-          await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-                loadFontFixture(
-                  'packages/lucide_icons_flutter/assets/lucide.ttf',
-                ),
-              ))
-              .load();
+          await loadTestFonts();
           await Directory('build/test_pdf_cache').create(recursive: true);
         });
         Pdfrx.cacheDirectoryPath = Directory('build/test_pdf_cache')
@@ -404,14 +447,36 @@ void main() {
           'start-${spec.width.toInt()}-${spec.dark}',
         );
         final scroll = tester.widget<ListView>(list).controller!;
+        final firstPreview = find.descendant(
+          of: find.byKey(ValueKey('export-preview-page-${pages.first.id}')),
+          matching: find.byType(RawImage),
+        );
+        final firstFrame = tester.widget<RawImage>(firstPreview).image!.clone();
+        addTearDown(firstFrame.dispose);
         scroll.jumpTo(scroll.position.maxScrollExtent);
         await _settle(tester);
         expect(find.text('第 7 页'), findsOneWidget);
+        expect(find.text('第 1 页'), findsNothing);
         expect(calls, contains('paper-5'));
         await _capture(
           tester,
           capture,
           'end-${spec.width.toInt()}-${spec.dark}',
+        );
+        final callsBeforeReturn = calls.length;
+        scroll.jumpTo(0);
+        await tester.pump();
+        expect(
+          tester.widget<RawImage>(firstPreview).image!.isCloneOf(firstFrame),
+          isTrue,
+        );
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        await _settle(tester);
+        expect(calls, hasLength(callsBeforeReturn));
+        await _capture(
+          tester,
+          capture,
+          'back-${spec.width.toInt()}-${spec.dark}',
         );
         await tester.tap(find.text('保存文件'));
         await _settle(tester);
@@ -431,13 +496,9 @@ void main() {
 
 Future<void> _capture(WidgetTester tester, GlobalKey key, String name) async {
   await tester.runAsync(() async {
-    final frame =
-        await (key.currentContext!.findRenderObject() as RenderRepaintBoundary)
-            .toImage();
-    final data = (await frame.toByteData(format: ui.ImageByteFormat.png))!;
-    final file = File('artifacts/reports/verification/export-all-pages-20261201/$name.png');
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(data.buffer.asUint8List());
-    frame.dispose();
+    await saveTestFrame(
+      key,
+      'artifacts/reports/verification/export-all-pages-20261201/$name.png',
+    );
   });
 }

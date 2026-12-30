@@ -1,6 +1,8 @@
 {
-  "windowsArchive": "GlobalSend-ConnectedProvider-SDK-Windows-x64-20261227-203928-117-e441993a.zip",
-  "androidArchive": "GlobalSend-ConnectedProvider-SDK-20261227-203618-562-Android-full-transfer-identity-center-link-runtime-134-fetch.aar",
-  "dartSource": "GlobalSend-Dart-Runtime-1.134-directory-20261227-160318.zip!/globalsend_core/bindings/dart/",
-  "importedAt": "2026-12-27T20:45:56.0708257+08:00"
+  "windowsArchive": "GlobalSend-ConnectedProvider-SDK-Windows-x64-20261229-115954-485-2f19ef41.zip",
+  "androidArchive": "GlobalSend-ConnectedProvider-SDK-20261229-115732-436-Android-full-transfer-identity-center-link-quick-1m-arm64.aar",
+  "dartSource": "globalsend_native-1.138-object-worker.zip!/globalsend_native",
+  "importedAt": "2026-12-29T12:00:51.8575386+08:00",
+  "appleArchive": "GlobalSend-AppleSDK-source-20261229-115749-483cf55a.zip",
+  "abiVersion": "1.138"
 }

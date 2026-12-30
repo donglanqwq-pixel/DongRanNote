@@ -356,7 +356,7 @@ void main() {
       expect(smaller.pages.last, same(separate));
       expect(smaller.pages.last.objects.single, same(ink));
       expect(smaller.pages[1].size, markdownSize);
-      expect(smaller.pages[2].size, const Size(300, 320));
+      expect(smaller.pages[2].size, markdownSize);
       final restored = await reflow(
         smaller,
         markdownSize,
@@ -368,6 +368,160 @@ void main() {
       );
     },
   );
+
+  test('a single resized sheet adds continuation paper in its original size and appearance', () async {
+    final book = await importNote(List.filled(20, '课堂练习。').join('\n\n'));
+    expect(book.pages.length, 1);
+    final ink = NoteObject(
+      id: 'margin-note',
+      type: ObjectType.ink,
+      points: const [InkPoint(480, 700)],
+    );
+    final page = book.pages.single.copyWith(
+      objects: [ink],
+      background: book.pages.single.background.copyWith(
+        color: 0xff384655,
+        theme: PaperTheme.dark,
+      ),
+    );
+    final original = book.copyWith(pages: [page]);
+    final resized = await reflow(
+      original,
+      const Size(220, 180),
+      pageId: page.id,
+    );
+    expect(resized.pages.length, greaterThan(1));
+    expect(resized.pages.first.id, page.id);
+    expect(resized.pages.first.objects.single, same(ink));
+    expect(resized.pages.first.size, const Size(220, 180));
+    for (final continuation in resized.pages.skip(1)) {
+      expect(continuation.size, markdownSize);
+      expect(continuation.background.color, page.background.color);
+      expect(continuation.background.theme, PaperTheme.dark);
+    }
+    expect(await body(resized), await body(original));
+  });
+
+  test('extra sheets inherit the last original sheet rather than the resized sheet', () async {
+    final book = await importNote(List.filled(100, '课堂练习。').join('\n\n'));
+    final sized = await reflow(book, const Size(440, 650));
+    final original = sized.copyWith(
+      pages: [
+        ...sized.pages.take(sized.pages.length - 1),
+        sized.pages.last.copyWith(
+          background: sized.pages.last.background.copyWith(
+            color: 0xff384655,
+            theme: PaperTheme.dark,
+          ),
+        ),
+      ],
+    );
+    final resized = await reflow(
+      original,
+      const Size(120, 120),
+      pageId: original.pages.first.id,
+    );
+    expect(resized.pages.length, greaterThan(original.pages.length));
+    for (var i = 1; i < original.pages.length; i++) {
+      expect(resized.pages[i].id, original.pages[i].id);
+      expect(resized.pages[i].size, original.pages[i].size);
+    }
+    for (final continuation in resized.pages.skip(original.pages.length)) {
+      expect(continuation.size, original.pages.last.size);
+      expect(
+        continuation.background.color,
+        original.pages.last.background.color,
+      );
+      expect(continuation.background.theme, PaperTheme.dark);
+    }
+    expect(await body(resized), await body(original));
+  });
+
+  test('reading pagination rewraps a cropped excerpt without changing its source notebook', () async {
+    final book = await importNote(List.generate(1900, (i) => '编号$i。').join());
+    expect(book.pages.length, greaterThan(3));
+    final ink = NoteObject(
+      id: 'annotation',
+      type: ObjectType.ink,
+      points: const [InkPoint(100, 100)],
+    );
+    final page = book.pages[1].copyWith(
+      objects: [ink],
+      background: book.pages[1].background.copyWith(theme: PaperTheme.dark),
+    );
+    final excerpt = book.copyWith(pages: [page]);
+    final saved = jsonEncode(excerpt.toJson());
+    final expected = await body(excerpt);
+    final narrow = await media.markdown.readingPages(
+      excerpt,
+      const Size(210, 300),
+      pageId: page.id,
+      read: media.bytes,
+    );
+    expect(narrow.length, greaterThan(1));
+    expect(narrow.first.id, page.id);
+    expect(narrow.every((p) => p.size == const Size(210, 300)), isTrue);
+    expect(narrow.every((p) => p.objects.isEmpty), isTrue);
+    expect(narrow.every((p) => p.background.theme == PaperTheme.dark), isTrue);
+    expect(
+      narrow.every((p) => p.background.assetId == page.background.assetId),
+      isTrue,
+    );
+    expect(await body(excerpt.copyWith(pages: narrow)), expected);
+    final frame = await media.markdown.load(
+      narrow.first,
+      () => media.bytes(page.background.assetId!),
+    );
+    expect(frame.search.text, isNotEmpty);
+    final wide = await media.markdown.readingPages(
+      excerpt,
+      const Size(800, 1600),
+      pageId: page.id,
+      read: media.bytes,
+    );
+    expect(wide.length, lessThan(narrow.length));
+    expect(await body(excerpt.copyWith(pages: wide)), expected);
+    expect(jsonEncode(excerpt.toJson()), saved);
+    media.dispose();
+    media = MediaService(repo);
+    expect(await body(excerpt.copyWith(pages: narrow)), expected);
+  });
+
+  test('reading pagination stays within the selected continuous source fragment and drops empty annotation sheets', () async {
+    final book = await importNote(List.generate(1900, (i) => '编号$i。').join());
+    final separate = await importNote('另一份原稿');
+    final fragment = book.pages.sublist(2);
+    final mixed = book.copyWith(
+      pages: [book.pages.first, ...fragment, ...separate.pages],
+    );
+    final reading = await media.markdown.readingPages(
+      mixed,
+      const Size(300, 450),
+      pageId: fragment.first.id,
+      read: media.bytes,
+    );
+    expect(
+      await body(book.copyWith(pages: reading)),
+      await body(book.copyWith(pages: fragment)),
+    );
+    final annotated = book.copyWith(
+      pages: [
+        ...book.pages.take(book.pages.length - 1),
+        book.pages.last.copyWith(label: '保留批注页'),
+      ],
+    );
+    final expanded = await reflow(annotated, const Size(3000, 9000));
+    expect(expanded.pages.length, book.pages.length);
+    expect(expanded.pages.last.background.markdownRange, emptyMarkdownRange);
+    final compact = await media.markdown.readingPages(
+      expanded,
+      const Size(3000, 9000),
+      pageId: expanded.pages.last.id,
+      read: media.bytes,
+    );
+    expect(compact.length, 1);
+    expect(await body(book.copyWith(pages: compact)), await body(book));
+  });
 
   test('display actions change only the same source, and preserve the raw ink and markdown', () async {
     final book = await importNote(List.filled(65, '讲义').join('\n\n'));

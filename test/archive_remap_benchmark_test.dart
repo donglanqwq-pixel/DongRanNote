@@ -45,15 +45,11 @@ void main() {
     final original = await repo.createNotebook('Preserved');
     final prepared = await repo.prepareBackup(archive);
     final ready = Completer<int>();
-    final complete = Stopwatch();
-    repo.addListener(() {
-      if (repo.isSaving && !complete.isRunning) {
-        complete.start();
-        Timer.run(() {
-          ready.complete(complete.elapsedMicroseconds);
-          expect(repo.catalogEntries.single.id, original.id);
-        });
-      }
+    final complete = Stopwatch()..start();
+    Timer.run(() {
+      ready.complete(complete.elapsedMicroseconds);
+      expect(repo.isSaving, isTrue);
+      expect(repo.catalogEntries.single.id, original.id);
     });
     final count = store.commitCount;
     final summary = await repo.restorePreparedBackups([prepared]);

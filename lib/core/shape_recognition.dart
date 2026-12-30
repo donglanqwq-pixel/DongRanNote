@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'convex_hull.dart';
 import 'geometry.dart';
 import 'models.dart';
 
@@ -238,24 +239,7 @@ List<Offset> _convexHull(List<Offset> points) {
   final sorted = List<Offset>.of(
     points,
   )..sort((a, b) => a.dx == b.dx ? a.dy.compareTo(b.dy) : a.dx.compareTo(b.dx));
-  final lower = <Offset>[], upper = <Offset>[];
-  for (final p in sorted) {
-    while (lower.length >= 2 &&
-        cross(lower.last - lower[lower.length - 2], p - lower.last) <= 0) {
-      lower.removeLast();
-    }
-    lower.add(p);
-  }
-  for (final p in sorted.reversed) {
-    while (upper.length >= 2 &&
-        cross(upper.last - upper[upper.length - 2], p - upper.last) <= 0) {
-      upper.removeLast();
-    }
-    upper.add(p);
-  }
-  if (lower.isNotEmpty) lower.removeLast();
-  if (upper.isNotEmpty) upper.removeLast();
-  return [...lower, ...upper];
+  return sortedConvexHull(sorted);
 }
 
 double _polygonArea(List<Offset> points) {

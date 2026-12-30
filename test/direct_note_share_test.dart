@@ -6,7 +6,7 @@ import 'package:lightweight_notes/platform/close_guard.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 import 'package:lightweight_notes/ui/note_canvas.dart';
-import 'package:lightweight_notes/ui/settings_base.dart' as settings;
+import 'package:lightweight_notes/ui/settings_screen.dart' as settings;
 // ignore: depend_on_referenced_packages
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 
@@ -82,6 +82,7 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: screen));
       await tester.pumpAndSettle();
       final dynamic state = tester.state(find.byWidget(screen));
+      final revision = repository.committedExchangeRevision;
       final Future<void> exporting = switch (entry) {
         'editor' => state.export(native: true) as Future<void>,
         'library' => state.noteAction(
@@ -102,6 +103,11 @@ void main() {
         expectBackup: entry == 'backup',
       );
       expect(archive.snapshot.notebooks.single.title, note.title);
+      expect(
+        repository.committedExchangeRevision,
+        revision,
+        reason: 'sharing does not create a notebook edit',
+      );
       expect(find.text('备份已存好。'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());

@@ -1,10 +1,5 @@
-import 'dart:io';
-import 'dart:ui' as ui;
-
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/core/models.dart';
 import 'package:lightweight_notes/data/library_repository.dart';
@@ -12,6 +7,8 @@ import 'package:lightweight_notes/main.dart';
 import 'package:lightweight_notes/ui/editor_screen.dart';
 import 'package:lightweight_notes/ui/library_screen.dart';
 
+import 'support/test_frame.dart';
+import 'support/test_view.dart';
 import 'support/font_fixtures.dart';
 
 class _ReadingStore extends MemoryKeyValueStore {
@@ -54,46 +51,26 @@ void main() {
       await writer.close();
       final repo = await LibraryRepository.openCatalog(store: store);
       store.reads.clear();
-      await (FontLoader('NotoSansSC')
-            ..addFont(loadFontFixture('assets/fonts/NotoSansSC-Regular.ttf')))
-          .load();
-      await (FontLoader('packages/lucide_icons_flutter/Lucide')..addFont(
-            rootBundle.load('packages/lucide_icons_flutter/assets/lucide.ttf'),
-          ))
-          .load();
+      await loadTestFonts();
       return repo;
     }))!;
   }
 
   Future<void> capture(WidgetTester tester, GlobalKey key, String name) async {
     await tester.runAsync(() async {
-      final frame =
-          await (key.currentContext!.findRenderObject()!
-                  as RenderRepaintBoundary)
-              .toImage();
-      final rgba = (await frame.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      ))!;
-      final image = img.Image.fromBytes(
-        width: frame.width,
-        height: frame.height,
-        bytes: rgba.buffer,
-        numChannels: 4,
+      await saveTestFrame(
+        key,
+        'artifacts/reports/verification/catalog-ui/$name.jpg',
+        jpegQuality: 75,
+        rawRgba: true,
       );
-      final file = File('artifacts/reports/verification/catalog-ui/$name.jpg');
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(img.encodeJpg(image, quality: 75));
-      frame.dispose();
     });
   }
 
   testWidgets(
     'catalog grid reads only its real cover and opens the full notebook',
     (tester) async {
-      tester.view.physicalSize = const Size(1200, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.useView(const Size(1200, 900));
       final store = _ReadingStore();
       final repo = await prepare(tester, store);
       final key = GlobalKey();
