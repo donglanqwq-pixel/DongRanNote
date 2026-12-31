@@ -206,8 +206,12 @@ Future<void> noteSyncWindowsRuntime(
                 ),
           )) {
             final recipient = NoteFileRecipient.fromJson(row);
-            recipients.add(recipient);
+            // Keep the label for an existing local request, not as a new
+            // destination. Other devices can share this machine's name.
             session!.fileLabels[recipient.key] = recipient;
+            if (recipient.isRemoteFrom(identitySnapshot['deviceId'] as String?)) {
+              recipients.add(recipient);
+            }
           }
         }
         after = page['nextAfter'] as String?;
@@ -220,7 +224,18 @@ Future<void> noteSyncWindowsRuntime(
     // installation, even when the dialog has timed out the refresh.
     Future<void> replyCatalog(Object? id, _Session active) async {
       try {
-        final listing = await active.withCenter(readCatalog);
+        final listing = await active.withCenter(() async {
+          final result = await readCatalog();
+          // Both lanes are stopped here. Their restart restores the original
+          // IDs; clear only the matching native directory retry deadlines.
+          if (core.supportsDirectoryRefresh && active.outbound.pending.isNotEmpty) {
+            active.store.signalDirectoryRefreshed(
+              instanceId: active.profile.instanceId,
+              groupId: active.group,
+            );
+          }
+          return result;
+        });
         publishIdentity();
         reply.send({'id': id, 'ok': true, 'value': listing});
       } catch (error) {
@@ -638,7 +653,11 @@ Future<void> noteSyncWindowsRuntime(
           case 'file-submit':
             _Session._fileTrace('rpc');
             if (session == null) throw StateError('请先登录账号');
-            value = await session.submitFile(args as NoteFileSubmission);
+            final send = args as NoteFileSubmission;
+            if (!send.recipient.isRemoteFrom(identitySnapshot['deviceId'] as String?)) {
+              throw StateError('请选择其他设备');
+            }
+            value = await session.submitFile(send);
           case 'file-transfers':
             value = session?.fileTransfers() ?? <NoteFileTransfer>[];
           case 'file-transfer':

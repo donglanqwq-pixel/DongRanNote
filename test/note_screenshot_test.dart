@@ -22,7 +22,8 @@ import 'support/font_fixtures.dart';
 // ignore: depend_on_referenced_packages
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 
-import 'note_file_send_dialog_test.dart' show FileController, target;
+import 'note_file_send_dialog_test.dart'
+    show FileController, recipient, second, target;
 
 class _Share extends SharePlatform {
   final calls = <ShareParams>[];
@@ -84,36 +85,38 @@ Future<void> _open(
   Size size = const Size(800, 600),
   double textScale = 1,
   Brightness brightness = Brightness.light,
+  TargetPlatform? platform,
   FileController? controller,
   bool asRoute = false,
 }) async {
   tester.useView(size);
-  Widget dialog = RepaintBoundary(
-    key: const ValueKey('screenshot-evidence'),
-    child: NoteScreenshotDialog(image: image),
-  );
+  Widget dialog = NoteScreenshotDialog(image: image);
   if (controller != null) {
     dialog = NoteSyncScope(controller: controller, child: dialog);
   }
   late BuildContext host;
   await tester.pumpWidget(
     MaterialApp(
-      theme: buildNoteTheme(brightness),
-      home: MediaQuery(
+      theme: buildNoteTheme(brightness).copyWith(platform: platform),
+      builder: (context, child) => MediaQuery(
         data: MediaQueryData(
           size: size,
           textScaler: TextScaler.linear(textScale),
           padding: const EdgeInsets.only(top: 24, bottom: 16),
         ),
-        child: asRoute
-            ? Builder(
-                builder: (context) {
-                  host = context;
-                  return const SizedBox();
-                },
-              )
-            : dialog,
+        child: RepaintBoundary(
+          key: const ValueKey('screenshot-evidence'),
+          child: child!,
+        ),
       ),
+      home: asRoute
+          ? Builder(
+              builder: (context) {
+                host = context;
+                return const SizedBox();
+              },
+            )
+          : dialog,
     ),
   );
   if (asRoute) {
@@ -508,6 +511,12 @@ void main() {
     await tester.tap(find.byTooltip('分享'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('系统分享'));
+    // The sheet is anchored to the original button after the popover exits.
+    // Advance the route animation before letting the engine encode the PNG.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(find.byType(NoteFileShareMenu), findsNothing);
     await tester.runAsync(
       () async => Future<void>.delayed(const Duration(milliseconds: 100)),
     );
@@ -519,11 +528,15 @@ void main() {
     await _draw(tester, const Offset(100, 100), const Offset(400, 300));
     await tester.tap(find.byTooltip('分享'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('发送到设备'));
-    await tester.pumpAndSettle();
+    expect(find.byType(NoteFileShareMenu), findsOneWidget);
+    expect(find.byType(NoteFileSendDialog), findsNothing);
+    expect(find.text('发送至设备'), findsOneWidget);
+    expect(find.text('发送'), findsNothing);
+    expect(
+      tester.getTopLeft(find.text('系统分享')).dy,
+      lessThan(tester.getTopLeft(find.text('发送至设备')).dy),
+    );
     await tester.tap(target());
-    await tester.pump();
-    await tester.tap(find.text('发送'));
     await tester.runAsync(
       () async => Future<void>.delayed(const Duration(milliseconds: 100)),
     );
@@ -540,6 +553,204 @@ void main() {
       10,
     ]);
     expect(find.byType(NoteScreenshotDialog), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+    'cached share recipients are immediate and the heading is inert',
+    (tester) async {
+      final image = (await tester.runAsync(_image))!;
+      addTearDown(image.dispose);
+      final controller = FileController()
+        ..cachedRecipients = [recipient, second]
+        ..catalogGate = Completer<List<NoteFileRecipient>>();
+      await _open(tester, image, controller: controller);
+      await _draw(tester, const Offset(100, 100), const Offset(400, 300));
+      final region = _selection(tester);
+      await tester.tap(find.byTooltip('分享'));
+      await tester.pumpAndSettle();
+      expect(controller.catalogCalls, 0);
+      expect(target(), findsOneWidget);
+      expect(target(second), findsOneWidget);
+      await tester.tap(find.text('发送至设备'));
+      await tester.pumpAndSettle();
+      expect(find.byType(NoteFileShareMenu), findsOneWidget);
+      expect(controller.calls, isEmpty);
+      expect(_selection(tester), region);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'empty share cache loads asynchronously without leaving the menu',
+    (tester) async {
+      final image = (await tester.runAsync(_image))!;
+      addTearDown(image.dispose);
+      final directory = Completer<List<NoteFileRecipient>>();
+      final controller = FileController()..catalogGate = directory;
+      await _open(tester, image, controller: controller);
+      await _draw(tester, const Offset(100, 100), const Offset(400, 300));
+      await tester.tap(find.byTooltip('分享'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(controller.catalogCalls, 1);
+      expect(find.byType(NoteFileShareMenu), findsOneWidget);
+      expect(find.text('系统分享'), findsOneWidget);
+      expect(target(), findsNothing);
+      directory.complete([recipient]);
+      await tester.pumpAndSettle();
+      expect(target().hitTestable(), findsOneWidget);
+      expect(find.byType(NoteFileSendDialog), findsNothing);
+      expect(controller.calls, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets('unregistered account shares directly through the system', (
+    tester,
+  ) async {
+    final image = (await tester.runAsync(_image))!;
+    addTearDown(image.dispose);
+    final controller = FileController()..registered = false;
+    await _open(tester, image, controller: controller, asRoute: true);
+    await _draw(tester, const Offset(100, 100), const Offset(400, 300));
+    await tester.tap(find.byTooltip('分享'));
+    await tester.runAsync(
+      () async => Future<void>.delayed(const Duration(milliseconds: 100)),
+    );
+    await tester.pumpAndSettle();
+    expect(sharePlatform.calls, hasLength(1));
+    expect(find.byType(NoteFileShareMenu), findsNothing);
+    expect(controller.catalogCalls, 0);
+    expect(controller.calls, isEmpty);
+    expect(find.byType(NoteScreenshotDialog), findsNothing);
+  });
+
+  for (final scene in [
+    (
+      name: 'ipad-light',
+      size: const Size(1366, 954),
+      scale: 1.0,
+      brightness: Brightness.light,
+      platform: TargetPlatform.iOS,
+    ),
+    (
+      name: 'narrow-large-dark',
+      size: const Size(390, 844),
+      scale: 1.6,
+      brightness: Brightness.dark,
+      platform: TargetPlatform.android,
+    ),
+  ]) {
+    testWidgets('compact share menu evidence ${scene.name}', (tester) async {
+      final image = (await tester.runAsync(
+        () => _image(scene.size.width.toInt(), scene.size.height.toInt()),
+      ))!;
+      addTearDown(image.dispose);
+      final controller = FileController()
+        ..cachedRecipients = [
+          recipient,
+          second,
+          const NoteFileRecipient(
+            deviceId: 'tablet',
+            name: '冬岚的 iPad',
+            platform: 'ios',
+            applicationId: noteGlobalSendApplicationId,
+            installationId: 'tablet-install',
+          ),
+          const NoteFileRecipient(
+            deviceId: 'phone',
+            name: '随身手机',
+            platform: 'android',
+            applicationId: noteGlobalSendApplicationId,
+            installationId: 'phone-install',
+          ),
+        ];
+      await _open(
+        tester,
+        image,
+        size: scene.size,
+        textScale: scene.scale,
+        brightness: scene.brightness,
+        platform: scene.platform,
+        controller: controller,
+      );
+      await _draw(
+        tester,
+        Offset(scene.size.width * .2, scene.size.height * .2),
+        Offset(scene.size.width * .7, scene.size.height * .6),
+      );
+      final region = _selection(tester);
+      await tester.tap(find.byTooltip('分享'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 64));
+      await _evidence(tester, 'compact-share-${scene.name}-opening');
+      await tester.pumpAndSettle();
+      expect(find.byType(NoteFileShareMenu), findsOneWidget);
+      expect(find.text('系统分享').hitTestable(), findsOneWidget);
+      expect(target().hitTestable(), findsOneWidget);
+      expect(find.byType(NoteFileSendDialog), findsNothing);
+      await _evidence(tester, 'compact-share-${scene.name}-open');
+      await tester.tapAt(const Offset(12, 12));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      await _evidence(tester, 'compact-share-${scene.name}-closing');
+      await tester.pumpAndSettle();
+      expect(find.byType(NoteFileShareMenu), findsNothing);
+      expect(_selection(tester), region);
+      expect(controller.calls, isEmpty);
+      expect(controller.catalogCalls, 0);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    });
+  }
+
+  testWidgets('share history updates the blocked request without resending', (
+    tester,
+  ) async {
+    final image = (await tester.runAsync(() => _image(390, 844)))!;
+    addTearDown(image.dispose);
+    final controller = FileController();
+    const id = 'note-export_abc_123';
+    controller.records[id] = const NoteFileTransfer(
+      requestId: id,
+      recipient: recipient,
+      stage: NoteFileDeliveryStage.queued,
+      activity: '等待接收端授权',
+    );
+    await _open(
+      tester,
+      image,
+      controller: controller,
+      size: const Size(390, 844),
+      textScale: 1.6,
+      brightness: Brightness.dark,
+    );
+    await _draw(tester, const Offset(80, 90), const Offset(300, 240));
+    expect(_selection(tester), isNotNull);
+    await tester.tap(find.byTooltip('分享'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发送记录'));
+    await tester.pumpAndSettle();
+    expect(find.text('等待接收端授权').hitTestable(), findsOneWidget);
+    await _evidence(tester, 'compact-share-history');
+    controller.records[id] = const NoteFileTransfer(
+      requestId: id,
+      recipient: recipient,
+      stage: NoteFileDeliveryStage.queued,
+      activity: '等待对方取件',
+    );
+    await tester.pump(const Duration(milliseconds: 1100));
+    await tester.pumpAndSettle();
+    expect(find.text('等待对方取件'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(target().hitTestable(), findsOneWidget);
+    expect(controller.calls, isEmpty);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
@@ -658,13 +869,10 @@ void main() {
         ..resultStage = NoteFileDeliveryStage.recovery;
       await _open(tester, image, controller: controller, asRoute: true);
       await _draw(tester, const Offset(100, 100), const Offset(400, 300));
+      final region = _selection(tester);
       await tester.tap(find.byTooltip('分享'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('发送到设备'));
-      await tester.pumpAndSettle();
       await tester.tap(target());
-      await tester.pump();
-      await tester.tap(find.text('发送'));
       await tester.runAsync(
         () async => Future<void>.delayed(const Duration(milliseconds: 100)),
       );
@@ -673,7 +881,12 @@ void main() {
         find.byType(NoteScreenshotDialog, skipOffstage: false),
         findsOneWidget,
       );
-      expect(find.byType(NoteFileSendDialog), findsOneWidget);
+      expect(find.byType(NoteFileShareMenu), findsOneWidget);
+      expect(find.byType(NoteFileSendDialog), findsNothing);
+      expect(_selection(tester), region);
+      expect(controller.calls, hasLength(1));
+      await tester.tap(target(), warnIfMissed: false);
+      await tester.pump();
       expect(controller.calls, hasLength(1));
       final original = controller.records.values.single;
       controller.records[original.requestId] = NoteFileTransfer(
@@ -683,7 +896,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 1100));
       await tester.pumpAndSettle();
-      expect(find.byType(NoteFileSendDialog), findsNothing);
+      expect(find.byType(NoteFileShareMenu), findsNothing);
       expect(find.byType(NoteScreenshotDialog), findsNothing);
       expect(controller.calls, hasLength(1));
     },

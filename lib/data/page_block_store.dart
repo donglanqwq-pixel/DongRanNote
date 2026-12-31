@@ -1184,7 +1184,7 @@ class PageBlockStore
         // remain fresh, and ordinary explicit writes retain their repair path.
         final reusedPoints = <List<InkPoint>, PageBlockPointSource>{};
         if (!replacingFromBackup) {
-          for (final object in e.value.objects) {
+          for (final object in e.value.storedObjects) {
             final source = _snapshotPointReads[object.points];
             if (source != null) reusedPoints[object.points] = source;
           }

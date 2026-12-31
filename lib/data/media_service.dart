@@ -11,6 +11,7 @@ import '../core/models.dart';
 import '../core/paper_appearance.dart';
 import '../core/pdf_viewport_tiles.dart';
 import 'pdf_lightness.dart';
+import 'pdf_display_source.dart';
 import 'pdf_notes.dart';
 import 'markdown_paper.dart';
 import 'pdf_search_text.dart';
@@ -84,7 +85,7 @@ class MediaService extends ChangeNotifier {
   // PDFium shares its font mapper across editor, preview and export caches.
   static Future<void>? _pdfInit;
   final bool reuseSourcePdf;
-  ({(String, bool) key, PdfDocument document})? _source;
+  ({(String, bool) key, PdfDocument document, Uint8List? forDetail})? _source;
   ({String id, Future<PdfNotes> result})? _notes;
 
   // A single derived source per asset, shared by the preview and export caches.
@@ -122,6 +123,7 @@ class MediaService extends ChangeNotifier {
     PageBackground bg,
     Future<T> Function(PdfPage) read, {
     bool reuse = false,
+    bool detail = false,
     void Function()? checkCurrent,
   }) async {
     await initializePdf();
@@ -131,14 +133,45 @@ class MediaService extends ChangeNotifier {
       await _source!.document.dispose();
       _source = null;
     }
-    Future<PdfDocument> open() async {
+    var document = reuse ? _source?.document : null;
+    if (document == null) {
       final data = await pdfBytes(bg);
       checkCurrent?.call();
-      return PdfDocument.openData(data);
+      document = await PdfDocument.openData(data);
+      if (reuse) {
+        // Only a deep zoom needs image interpolation. Keep one reference to
+        // the existing source; don't parse during first paint or export.
+        _source = (
+          key: key,
+          document: document,
+          forDetail: !preserveImagePixels && data.length <= pixelBudget ~/ 4
+              ? data
+              : null,
+        );
+      }
     }
-
-    final document = (reuse ? _source?.document : null) ?? await open();
-    if (reuse) _source = (key: key, document: document);
+    final data = detail && reuse ? _source?.forDetail : null;
+    if (data != null) {
+      _source = (key: key, document: document, forDetail: null);
+      PdfDocument? display;
+      try {
+        final bytes = await compute(smoothPdfImages, data);
+        if (bytes != null && !_disposed) {
+          display = await PdfDocument.openData(bytes);
+        }
+      } catch (_) {
+        // PDFium can display PDFs that the optional image parser cannot edit.
+      }
+      if (display != null && display.pages.length == document.pages.length) {
+        final original = document;
+        document = display;
+        _source = (key: key, document: document, forDetail: null);
+        await original.dispose();
+      } else {
+        await display?.dispose();
+      }
+      checkCurrent?.call();
+    }
     try {
       if (bg.sourcePage < 0 || bg.sourcePage >= document.pages.length) {
         throw const FormatException('PDF 页面映射损坏');
@@ -218,7 +251,7 @@ class MediaService extends ChangeNotifier {
       'pdf:${page.background.assetId}:${page.background.sourcePage}:'
       '${page.background.pdfNotesHidden}:${_pdfLightness(page, pdfLightness).name}:'
       '${page.width / page.background.crop.width}:'
-      '${page.height / page.background.crop.height}:';
+      '${page.sourceHeight / page.background.crop.height}:';
 
   String backgroundKey(
     NotePage page, {
@@ -673,7 +706,7 @@ class MediaService extends ChangeNotifier {
             checkCurrent();
             // Both axes matter when a source page has been stretched or cropped.
             final projectedWidth = page.width / bg.crop.width;
-            final projectedHeight = page.height / bg.crop.height;
+            final projectedHeight = page.sourceHeight / bg.crop.height;
             final adjustedPixels =
                 (pixels *
                         math.max(
@@ -1103,7 +1136,7 @@ class MediaService extends ChangeNotifier {
         sourceText: text,
         sourcePage: source,
         crop: bg.crop,
-        paperSize: page.size,
+        paperSize: page.sourceSize,
       );
     });
   }

@@ -12,8 +12,9 @@ import 'note_dialog.dart';
 import 'menu_motion.dart';
 import 'note_dialog_route.dart';
 import 'note_file_share.dart';
-import 'note_menu.dart' show NoteGlassSurface, showNoteCommandMenu;
+import 'note_menu.dart' show NoteGlassSurface;
 import 'toolbar_popover.dart';
+import 'toolbar_metrics.dart';
 
 @immutable
 class PreparedNoteFile {
@@ -37,7 +38,6 @@ class FileDeliveryActions extends StatefulWidget {
     this.onDelivered,
     this.shareClient,
     this.iconsOnly = false,
-    this.prepareOnDeviceSelection = false,
     this.onCopy,
     this.onSubmitted,
     this.onShareHandoff,
@@ -48,7 +48,6 @@ class FileDeliveryActions extends StatefulWidget {
   final void Function(bool share)? onDelivered;
   final SharePlus? shareClient;
   final bool iconsOnly;
-  final bool prepareOnDeviceSelection;
   final Future<void> Function()? onCopy;
 
   /// The SDK has durably accepted the original request, not delivered it yet.
@@ -168,7 +167,6 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
         builder: (_) => NoteFileSendDialog(
           controller: controller,
           prepare: () => widget.prepare(true),
-          prepareOnSelection: widget.prepareOnDeviceSelection,
           sourceIsActive: sourceIsActive,
           closeOnSubmitted: widget.onSubmitted != null,
         ),
@@ -212,25 +210,37 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
     NoteSyncController? controller,
   ) async {
     if (_busy || _deviceDialog || _choosingShare) return;
-    if (controller?.registered != true ||
-        controller?.supportsFileDelivery != true) {
+    if (controller == null ||
+        !controller.registered ||
+        !controller.supportsFileDelivery) {
       return _deliver(true, buttonContext);
     }
     setState(() => _choosingShare = true);
     bool? systemShare;
     try {
       final box = buttonContext.findRenderObject()! as RenderBox;
-      systemShare = await showNoteCommandMenu<bool>(
+      final source = ModalRoute.of(buttonContext);
+      systemShare = await showToolbarPopover<bool>(
         context: buttonContext,
         anchor: MatrixUtils.transformRect(
           box.getTransformTo(null),
-          Offset.zero & box.size,
+          Rect.fromCenter(
+            center: box.size.center(Offset.zero),
+            width: toolbarHighlightDiameter,
+            height: toolbarHighlightDiameter,
+          ),
         ),
-        label: '分享',
-        entries: const [
-          PopupMenuItem(value: true, child: Text('系统分享')),
-          PopupMenuItem(value: false, child: Text('发送到设备')),
-        ],
+        semanticLabel: '分享',
+        builder: (_) => NoteFileShareMenu(
+          controller: controller,
+          prepare: () => widget.prepare(true),
+          sourceIsActive: () =>
+              mounted &&
+              buttonContext.mounted &&
+              source?.isActive != false &&
+              controller.registered &&
+              controller.supportsFileDelivery,
+        ),
       );
     } finally {
       if (mounted) setState(() => _choosingShare = false);
@@ -239,7 +249,7 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
     if (systemShare) {
       await _deliver(true, buttonContext);
     } else {
-      await _sendToDevice(controller!);
+      widget.onSubmitted?.call();
     }
   }
 
@@ -252,6 +262,46 @@ class _FileDeliveryActionsState extends State<FileDeliveryActions> {
         Builder(
           builder: (buttonContext) => IconButton(
             tooltip: '分享',
+            style: ButtonStyle(
+              minimumSize: const WidgetStatePropertyAll(Size.square(44)),
+              maximumSize: const WidgetStatePropertyAll(Size.square(44)),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              alignment: Alignment.center,
+              padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+              overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+              backgroundColor: const WidgetStatePropertyAll(Colors.transparent),
+              foregroundColor: WidgetStateProperty.resolveWith((states) {
+                final foreground = NoteGlassSurface.foregroundOf(buttonContext);
+                if (_choosingShare ||
+                    states.contains(WidgetState.hovered) ||
+                    states.contains(WidgetState.pressed) ||
+                    states.contains(WidgetState.focused)) {
+                  return NoteGlassSurface.accentForegroundOf(buttonContext);
+                }
+                return states.contains(WidgetState.disabled)
+                    ? foreground.withValues(alpha: .38)
+                    : foreground;
+              }),
+              foregroundBuilder: (_, states, child) => Center(
+                child: Container(
+                  width: toolbarHighlightDiameter,
+                  height: toolbarHighlightDiameter,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border:
+                        states.contains(WidgetState.focused) && !_choosingShare
+                        ? Border.all(
+                            color: NoteGlassSurface.accentForegroundOf(
+                              buttonContext,
+                            ),
+                          )
+                        : null,
+                  ),
+                  child: child,
+                ),
+              ),
+            ),
             onPressed: disabled
                 ? null
                 : () => _chooseShare(buttonContext, controller),

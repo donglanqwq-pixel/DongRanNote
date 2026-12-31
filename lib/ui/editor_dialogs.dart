@@ -939,6 +939,7 @@ class _ExportDialogState extends State<_ExportDialog> {
   // Hiding handwriting is local to this export, not a preference for the next book.
   bool includeInk = true;
   PaperTheme paperTheme = PaperTheme.original;
+  ExportFoldMode foldMode = ExportFoldMode.original;
   bool adaptInkLightness = true, adjustPdfBackground = false;
   double scale = 2, opacity = .35, size = 12, margin = 18;
   int quality = 90;
@@ -985,6 +986,7 @@ class _ExportDialogState extends State<_ExportDialog> {
     paperTheme: paperTheme,
     adaptInkLightness: adaptInkLightness,
     adjustPdfBackground: adjustPdfBackground,
+    foldMode: foldMode,
   );
 
   List<int> get _indices {
@@ -1135,6 +1137,32 @@ class _ExportDialogState extends State<_ExportDialog> {
                 ],
               ),
               const SizedBox(height: 14),
+              if (widget.note.pages.any((page) => page.folds.isNotEmpty))
+                SettingChoice<ExportFoldMode>(
+                  label: '折痕',
+                  currentValue: foldMode,
+                  padding: EdgeInsets.zero,
+                  valueLabel: switch (foldMode) {
+                    ExportFoldMode.original => '跟随笔记',
+                    ExportFoldMode.expanded => '全部展开',
+                    ExportFoldMode.collapsed => '全部收起',
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: ExportFoldMode.original,
+                      child: Text('跟随笔记'),
+                    ),
+                    PopupMenuItem(
+                      value: ExportFoldMode.expanded,
+                      child: Text('全部展开'),
+                    ),
+                    PopupMenuItem(
+                      value: ExportFoldMode.collapsed,
+                      child: Text('全部收起'),
+                    ),
+                  ],
+                  onSelected: (value) => setState(() => foldMode = value),
+                ),
               SettingChoice<PaperTheme>(
                 label: '纸张主题',
                 currentValue: paperTheme,

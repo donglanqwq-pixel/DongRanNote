@@ -4,6 +4,7 @@ import 'package:pdfcore/pdfcore.dart';
 
 import '../core/ink.dart';
 import '../core/models.dart';
+import '../core/paper_space.dart';
 
 /// A transient rendering source, never an attachment or a shareable file.
 /// The original PDF remains the only source for restoring the annotations.
@@ -176,7 +177,7 @@ List<NoteObject> extractPdfInk((Uint8List, NotePage) input) {
   final [left, bottom, right, top] = box.map(number).toList();
   if (right <= left || top <= bottom) return [];
   final sx = page.width / (right - left) / bg.crop.width;
-  final sy = page.height / (top - bottom) / bg.crop.height;
+  final sy = page.sourceHeight / (top - bottom) / bg.crop.height;
   final strokes = <NoteObject>[];
   for (final item in doc.array(source.dictionary['Annots'])) {
     final annot = doc.dict(item);
@@ -212,9 +213,9 @@ List<NoteObject> extractPdfInk((Uint8List, NotePage) input) {
             bg.crop.left * page.width / bg.crop.width;
         final y =
             (top - number(xy[i + 1])) * sy -
-            bg.crop.top * page.height / bg.crop.height;
-        if (x < 0 || x > page.width || y < 0 || y > page.height) return [];
-        points.add(InkPoint(x, y));
+            bg.crop.top * page.sourceHeight / bg.crop.height;
+        if (x < 0 || x > page.width || y < 0 || y > page.sourceHeight) return [];
+        points.add(InkPoint(x, page.displayY(y)));
       }
       strokes.add(createInkStroke(points, brush));
     }

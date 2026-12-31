@@ -228,9 +228,7 @@ class _ReflowedBook {
       final paper = existing ? sizes[i].target : extraSize;
       final slice = i < layout.pages.length ? layout.pages[i] : null;
       pages.add(
-        base.copyWith(
-          width: paper.width,
-          height: paper.height,
+        base.resizeSource(paper.width, paper.height).copyWith(
           background: PageBackground(
             kind: BackgroundKind.markdown,
             color: base.background.color,
@@ -270,7 +268,7 @@ class _ReflowedBook {
     final minimum = start + math.max(1, layout.pages.length);
     while (pages.length > minimum) {
       final p = pages.last;
-      if (p.objects.isNotEmpty ||
+      if (p.objects.isNotEmpty || p.folds.isNotEmpty || p.faces.isNotEmpty ||
           p.bookmarked ||
           p.label.isNotEmpty ||
           (_chapters[p.id]?.isNotEmpty ?? false)) {

@@ -161,7 +161,12 @@ class PageBlockCodec {
       throw const FormatException('页面分块版本不受支持');
     }
     final root = decodeJsonMap(Uint8List.sublistView(manifest, 5));
-    _keys(root, const {'page', 'objects'});
+    _keys(
+      root,
+      root.containsKey('paper')
+          ? const {'page', 'paper', 'objects'}
+          : const {'page', 'objects'},
+    );
     return _page(_map(root['page'])).automaticBlank;
   }
 
@@ -205,7 +210,7 @@ class PageBlockCodec {
     PageBlockState? previous,
     Map<List<InkPoint>, PageBlockPointSource>? reusedPoints,
   }) sync* {
-    if (page.objects.length > _maxObjects) _fail('对象数量超限');
+    if (page.storedObjects.length > _maxObjects) _fail('对象数量超限');
     final pageJson = page.toJsonFields();
     _page(pageJson);
     final records = <String, Uint8List>{};
@@ -221,9 +226,14 @@ class PageBlockCodec {
     // A validated object reference is fixed-width ASCII. Fill the canonical
     // JSON array alongside the cooperative object walk rather than serializing
     // and copying a whole dense index after the last yield.
-    final header = encodeJson({'page': pageJson, 'objects': const []});
+    final topology = pageJson.remove('paper');
+    final header = encodeJson({
+      'page': pageJson,
+      'paper': ?topology,
+      'objects': const [],
+    });
     final refWidth = '${prefix}object/'.length + 64;
-    final count = page.objects.length;
+    final count = page.storedObjects.length;
     final manifest =
         Uint8List(
             5 + header.length + count * (refWidth + 3) - (count == 0 ? 0 : 1),
@@ -249,7 +259,7 @@ class PageBlockCodec {
       return key;
     }
 
-    for (final object in page.objects) {
+    for (final object in page.storedObjects) {
       _id(object.id);
       if (states.containsKey(object.id)) _fail('重复对象 ID');
       totalPoints += object.points.length;
@@ -397,8 +407,16 @@ class PageBlockCodec {
       if (!isManifest(manifest) || manifest.length < 5) _fail('页面索引不完整');
       if (manifest[4] != 1) _fail('页面分块版本不受支持');
       final root = decodeJsonMap(Uint8List.sublistView(manifest, 5));
-      _keys(root, const {'page', 'objects'});
-      final pageJson = _map(root['page']);
+      _keys(
+        root,
+        root.containsKey('paper')
+            ? const {'page', 'paper', 'objects'}
+            : const {'page', 'objects'},
+      );
+      final pageJson = {
+        ..._map(root['page']),
+        if (root.containsKey('paper')) 'paper': root['paper'],
+      };
       final base = _page(pageJson);
       final refs = _list(root['objects'], _maxObjects);
       // Validate every reference before any reads or point allocations.
@@ -611,7 +629,7 @@ class PageBlockCodec {
       }
       check();
       return PageBlockDecoding._(
-        base.copyWith(objects: objects),
+        NotePage.fromStorageFields(pageJson, objects),
         PageBlockState._(base.id, states),
       );
     } on FormatException {
@@ -704,7 +722,7 @@ NotePage _page(Map<String, dynamic> j) {
   _id(j['id']);
   final background = _map(j['background']);
   _color(background, 'color');
-  return NotePage.fromJson({...j, 'objects': const []});
+  return NotePage.fromStorageFields(j, const [], metadataOnly: true);
 }
 
 NoteObject _object(Map<String, dynamic> j) {

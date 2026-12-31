@@ -130,17 +130,29 @@ void main() {
           'installationId': profile.installationId,
         };
         await ask('publish', source);
-        await ask('approve', {
-          ...source,
-          'expiresAtMs':
-              (status['centerState'] as Map)['credentialExpiresAtMs'],
-        });
         final choices = await sender.fileRecipients();
         final selected = choices.singleWhere(
           (r) => r.installationId == ready['installationId'],
         );
         expect(selected.applicationId, 'test.dongrannote.independentreceiver');
         expect(selected.deviceId, ready['deviceId']);
+        expect(choices.any((r) => r.deviceId == sender.deviceId), isFalse);
+        // A stale menu must not address another app on the source device.
+        final local = NoteFileRecipient(
+          deviceId: sender.deviceId!,
+          name: selected.name,
+          platform: selected.platform,
+          applicationId: noteGlobalSendApplicationId,
+          installationId: 'local-gs',
+        );
+        await expectLater(sender.sendFile(
+          requestId: 'note-export_local',
+          recipient: local,
+          bytes: payload,
+          filename: 'local.dlbackup',
+          mimeType: 'application/zip',
+        ), throwsStateError);
+        expect(await sender.fileTransfers(), isEmpty);
         await ask('start');
         const filename = '原稿（普通导出）完整名称.dlbackup';
         final id = 'note-export_${config['runId']}';
@@ -158,6 +170,14 @@ void main() {
         );
         mark('admitted');
         expect(admitted.stage, NoteFileDeliveryStage.queued);
+        final blocked = await _until(
+          'authorization status for original request',
+          () => sender.fileTransfer(id),
+          (row) => row?.activity == '等待接收端授权',
+        );
+        expect(blocked!.stage, NoteFileDeliveryStage.queued);
+        expect((await ask('status'))['pending'], isEmpty);
+        print('same-device submission rejected; waiting for recipient authorization');
         expect(await File('${NoteSyncProfileStore.forProvider(repository.store).directory.path}/journal.sqlite').exists(), isFalse);
         expect((await ask('status'))['saved'], isEmpty);
         report['queuedIsNotSaved'] = true;
@@ -227,6 +247,15 @@ void main() {
         expect(recovered.recipient.key, selected.key);
         expect(recovered.stage, isNot(NoteFileDeliveryStage.saved));
         print('original sender reopened without saved proof');
+        await ask('stop');
+        await ask('approve', {
+          ...source,
+          'expiresAtMs':
+              (status['centerState'] as Map)['credentialExpiresAtMs'],
+        });
+        await ask('start');
+        await sender.refresh();
+        report['authorizationRecoveredWithoutResubmission'] = true;
         await _until(
           'durable ordinary RECEIVE',
           () => ask('status'),

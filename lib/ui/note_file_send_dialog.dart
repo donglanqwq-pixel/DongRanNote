@@ -10,7 +10,13 @@ import 'file_delivery_actions.dart' show PreparedNoteFile;
 import 'menu_motion.dart';
 import 'note_device_presentation.dart';
 import 'note_dialog.dart';
-import 'note_menu.dart' show NoteGlassSurface;
+import 'note_menu.dart'
+    show
+        NoteGlassSurface,
+        noteCommandMenuEntries,
+        noteCommandMenuMinWidth,
+        selectedMenuItem;
+import 'toolbar_popover.dart';
 
 String noteFileStageLabel(NoteFileDeliveryStage stage) => switch (stage) {
   NoteFileDeliveryStage.queued => '已排队',
@@ -22,8 +28,8 @@ String noteFileStageLabel(NoteFileDeliveryStage stage) => switch (stage) {
 };
 
 /// The SDK owns delivery after admission; this panel only observes local state.
-class NoteFileSendDialog extends StatefulWidget {
-  const NoteFileSendDialog({
+abstract class _FileSendView extends StatefulWidget {
+  const _FileSendView({
     super.key,
     required this.controller,
     required this.prepare,
@@ -37,7 +43,27 @@ class NoteFileSendDialog extends StatefulWidget {
   final bool closeOnSubmitted;
   final bool prepareOnSelection;
   @override
-  State<NoteFileSendDialog> createState() => _NoteFileSendDialogState();
+  State<_FileSendView> createState() => _FileSendState();
+}
+
+class NoteFileSendDialog extends _FileSendView {
+  const NoteFileSendDialog({
+    super.key,
+    required super.controller,
+    required super.prepare,
+    required super.sourceIsActive,
+    super.closeOnSubmitted,
+    super.prepareOnSelection,
+  });
+}
+
+class NoteFileShareMenu extends _FileSendView {
+  const NoteFileShareMenu({
+    super.key,
+    required super.controller,
+    required super.prepare,
+    required super.sourceIsActive,
+  }) : super(closeOnSubmitted: true);
 }
 
 /// Only an explicit absence from the local journal permits resubmission.
@@ -54,7 +80,8 @@ class _FileAttempt {
   _Admission state = _Admission.submitting;
 }
 
-class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
+class _FileSendState extends State<_FileSendView> {
+  bool get _quick => widget is NoteFileShareMenu;
   List<NoteFileRecipient> _recipients = [];
   List<NoteFileTransfer> _transfers = [];
   NoteFileRecipient? _selected;
@@ -79,7 +106,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     if (controller is NoteSyncController &&
         controller.cachedFileRecipients.isNotEmpty) {
       _recipients = orderedFileRecipients(controller.cachedFileRecipients);
-      _loadHistory();
+      if (!_quick) _loadHistory();
     } else {
       _load();
     }
@@ -119,7 +146,11 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
         transfer.stage == NoteFileDeliveryStage.cancelled) {
       return false;
     }
-    Navigator.of(context).pop(true);
+    if (_quick) {
+      closeToolbarPopover(context, false);
+    } else {
+      Navigator.of(context).pop(true);
+    }
     return true;
   }
 
@@ -155,7 +186,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
       _refreshing = true;
       _recipientError = null;
     });
-    unawaited(_loadHistory());
+    if (!_quick || _historyExpanded) unawaited(_loadHistory());
     try {
       final recipients = orderedFileRecipients(
         await widget.controller.fileRecipients().timeout(_readTimeout),
@@ -241,6 +272,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
         .where((task) => task.requestId == id)
         .firstOrNull;
     if (previous?.stage != current.stage ||
+        previous?.activity != current.activity ||
         previous?.fileCount != current.fileCount) {
       setState(() => _put(current));
     }
@@ -430,8 +462,12 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
                     children: [...previous, ?current],
                   ),
                   child: Text(
-                    noteFileStageLabel(transfer.stage),
-                    key: ValueKey((transfer.requestId, transfer.stage)),
+                    transfer.activity ?? noteFileStageLabel(transfer.stage),
+                    key: ValueKey((
+                      transfer.requestId,
+                      transfer.stage,
+                      transfer.activity,
+                    )),
                   ),
                 ),
                 NotePresence(
@@ -454,6 +490,191 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
     ),
   );
 
+  String _targetTitle(NoteFileRecipient recipient) {
+    final duplicates = _recipients.where(
+      (other) =>
+          other.key != recipient.key &&
+          other.name == recipient.name &&
+          other.platform == recipient.platform &&
+          other.applicationId == recipient.applicationId,
+    );
+    if (duplicates.isEmpty) return recipient.name;
+    final id = recipient.installationId;
+    var suffix = id.length > 6 ? id.substring(id.length - 6) : id;
+    if (duplicates.any((other) => other.installationId.endsWith(suffix))) {
+      suffix = id;
+    }
+    return '${recipient.name} · $suffix';
+  }
+
+  Widget _quickMenu(BuildContext context, ButtonStyle style) {
+    final fg = NoteGlassSurface.foregroundOf(context);
+    final attempt = _attempt;
+    final available = !_busy && attempt == null;
+    final active = _transfers
+        .where((e) => e.requestId == _requestId)
+        .firstOrNull;
+    final message =
+        _error ??
+        _recipientError ??
+        (_busy
+            ? '正在提交…'
+            : _retryAllowed
+            ? '可重试原请求'
+            : attempt != null
+            ? (active?.stage == NoteFileDeliveryStage.cancelled
+                  ? '已取消'
+                  : '提交待核对')
+            : _refreshing
+            ? '正在查找设备…'
+            : _recipients.isEmpty
+            ? '暂无可接收设备'
+            : null);
+    Widget action(IconData icon, String title) => Row(
+      children: [
+        Icon(icon, size: 18),
+        const SizedBox(width: 10),
+        Flexible(child: Text(title)),
+      ],
+    );
+    final entries = <PopupMenuEntry<void>>[
+      PopupMenuItem(
+        enabled: available,
+        onTap: () => closeToolbarPopover(context, true),
+        child: action(LucideIcons.share2, '系统分享'),
+      ),
+      const PopupMenuDivider(),
+      PopupMenuItem(
+        enabled: false,
+        child: Semantics(
+          header: true,
+          child: Text(
+            '发送至设备',
+            style: TextStyle(
+              color: fg.withValues(alpha: .75),
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+      for (final recipient in _recipients)
+        PopupMenuItem(
+          enabled: available,
+          onTap: () {
+            if (_busy || _attempt != null) return;
+            _select(recipient);
+            unawaited(_send());
+          },
+          child: Row(
+            key: ValueKey(('file-recipient', recipient.key)),
+            children: [
+              Icon(noteDeviceIcon(recipient.platform), size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _targetTitle(recipient),
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    Text(
+                      [
+                        notePlatformName(recipient.platform),
+                        recipient.applicationName,
+                      ].where((s) => s.isNotEmpty).join(' · '),
+                      style: TextStyle(
+                        color: fg.withValues(alpha: available ? .75 : .45),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      if (message != null)
+        PopupMenuItem(
+          enabled: false,
+          child: Text(message, style: TextStyle(color: fg)),
+        ),
+      if (_retryAllowed)
+        PopupMenuItem(
+          onTap: _send,
+          child: action(LucideIcons.refreshCw, '重试发送'),
+        ),
+      if (available) ...[
+        const PopupMenuDivider(),
+        PopupMenuItem(
+          enabled: !_refreshing,
+          onTap: _load,
+          child: action(LucideIcons.refreshCw, '刷新设备'),
+        ),
+        PopupMenuItem(
+          onTap: () {
+            setState(() => _historyExpanded = true);
+            _loadHistory();
+          },
+          child: action(LucideIcons.history, '发送记录'),
+        ),
+      ],
+    ];
+    return ToolbarPopoverBackScope(
+      canPop: !_busy,
+      child: _historyExpanded
+          ? SizedBox(
+              width: 320,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      IconButton(
+                        tooltip: '返回',
+                        onPressed: _busy
+                            ? null
+                            : () => setState(() => _historyExpanded = false),
+                        icon: const Icon(LucideIcons.arrowLeft),
+                      ),
+                      const Expanded(child: Text('发送记录')),
+                      IconButton(
+                        tooltip: '刷新记录',
+                        onPressed: _busy || _refreshing ? null : _load,
+                        icon: const Icon(LucideIcons.refreshCw),
+                      ),
+                    ],
+                  ),
+                  if (_historyRead != null) const LinearProgressIndicator(),
+                  if (_historyError != null)
+                    Text(_historyError!)
+                  else if (_historyRead == null && _transfers.isEmpty)
+                    const Text('暂无发送记录'),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      primary: false,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: _transferRows(_transfers, style),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          : ConstrainedBox(
+              key: ValueKey((_busy, _refreshing, attempt?.state, _error)),
+              constraints: const BoxConstraints(
+                minWidth: noteCommandMenuMinWidth,
+                maxWidth: 320,
+              ),
+              child: noteCommandMenuEntries<void>(
+                entries: entries,
+                compactReadOnly: true,
+                onSelected: (i) => selectedMenuItem(entries, i)?.onTap?.call(),
+              ),
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final fg = NoteGlassSurface.foregroundOf(context);
@@ -463,6 +684,7 @@ class _NoteFileSendDialogState extends State<NoteFileSendDialog> {
       alignment: Alignment.centerLeft,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
     );
+    if (_quick) return _quickMenu(context, style);
     final hasAttempt = _requestId != null;
     return PopScope(
       canPop: !_busy,

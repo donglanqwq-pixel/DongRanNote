@@ -9,6 +9,7 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:yaml/yaml.dart';
 
 import '../core/models.dart';
+import '../core/paper_space.dart';
 import '../core/text_fonts.dart';
 import 'markdown_formula.dart';
 import 'pdf_search_text.dart';
@@ -736,16 +737,16 @@ class MarkdownPaper {
       }
       final section = note.pages.sublist(first, i);
       bool resize(NotePage p) => pageId == null || p.id == pageId;
-      if (!section.any((p) => resize(p) && p.size != size)) {
+      if (!section.any((p) => resize(p) && p.sourceSize != size)) {
         output.pages.addAll(section);
         continue;
       }
       final source = page.background.assetId!;
       final original = [
         for (final p in section)
-          (paper: p.size, target: resize(p) ? size : p.size, bg: p.background),
+          (paper: p.sourceSize, target: resize(p) ? size : p.sourceSize, bg: p.background),
       ];
-      final extraSize = pageId == null ? size : section.last.size;
+      final extraSize = pageId == null ? size : section.last.sourceSize;
       final bytes = await read(source);
       if (_closed) throw StateError('资源管理器已关闭');
       final prepared = await compute(_layoutDocument, (
@@ -791,7 +792,7 @@ class MarkdownPaper {
       bytes: bytes,
       original: [
         for (final page in section)
-          (paper: page.size, target: size, bg: page.background),
+          (paper: page.sourceSize, target: size, bg: page.background),
       ],
       size: size,
       cached: formulas.pack(),
@@ -821,7 +822,7 @@ class MarkdownPaper {
 
   String key(NotePage page) {
     final bg = page.background;
-    return 'markdown:${bg.assetId}:${bg.sourcePage}:${page.width}x${page.height}:'
+    return 'markdown:${bg.assetId}:${bg.sourcePage}:${page.width}x${page.sourceHeight}:'
         '${bg.markdownContinuous}:${bg.markdownRange}:${bg.markdownStart}:${bg.markdownEnd}';
   }
 
@@ -840,7 +841,7 @@ class MarkdownPaper {
       try {
         final doc = await _source(page.background, read);
         if (_closed) throw StateError('资源管理器已关闭');
-        final sheet = _Sheet(page.size, page.background.markdownContinuous);
+        final sheet = _Sheet(page.sourceSize, page.background.markdownContinuous);
         final rows = _slice(doc, page.background, sheet);
         final keys = <FormulaKey>{
           for (final part in rows)
@@ -885,7 +886,7 @@ class MarkdownPaper {
     if (frame != null) return frame.search;
     final doc = await _source(page.background, read);
     if (_closed) throw StateError('资源管理器已关闭');
-    final sheet = _Sheet(page.size, page.background.markdownContinuous);
+    final sheet = _Sheet(page.sourceSize, page.background.markdownContinuous);
     return _compose(_slice(doc, page.background, sheet), sheet)!;
   }
 

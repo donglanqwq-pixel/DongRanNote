@@ -14,10 +14,12 @@ import 'package:image_picker/image_picker.dart';
 import '../core/editor_controller.dart';
 import '../core/feature_defaults.dart';
 import '../core/geometry.dart';
+import '../core/image_placement.dart' show visibleImageBatchArea;
 import '../core/interaction.dart';
 import '../core/models.dart';
 import '../core/reusable_content.dart';
 import '../core/paper_appearance.dart';
+import '../core/paper_space.dart';
 import '../core/scribble.dart';
 import '../core/viewport.dart';
 import '../data/export_service.dart';
@@ -28,6 +30,7 @@ import '../data/notebook_autosave.dart';
 import '../data/notebook_editor_guard.dart';
 import '../data/media_service.dart';
 import '../data/pdf_notes.dart';
+import '../data/paper_excerpt.dart';
 import '../data/note_search.dart';
 import 'note_search_results.dart';
 import 'chapter_outline.dart';
@@ -77,11 +80,16 @@ import 'library_screen.dart' show LibraryScreen, PageThumbnail;
 import 'note_windows.dart';
 import 'note_canvas.dart';
 import 'markdown_reading.dart';
+import 'answer_curtain.dart';
+import 'ink_replay_dialog.dart';
+import 'geometry_studio.dart';
 import 'page_gap_control.dart';
 import 'settings_screen.dart';
 import 'note_screenshot.dart';
 
 part 'editor_workspace.dart';
+part 'editor_excerpt.dart';
+part 'editor_paper_tools.dart';
 
 bool _samePencilCapabilities(PencilCapabilities a, PencilCapabilities b) =>
     a.platformSupported == b.platformSupported &&
@@ -116,7 +124,9 @@ class _UtilityAction extends StatelessWidget {
           style: TextButton.styleFrom(
             alignment: Alignment.centerLeft,
             minimumSize: const Size.fromHeight(44),
-            foregroundColor: selected ? accent : foreground,
+            foregroundColor: selected
+                ? NoteGlassSurface.accentForegroundOf(context)
+                : foreground,
             backgroundColor: selected
                 ? accent.withValues(alpha: .14)
                 : Colors.transparent,
@@ -457,6 +467,11 @@ class _EditorScreenState extends State<EditorScreen> {
 
   PaperStyleScope _paperScope = PaperStyleScope.currentPage;
   int? _readingFont;
+  bool _curtainVisible = false;
+  bool _facesExpanded = false, _foldsExpanded = false, _placingFold = false;
+  ({String pageId, String faceId})? _tracing;
+
+  void _paperState(VoidCallback change) => setState(change);
   bool get _utilityVisible => _window.utilityVisible;
   set _utilityVisible(bool value) {
     if (value != _window.utilityVisible) _invalidateDrop();
@@ -487,6 +502,8 @@ class _EditorScreenState extends State<EditorScreen> {
   bool get _dropBlocked =>
       !_lifecycleVisible ||
       _readingFont != null ||
+      _placingFold ||
+      _curtainVisible ||
       _toolsOpening ||
       _editorBusyOrCovered;
 
@@ -787,6 +804,7 @@ class _EditorScreenState extends State<EditorScreen> {
     editor.canUndo,
     editor.canRedo,
     editor.page.background,
+    editor.page.folds,
     editor.notebook.scratchpadMode,
     editor.pageIndex,
     editor.notebookComplete,
@@ -2272,7 +2290,7 @@ class _EditorScreenState extends State<EditorScreen> {
         bytes,
         initial: bg.crop,
         paperAspect: bg.kind == BackgroundKind.image
-            ? page.width / page.height
+            ? page.width / page.sourceHeight
             : null,
         anchor: _commandAnchor('pages'),
         axis: _popoverAxis,
@@ -2768,12 +2786,20 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   bool _dismissEditorPanel() {
+    if (_placingFold) {
+      setState(() => _placingFold = false);
+      return true;
+    }
     // A selected font starts reading immediately. Its outgoing menu is no
     // longer interactive and must not swallow Escape during that transition.
     if (NoteCardMenuAnchorState.dismissActive(
       context,
       includeClosing: _readingFont == null,
     )) {
+      return true;
+    }
+    if (_curtainVisible && !_utilityVisible && !_settingsVisible) {
+      setState(() => _curtainVisible = false);
       return true;
     }
     if (_readingFont != null) {
@@ -2852,6 +2878,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     if (_readingFont != null ||
+        _placingFold ||
         !_activeWindow ||
         !_activePane ||
         _window.closing.value) {
@@ -3109,6 +3136,15 @@ class _EditorScreenState extends State<EditorScreen> {
     ),
   );
 
+  SelectionToolbarLayout _selectionLayout(Rect anchor) =>
+      SelectionToolbarLayout(
+        anchor: anchor,
+        safeInsets: MediaQuery.paddingOf(context),
+        geometry: _window.geometry,
+        overlay: () =>
+            _overlayKey.currentContext?.findRenderObject() as RenderBox?,
+      );
+
   Widget _selectionMenu() => LayoutBuilder(
     builder: (context, constraints) {
       final objects = editor.selectionView.objects;
@@ -3118,14 +3154,7 @@ class _EditorScreenState extends State<EditorScreen> {
       if (bounds != null) {
         _selectionExitObjects = objects;
         _selectionExitRevision = editor.selectionRevision;
-        _selectionExitAnchor = boundsOfPoints(
-          [
-            bounds.topLeft,
-            bounds.topRight,
-            bounds.bottomLeft,
-            bounds.bottomRight,
-          ].map(state.pageToScreen),
-        );
+        _selectionExitAnchor = state.pageRectToScreen(bounds);
       }
       final anchor = _selectionExitAnchor;
       if (anchor == null) return const SizedBox.shrink();
@@ -3146,13 +3175,7 @@ class _EditorScreenState extends State<EditorScreen> {
           _commandKey('crop-image'),
           _commandKey('replace-image'),
         },
-        delegate: SelectionToolbarLayout(
-          anchor: anchor,
-          safeInsets: MediaQuery.paddingOf(context),
-          geometry: _window.geometry,
-          overlay: () =>
-              _overlayKey.currentContext?.findRenderObject() as RenderBox?,
-        ),
+        delegate: _selectionLayout(anchor),
         bar: _selectionBar,
       );
     },
@@ -3450,10 +3473,21 @@ class _EditorScreenState extends State<EditorScreen> {
                         read: media.bytes,
                         font: font,
                         onFont: (value) => setState(() => _readingFont = value),
+                        onCurtain: _showCurtain,
                         onClose: _exitReading,
                       ),
                     ),
             ),
+            if (_workspace?.showPair == true)
+              Positioned.fill(
+                child: NotePresence(
+                  key: const ValueKey('answer-curtain-presence'),
+                  visible: _curtainVisible,
+                  child: AnswerCurtain(
+                    onClose: () => setState(() => _curtainVisible = false),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -3517,11 +3551,21 @@ class _EditorScreenState extends State<EditorScreen> {
                           settings: settings,
                           recognizer: recognizer,
                           searchHit: _searchHit,
+                          tracing: _tracing,
                         ),
                       ),
                     ),
                   ),
-                  if (_activePane)
+                  if (_placingFold && _activePane)
+                    Positioned.fill(
+                      child: _OpenPaperGesture(
+                        canvasKey: canvasKey,
+                        onEnd: () => setState(() => _placingFold = false),
+                      ),
+                    )
+                  else if (editor.page.folds.isNotEmpty && _activePane)
+                    _foldEdges(),
+                  if (_activePane && !_placingFold)
                     Positioned.fill(
                       child: FadeTransition(
                         opacity: _chrome,
@@ -3553,7 +3597,7 @@ class _EditorScreenState extends State<EditorScreen> {
             if (_activePane)
               Positioned.fill(
                 child: NotePresence(
-                  visible: _readingFont == null,
+                  visible: _readingFont == null && !_placingFold,
                   child: FadeTransition(
                     key: const ValueKey('editor-controls-fade'),
                     opacity: _chrome,
@@ -3765,14 +3809,17 @@ class _EditorScreenState extends State<EditorScreen> {
       label: '返回笔记库',
       onPressed: () => _runTool(leave),
     ),
-    NoteMenuButton<ShapeKind>(
+    NoteMenuButton<Object>(
       key: _commandKey('shape'),
       connected: true,
       axis: _popoverAxis,
       toolbarBounds: () => _popoverToolbar,
       tooltip: '插入几何图形',
       icon: const Icon(LucideIcons.triangle),
-      onSelected: (value) => _runTool(() => addShape(value), collapse: false),
+      onSelected: (value) => _runTool(
+        () => value is ShapeKind ? addShape(value) : _openStudio(),
+        collapse: false,
+      ),
       itemBuilder: (menuContext) => [
         for (final kind in ShapeKind.values)
           PopupMenuItem(
@@ -3801,6 +3848,10 @@ class _EditorScreenState extends State<EditorScreen> {
               },
             ),
           ),
+        PopupMenuItem(
+          value: 'studio',
+          child: noteMenuRow(menuContext, LucideIcons.chartSpline, '动态几何'),
+        ),
       ],
     ),
     ToolButton(
@@ -4067,7 +4118,7 @@ class _EditorScreenState extends State<EditorScreen> {
       final crop = await showCropDialog(
         _popoverContext,
         prepared.bytes,
-        paperAspect: editor.page.width / editor.page.height,
+        paperAspect: editor.page.width / editor.page.sourceHeight,
         anchor: _commandAnchor('pages'),
         axis: _popoverAxis,
         toolbar: _popoverToolbar,
@@ -4170,6 +4221,14 @@ class _EditorScreenState extends State<EditorScreen> {
     setState(() {
       _utilityVisible = false;
       _readingFont = font;
+    });
+  }
+
+  void _showCurtain() {
+    _cancel();
+    setState(() {
+      _utilityVisible = false;
+      _curtainVisible = true;
     });
   }
 
@@ -4612,6 +4671,7 @@ class _EditorScreenState extends State<EditorScreen> {
                               ),
                       ),
                     ),
+                    ..._paperCommands(),
                     UtilitySection(
                       key: const ValueKey('page-bookmarks-section'),
                       icon: LucideIcons.bookmark,
@@ -4659,6 +4719,17 @@ class _EditorScreenState extends State<EditorScreen> {
                         context,
                         () => _runUtility(
                           () => guarded(context, _workspace.openSecond),
+                        ),
+                      ),
+                    if (_workspace?.showPair == true)
+                      _UtilityAction(
+                        icon: LucideIcons.blinds,
+                        label: _curtainVisible ? '关闭答案幕布' : '答案幕布',
+                        selected: _curtainVisible,
+                        onPressed: () => _runUtility(
+                          _curtainVisible
+                              ? () => setState(() => _curtainVisible = false)
+                              : _showCurtain,
                         ),
                       ),
                     if (_workspace?.showPair == true &&
@@ -4804,6 +4875,7 @@ class _EditorScreenState extends State<EditorScreen> {
         : _selectionExitRevision;
     final one = objects.length == 1 ? objects.single : null;
     final locked = objects.every((o) => o.locked);
+    final sourceLink = objects.map((o) => o.link).nonNulls.singleOrNull;
     return KeyedSubtree(
       key: _selectionSurfaceKey,
       child: NoteGlassSurface(
@@ -4841,6 +4913,13 @@ class _EditorScreenState extends State<EditorScreen> {
                       ),
                       const SizedBox(width: 8),
                       ...<Widget>[
+                        if (sourceLink != null && _workspace != null)
+                          ToolButton(
+                            compact: true,
+                            icon: LucideIcons.bookOpen,
+                            label: '查看出处',
+                            onPressed: () => _followExcerpt(sourceLink),
+                          ),
                         ToolButton(
                           compact: true,
                           icon: LucideIcons.copyPlus,
@@ -4864,6 +4943,13 @@ class _EditorScreenState extends State<EditorScreen> {
                               ? null
                               : () => _saveReusableContent(selection: true),
                         ),
+                        if (objects.any((o) => o.type == ObjectType.ink))
+                          ToolButton(
+                            compact: true,
+                            icon: LucideIcons.history,
+                            label: '笔迹时光机',
+                            onPressed: () => _openInkReplay(selection: true),
+                          ),
                         _selectionActionPresence(
                           visible: objects.any(
                             (object) =>

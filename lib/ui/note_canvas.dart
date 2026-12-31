@@ -21,6 +21,7 @@ import '../core/gesture_audit.dart';
 import '../core/ink.dart';
 import '../core/interaction.dart';
 import '../core/models.dart';
+import '../core/paper_space.dart';
 import '../core/paper_appearance.dart';
 import '../core/scribble.dart';
 import '../core/scribble_contact.dart';
@@ -69,6 +70,7 @@ class NoteCanvas extends StatefulWidget {
     this.beforeInput,
     this.magnifierObstacles,
     this.searchHit,
+    this.tracing,
     this.transparentBackdrop = false,
     this.controlOpacity = kAlwaysCompleteAnimation,
   });
@@ -83,6 +85,7 @@ class NoteCanvas extends StatefulWidget {
   final VoidCallback? beforeInput;
   final Iterable<Rect> Function()? magnifierObstacles;
   final NoteSearchHit? searchHit;
+  final ({String pageId, String faceId})? tracing;
   final bool transparentBackdrop;
   final Animation<double> controlOpacity;
   @override
@@ -701,6 +704,53 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
   Offset pageToScreen(Offset point) =>
       viewport.documentToScreen(point + _pageOffset);
 
+  Rect pageRectToScreen(Rect rect) => boundsOfPoints(
+    [
+      rect.topLeft,
+      rect.topRight,
+      rect.bottomLeft,
+      rect.bottomRight,
+    ].map(pageToScreen),
+  );
+
+  Offset paperOrigin(int index) =>
+      _continuous ? _layout.offsetOf(index) : Offset.zero;
+
+  /// Borrow the retained drawing once for an explicit paper-opening gesture.
+  /// No snapshot or additional input listener is required while writing.
+  Picture? capturePaper(int index) {
+    final page = _layout.pages[index];
+    final visible = _documentViewport.shift(-paperOrigin(index));
+    return _paperKeys[page.id]?.currentState?.captureBeforeEdit(
+      page,
+      visible.intersect(Offset.zero & page.size),
+    );
+  }
+
+  void openPaper(NotePage target, double y, double extent) {
+    final index = _layout.indexOf(target.id);
+    if (index < 0 || !identical(target, _layout.pages[index])) return;
+    final result = target.insertFold(y, extent);
+    _selectPageWithoutMoving(index);
+    editor.changePaper(result, '拉开纸张');
+    // The user's drag has already shown the entire movement. Replaying the
+    // resize from zero here would snap the question back to its old position.
+    _finishPageReorder();
+  }
+
+  PaperFace? _traceFor(NotePage page) {
+    final ref = widget.tracing;
+    if (ref == null || ref.pageId != page.id || ref.faceId == page.faceId) {
+      return null;
+    }
+    for (final face in page.faces) {
+      if (face.id == ref.faceId) return face;
+    }
+    return null;
+  }
+
+  ({PaperFace face, NotePage images})? _traceMedia;
+
   Rect get _documentViewport {
     return boundsOfPoints(_viewportCorners(viewport.snapshot));
   }
@@ -1098,7 +1148,8 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
         oldWidget.coordinator != coordinator ||
         oldWidget.focusDocument != widget.focusDocument) {
       _editorChanged();
-    } else if (oldWidget.media != widget.media) {
+    } else if (oldWidget.media != widget.media ||
+        oldWidget.tracing != widget.tracing) {
       _scheduleMedia();
     } else if (oldWidget.viewport != viewport) {
       _scheduleMedia(settle: true);
@@ -1161,8 +1212,14 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     }
     // Only a structural edit can start or retarget a page transition.
     // Appending a stroke never allocates before/after sets of page IDs.
+    final switched =
+        oldIndex >= 0 &&
+        _pageId == editor.page.id &&
+        previousLayout.pages[oldIndex].faceId != editor.page.faceId;
     final motion = structureChanged
         ? _updatePageOrder(previousLayout)
+        : switched
+        ? _PageMotion.move
         : _PageMotion.none;
     final documentShift = _pageId == editor.page.id && oldOffset != null
         ? _pageOffset - oldOffset
@@ -1172,7 +1229,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     if (sameSheet &&
         oldOffset != null &&
         editor.page.background.kind == BackgroundKind.markdown &&
-        previousLayout.pages[oldIndex].size != editor.page.size &&
+        previousLayout.pages[oldIndex].sourceSize != editor.page.sourceSize &&
         _matchesWidthFit(
           viewportSize,
           previousLayout.pages[oldIndex].width,
@@ -1282,7 +1339,22 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     }
     final resized = _layout.pages.any((page) {
       final old = previous.indexOf(page.id);
-      return old >= 0 && previous.pages[old].size != page.size;
+      if (old < 0) return false;
+      final before = previous.pages[old];
+      if (before.size == page.size) return false;
+      // Extending an open crease on pen-up commits the stroke and the extra
+      // room in the same frame. A crossfade from the pre-stroke page would
+      // hide that ink, then repaint the entire sheet during the next stroke.
+      if (page.folds.isNotEmpty &&
+          page.folds.length == before.folds.length &&
+          page.objects.length > before.objects.length &&
+          page.objects.last.type == ObjectType.ink) {
+        for (final (i, fold) in page.folds.indexed) {
+          final from = before.folds[i];
+          if (fold.id == from.id && fold.extent > from.extent) return false;
+        }
+      }
+      return true;
     });
     if (!_continuous) {
       return resized && _pageId == editor.page.id
@@ -1462,7 +1534,12 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           page.background.kind == BackgroundKind.markdown &&
           next.background.kind == BackgroundKind.markdown &&
           widget.media.markdown.key(page) != widget.media.markdown.key(next);
-      if (page.size == next.size && !rewrapped && earlier == null) continue;
+      if (page.size == next.size &&
+          page.faceId == next.faceId &&
+          !rewrapped &&
+          earlier == null) {
+        continue;
+      }
       final size = earlier == null
           ? page.size
           : Size.lerp(earlier.size, page.size, progress)!;
@@ -1585,7 +1662,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     // bitmap assets have their own visible-image demand calculation.
     if (page.background.kind != BackgroundKind.pdf) return 1600;
     return pdfDisplayPixels(
-      pageSize: page.size,
+      pageSize: page.sourceSize,
       crop: page.background.crop,
       scale: viewport.scale,
       devicePixelRatio: MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1,
@@ -1728,11 +1805,12 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           : demand;
       if (preview && demand > pdfPreviewLimit && indices.contains(index)) {
         final offset = _continuous ? _layout.offsetOf(index) : Offset.zero;
-        final rect = view.shift(-offset).intersect(Offset.zero & page.size);
+        final rect = page.sourceRegion(
+          view.shift(-offset).intersect(Offset.zero & page.size),
+        );
         if (!rect.isEmpty) tiles[page] = rect;
       }
     }
-    final imageDemands = _visibleImageDemands(pages);
     final backgrounds = {
       for (final page in pages)
         page.id: widget.media.backgroundKey(
@@ -1740,6 +1818,34 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
           pixels: resolutions[page.id]!,
         ),
     };
+    if (widget.tracing != null) {
+      final i = _layout.indexOf(widget.tracing!.pageId);
+      final face = indices.contains(i) ? _traceFor(_layout.pages[i]) : null;
+      if (face != null) {
+        if (!identical(face, _traceMedia?.face)) {
+          final sheet = _layout.pages[i];
+          _traceMedia = (
+            face: face,
+            images: NotePage(
+              id: sheet.id,
+              width: sheet.width,
+              height: sheet.height,
+              objects: face.objects
+                  .where((o) => o.type == ObjectType.image)
+                  .toList(),
+            ),
+          );
+        }
+        if (_traceMedia!.images.objects.isNotEmpty) {
+          pages.add(_traceMedia!.images);
+        }
+      } else {
+        _traceMedia = null;
+      }
+    } else {
+      _traceMedia = null;
+    }
+    final imageDemands = _visibleImageDemands(pages);
     // Compare actual demand. There is no reason to sort asset IDs or encode
     // dimensions as strings on every pointer and document notification.
     final previous = _requestedMedia;
@@ -1996,20 +2102,28 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     _fit(animate: true);
   }
 
-  /// Reveal a paper-local search target without leaving the continuous canvas
-  /// or resetting the user's zoom/rotation.
-  void revealPageRect(Rect rect) {
+  /// By default, centre a search result at the user's current zoom. Quick
+  /// placement can request a smaller framing below or beside the toolbar.
+  void revealPageRect(
+    Rect rect, {
+    Offset? screenCenter,
+    double scaleFactor = 1,
+  }) {
     if (viewportSize.isEmpty) return;
     _finishPageReorder();
     _stopViewAnimation();
     _stopNavigationRotation();
     final start = viewport.snapshot;
     final center = rect.center + _pageOffset;
+    final scale = (start.scale * scaleFactor).clamp(
+      viewport.minScale,
+      viewport.maxScale,
+    );
     _viewStart = start;
     _viewEnd = ViewportSnapshot(
-      viewportSize.center(Offset.zero) -
-          rotateOffset(center * start.scale, start.rotation),
-      start.scale,
+      (screenCenter ?? viewportSize.center(Offset.zero)) -
+          rotateOffset(center * scale, start.rotation),
+      scale,
       start.rotation,
     );
     _translatingPage = true;
@@ -3223,6 +3337,7 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       allowBackgroundPreview: true,
     );
     return RetainedPaperPaint(
+      tracing: _traceFor(page),
       key: _paperKeys.putIfAbsent(
         page.id,
         GlobalKey<RetainedPaperPaintState>.new,
@@ -3258,7 +3373,11 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
     bool joinedPaper = false,
   }) {
     final patch = _scribblePatches[page.id];
-    final backgroundOnly = !kIsWeb && page.objects.isEmpty && patch == null;
+    final backgroundOnly =
+        !kIsWeb &&
+        page.objects.isEmpty &&
+        patch == null &&
+        _traceFor(page) == null;
     final pixels = backgroundOnly && page.background.kind.hasSource
         ? _pdfPixelsFor(page)
         : 0;

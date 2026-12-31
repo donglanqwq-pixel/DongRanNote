@@ -15,12 +15,15 @@ import '../core/brand_watermark.dart';
 import '../core/brand_watermark_icon.dart';
 import '../core/models.dart';
 import '../core/paper_appearance.dart';
+import '../core/paper_space.dart';
 import '../core/text_fonts.dart';
 import '../ui/note_painter.dart';
 import 'media_service.dart';
 import 'pdf_ink_form.dart';
 
 enum ExportFormat { pdf, png, jpg }
+
+enum ExportFoldMode { original, expanded, collapsed }
 
 /// The thumbnail is no longer needed; no partial raster is published.
 class ThumbnailRenderCancelled implements Exception {
@@ -43,6 +46,7 @@ class ExportOptions {
     this.paperTheme = PaperTheme.original,
     this.adaptInkLightness = true,
     this.adjustPdfBackground = false,
+    this.foldMode = ExportFoldMode.original,
   });
   final ExportFormat format;
 
@@ -55,6 +59,26 @@ class ExportOptions {
   final double watermarkSize, watermarkMargin, watermarkOpacity;
   final PaperTheme paperTheme;
   final bool adaptInkLightness, adjustPdfBackground;
+  final ExportFoldMode foldMode;
+  static final _foldProjections = Expando<Map<ExportFoldMode, NotePage>>(
+    'export-fold-projections',
+  );
+
+  /// A detached display projection; the notebook and its source remain intact.
+  NotePage pageForOutput(NotePage page) {
+    if (foldMode == ExportFoldMode.original ||
+        page.folds.every(
+          (fold) => fold.collapsed == (foldMode == ExportFoldMode.collapsed),
+        )) {
+      return page;
+    }
+    final cached = _foldProjections[page] ??= {};
+    return cached.putIfAbsent(
+      foldMode,
+      () => page.withFoldsExpanded(foldMode == ExportFoldMode.expanded),
+    );
+  }
+
   List<NoteObject> objectsOn(NotePage page) => includeInk
       ? page.objects
       : page.objects.where((object) => object.type != ObjectType.ink).toList();
@@ -71,7 +95,8 @@ class ExportOptions {
     }
     return [
       for (final index in indices)
-        if (!pages[index].isBlank) (number: index + 1, page: pages[index]),
+        if (!pages[index].isBlank)
+          (number: index + 1, page: pageForOutput(pages[index])),
     ];
   }
 
@@ -219,6 +244,7 @@ class ExportService {
     bool Function()? shouldContinue,
     int? maxEdge,
   }) async {
+    page = options.pageForOutput(page);
     void checkShouldContinue() {
       if (shouldContinue != null && !shouldContinue()) {
         throw const ThumbnailRenderCancelled();
@@ -401,8 +427,9 @@ class ExportService {
         defaultTargetPlatform == TargetPlatform.iOS &&
         sourcePages.every(
           (page) =>
+              page.folds.isEmpty &&
               options.appearance.pdfLightness(page.background) ==
-              PdfLightness.original,
+                  PdfLightness.original,
         ) &&
         sourcePages.isNotEmpty;
     if (tryNative) {
@@ -720,11 +747,18 @@ class ExportService {
       final frame = await media.loadMarkdown(page);
       final recorder = ui.PictureRecorder();
       final scale = pixels / page.size.longestSide;
-      frame.paint(
-        ui.Canvas(recorder)..scale(scale),
-        page.size,
-        dark: paperLightness(paper) < .5,
-      );
+      final raster = ui.Canvas(recorder)..scale(scale);
+      if (page.folds.isEmpty) {
+        frame.paint(raster, page.size, dark: paperLightness(paper) < .5);
+      } else {
+        NotePainter(
+          page: page,
+          media: media,
+          pdfPixels: pixels,
+          showMissing: false,
+          appearance: appearance,
+        ).paintBackground(raster);
+      }
       final picture = recorder.endRecording();
       try {
         final image = await picture.toImage(
@@ -736,7 +770,9 @@ class ExportService {
             canvas,
             document,
             () async => image,
-            page.background.crop,
+            page.folds.isEmpty
+                ? page.background.crop
+                : const Rect.fromLTWH(0, 0, 1, 1),
             page.width,
             page.height,
           );
@@ -751,16 +787,32 @@ class ExportService {
     }
     if (kind == BackgroundKind.pdf || kind == BackgroundKind.image) {
       final tone = appearance.pdfLightness(page.background);
-      await _image(
-        canvas,
-        document,
-        () => media.loadBackground(page, pixels: pixels, pdfLightness: tone),
-        page.background.crop,
-        page.width,
-        page.height,
-        cache: images,
-        cacheKey: media.backgroundKey(page, pixels: pixels, pdfLightness: tone),
-      );
+      for (final band in page.paperBands) {
+        canvas.saveContext();
+        canvas.drawRect(
+          0,
+          band.sourceTop + band.offset,
+          page.width,
+          band.sourceBottom - band.sourceTop,
+        );
+        canvas.clipPath();
+        canvas.setTransform(vm.Matrix4.translationValues(0, band.offset, 0));
+        await _image(
+          canvas,
+          document,
+          () => media.loadBackground(page, pixels: pixels, pdfLightness: tone),
+          page.background.crop,
+          page.width,
+          page.sourceHeight,
+          cache: images,
+          cacheKey: media.backgroundKey(
+            page,
+            pixels: pixels,
+            pdfLightness: tone,
+          ),
+        );
+        canvas.restoreContext();
+      }
       canvas.restoreContext();
       return;
     }

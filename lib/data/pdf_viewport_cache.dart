@@ -76,7 +76,7 @@ class _PdfViewportCache extends ChangeNotifier {
       final crop = page.background.crop;
       final prefix = media._pdfPrefix(page, null);
       final regions = pdfViewportTiles(
-        pageSize: page.size,
+        pageSize: page.sourceSize,
         crop: crop,
         visible: rect,
         pixelScale: pixelScale,
@@ -164,6 +164,7 @@ class _PdfViewportCache extends ChangeNotifier {
               }
             },
             reuse: true,
+            detail: true,
             checkCurrent: checkCurrent,
           );
         });

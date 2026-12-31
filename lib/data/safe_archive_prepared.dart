@@ -229,7 +229,11 @@ Future<_NotebookArchiveBody?> _encodeNotebookArchiveBody(
     var pagePoints = 0;
     if (collectIndex) {
       claim(page.id);
-      NotePage.fromJson(page.toJsonFields(objects: const []));
+      NotePage.fromStorageFields(
+        page.toJsonFields(),
+        const [],
+        metadataOnly: true,
+      );
       if (page.background.kind.hasSource && page.background.assetId == null) {
         throw const FormatException('底稿缺少原始资源');
       }

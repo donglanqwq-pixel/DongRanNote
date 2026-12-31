@@ -235,7 +235,8 @@ class _ExportPreviewState extends State<ExportPreview> {
       a.watermarkOpacity == b.watermarkOpacity &&
       a.paperTheme == b.paperTheme &&
       a.adaptInkLightness == b.adaptInkLightness &&
-      a.adjustPdfBackground == b.adjustPdfBackground;
+      a.adjustPdfBackground == b.adjustPdfBackground &&
+      a.foldMode == b.foldMode;
 
   void _schedule() {
     _timer?.cancel();
@@ -341,7 +342,8 @@ class _ExportPreviewState extends State<ExportPreview> {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
-      final ratio = widget.page.width / widget.page.height;
+      final page = widget.options.pageForOutput(widget.page);
+      final ratio = page.width / page.height;
       final maxHeight = math.min(220.0, constraints.maxHeight);
       final width = math.min(constraints.maxWidth, maxHeight * ratio);
       final height = width / ratio;

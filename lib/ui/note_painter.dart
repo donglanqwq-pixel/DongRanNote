@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/geometry.dart';
 import '../core/models.dart';
+import '../core/paper_space.dart';
 import '../core/paper_appearance.dart';
 import '../core/brand_watermark.dart';
 import '../core/brand_watermark_icon.dart';
@@ -267,19 +268,48 @@ class NotePainter extends CustomPainter {
     } else {
       canvas.drawRect(bounds, Paint()..color = Color(paper));
     }
+    if (!bg.kind.hasSource ||
+        page.folds.isEmpty ||
+        !page.folds.any((f) => !f.collapsed)) {
+      _paintPaperContent(canvas, paper);
+      return;
+    }
+    // The content (especially a Markdown formula) is drawn once in its
+    // original coordinates. Reuse the same picture for each exposed strip.
+    final recorder = ui.PictureRecorder();
+    _paintPaperContent(Canvas(recorder), paper);
+    final source = recorder.endRecording();
+    try {
+      for (final b in page.paperBands) {
+        canvas.save();
+        canvas.translate(0, b.offset);
+        canvas.clipRect(
+          Rect.fromLTRB(0, b.sourceTop, page.width, b.sourceBottom),
+          doAntiAlias: false,
+        );
+        canvas.drawPicture(source);
+        canvas.restore();
+      }
+    } finally {
+      source.dispose();
+    }
+  }
+
+  void _paintPaperContent(Canvas canvas, int paper) {
+    final bg = page.background;
     if (bg.kind == BackgroundKind.markdown) {
       final frame = media.markdown.cached(page);
       if (frame != null) {
         frame.paint(
           canvas,
-          page.size,
+          page.sourceSize,
           dark: paperLightness(paper) < .5,
           antialiasPageEdges: !joinedPaper,
         );
       } else if (showMissing) {
         _placeholder(
           canvas,
-          Offset.zero & page.size,
+          Offset.zero & page.sourceSize,
           media.errors.containsKey(media.backgroundKey(page))
               ? '底稿加载失败 · 原始资源仍保留'
               : '正在加载底稿…',
@@ -295,14 +325,14 @@ class NotePainter extends CustomPainter {
         pdfLightness: appearance.pdfLightness(bg),
       );
       if (image != null) {
-        drawCropped(canvas, image, bg.crop, Offset.zero & page.size, 1);
+        drawCropped(canvas, image, bg.crop, Offset.zero & page.sourceSize, 1);
         if (allowBackgroundPreview && bg.kind == BackgroundKind.pdf) {
           media.paintPdfViewport(canvas, page, appearance.pdfLightness(bg));
         }
       } else if (showMissing) {
         _placeholder(
           canvas,
-          Offset.zero & page.size,
+          Offset.zero & page.sourceSize,
           media.errors.containsKey(
                 media.backgroundKey(
                   page,

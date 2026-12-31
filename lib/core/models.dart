@@ -5,6 +5,8 @@ import 'dart:ui';
 import 'note_link.dart';
 export 'note_link.dart';
 
+part 'paper_state.dart';
+
 /// The native exchange format is versioned independently of the application.
 const int documentSchemaVersion = 1;
 const int currentInkVersion = 10;
@@ -811,7 +813,7 @@ class PaperStyle {
 
   factory PaperStyle.fromPage(NotePage page) => PaperStyle(
     width: page.width,
-    height: page.height,
+    height: page.sourceHeight,
     kind: page.background.kind.hasSource
         ? BackgroundKind.blank
         : page.background.kind,
@@ -869,11 +871,76 @@ class NotePage {
     this.bookmarked = false,
     this.label = '',
     this.automaticBlank = false,
-  }) : objects = _freeze(objects);
+    List<PaperFace> faces = const [],
+    this.activeFace = 0,
+    List<PaperFold> folds = const [],
+  }) : objects = _freeze(objects),
+       faces = faces.isEmpty ? const [] : _freeze(faces),
+       folds = folds.isEmpty ? const [] : _freeze(folds) {
+    _validatePaper();
+  }
   final String id;
   final double width, height;
   final PageBackground background;
   final List<NoteObject> objects;
+  final List<PaperFace> faces;
+  final int activeFace;
+  final List<PaperFold> folds;
+  double get sourceHeight {
+    if (folds.isEmpty) return height;
+    var extra = 0.0;
+    for (final fold in folds) {
+      if (!fold.collapsed) extra += fold.extent;
+    }
+    return height - extra;
+  }
+  List<NoteObject>? _stored;
+  List<NoteObject> get storedObjects => faces.isEmpty && folds.isEmpty
+      ? objects
+      : _stored ??= List.unmodifiable([
+          ...objects,
+          for (final face in faces) ...face.objects,
+          for (final fold in folds)
+            for (final entries in fold.hidden.values)
+              for (final entry in entries) entry.object,
+        ]);
+
+  NotePage mapStoredObjects(NoteObject Function(NoteObject) transform) =>
+      withStoredObjects(storedObjects.map(transform).toList());
+
+  NotePage withStoredObjects(List<NoteObject> stored) =>
+      NotePage.fromStorageFields(toJsonFields(), stored);
+
+  void _validatePaper() {
+    if (faces.isEmpty && folds.isEmpty && activeFace == 0) return;
+    if (activeFace < 0 ||
+        (faces.isEmpty ? activeFace != 0 : activeFace >= faces.length)) {
+      throw const FormatException('活动纸面无效');
+    }
+    final ids = faces.map((f) => f.id).toSet();
+    if (ids.length != faces.length ||
+        (faces.isNotEmpty && faces[activeFace].objects.isNotEmpty)) {
+      throw const FormatException('纸面标识重复或活动纸面重复保存正文');
+    }
+    final foldIds = <String>{};
+    var last = -1.0;
+    final originalHeight = sourceHeight;
+    for (final fold in folds) {
+      if (!foldIds.add(fold.id) ||
+          fold.y <= last ||
+          fold.y > originalHeight ||
+          fold.hidden.keys.any(
+            (id) => faces.isEmpty ? id != 'base' : !ids.contains(id),
+          )) {
+        throw const FormatException('折痕顺序、位置或纸面引用无效');
+      }
+      last = fold.y;
+    }
+    if (!originalHeight.isFinite || originalHeight < 1) {
+      throw const FormatException('原纸高度无效');
+    }
+  }
+
   final bool bookmarked;
   final String label;
 
@@ -881,7 +948,15 @@ class NotePage {
   /// a page becomes permanent; its ID and local object coordinates never change.
   final bool automaticBlank;
   Size get size => Size(width, height);
-  bool get isBlank => objects.isEmpty && !background.kind.hasSource;
+  Size get sourceSize => Size(width, sourceHeight);
+  bool get isBlank => faces.isEmpty && folds.isEmpty
+      ? objects.isEmpty && !background.kind.hasSource
+      : objects.isEmpty &&
+            faces.every((f) => f.objects.isEmpty) &&
+            folds.every(
+              (f) => f.hidden.values.every((entries) => entries.isEmpty),
+            ) &&
+            !background.kind.hasSource;
 
   // Only immutable references. Normal writing reuses this index instead of
   // scanning all earlier pen strokes for image placement and attachments.
@@ -895,6 +970,20 @@ class NotePage {
     for (final object in objects) {
       if (object.type == ObjectType.image) images.add(object);
       if (object.assetId case final id?) assets.add(id);
+    }
+    if (faces.isNotEmpty || folds.isNotEmpty) {
+      for (final face in faces) {
+        for (final object in face.objects) {
+          if (object.assetId case final id?) assets.add(id);
+        }
+      }
+      for (final fold in folds) {
+        for (final entries in fold.hidden.values) {
+          for (final entry in entries) {
+            if (entry.object.assetId case final id?) assets.add(id);
+          }
+        }
+      }
     }
     return (
       images: List.unmodifiable(images),
@@ -921,6 +1010,9 @@ class NotePage {
     bool? bookmarked,
     String? label,
     bool? automaticBlank,
+    List<PaperFace>? faces,
+    int? activeFace,
+    List<PaperFold>? folds,
   }) {
     final next = NotePage(
       id: id ?? this.id,
@@ -931,8 +1023,13 @@ class NotePage {
       bookmarked: bookmarked ?? this.bookmarked,
       label: label ?? this.label,
       automaticBlank: automaticBlank ?? this.automaticBlank,
+      faces: faces ?? this.faces,
+      activeFace: activeFace ?? this.activeFace,
+      folds: folds ?? this.folds,
     );
     if (identical(next.objects, this.objects) &&
+        identical(next.faces, this.faces) &&
+        identical(next.folds, this.folds) &&
         next.background.assetId == this.background.assetId) {
       next._media = _media;
     }
@@ -941,24 +1038,18 @@ class NotePage {
 
   NotePage clone() {
     final groups = <String, String>{};
-    return copyWith(
-      id: newId('page'),
-      automaticBlank: false,
-      objects: objects
-          .map(
-            (o) => o.copyWith(
-              id: newId('object'),
-              groupId: o.groupId == null
-                  ? null
-                  : groups.putIfAbsent(o.groupId!, () => newId('group')),
-            ),
-          )
-          .toList(),
-    );
+    return mapStoredObjects(
+      (o) => o.copyWith(
+        id: newId('object'),
+        groupId: o.groupId == null
+            ? null
+            : groups.putIfAbsent(o.groupId!, () => newId('group')),
+      ),
+    ).copyWith(id: newId('page'), automaticBlank: false);
   }
 
   Map<String, dynamic> toJson() =>
-      toJsonFields(objects: objects.map((o) => o.toJson()).toList());
+      toJsonFields(objects: storedObjects.map((o) => o.toJson()).toList());
 
   /// Omit objects for split records; preserve field order for streaming JSON.
   Map<String, dynamic> toJsonFields({List<Map<String, dynamic>>? objects}) => {
@@ -966,22 +1057,41 @@ class NotePage {
     'width': width,
     'height': height,
     'background': background.toJson(),
-    'objects': ?objects,
+    if (objects != null)
+      'objects': faces.isEmpty && folds.isEmpty
+          ? objects
+          : {'paper': _paperTopology(this), 'items': objects},
     'bookmarked': bookmarked,
     'label': label,
     if (automaticBlank) 'automaticBlank': true,
+    if (objects == null && (faces.isNotEmpty || folds.isNotEmpty))
+      'paper': _paperTopology(this),
   };
   factory NotePage.fromJson(Map<String, dynamic> j) {
+    final raw = j['objects'];
+    final fields = raw is Map ? {...j, 'paper': raw['paper']} : j;
+    if (raw is Map && (raw['paper'] is! Map || raw['items'] is! List)) {
+      throw const FormatException('纸面对象组无效');
+    }
+    final objects = ((raw is Map ? raw['items'] : raw) as List? ?? [])
+        .map((o) => NoteObject.fromJson(Map<String, dynamic>.from(o as Map)))
+        .toList();
+    return NotePage.fromStorageFields(fields, objects);
+  }
+
+  factory NotePage.fromStorageFields(
+    Map<String, dynamic> j,
+    List<NoteObject> stored, {
+    bool metadataOnly = false,
+  }) {
     final w = finiteNumber(j['width'], 595), h = finiteNumber(j['height'], 842);
     if (w < 1 || h < 1 || w > 20000 || h > 20000) {
       throw const FormatException('页面尺寸无效');
     }
-    final objects = (j['objects'] as List? ?? [])
-        .map((o) => NoteObject.fromJson(Map<String, dynamic>.from(o as Map)))
-        .toList();
-    if (objects.map((o) => o.id).toSet().length != objects.length) {
+    if (stored.map((o) => o.id).toSet().length != stored.length) {
       throw const FormatException('页面包含重复对象 ID');
     }
+    final paper = _readPaper(j['paper'], stored, metadataOnly: metadataOnly);
     return NotePage(
       id: j['id'] as String,
       width: w,
@@ -989,7 +1099,10 @@ class NotePage {
       background: PageBackground.fromJson(
         Map<String, dynamic>.from(j['background'] as Map? ?? {}),
       ),
-      objects: objects,
+      objects: paper.objects,
+      faces: paper.faces,
+      activeFace: paper.activeFace,
+      folds: paper.folds,
       bookmarked: j['bookmarked'] as bool? ?? false,
       label: j['label'] as String? ?? '',
       automaticBlank: j['automaticBlank'] as bool? ?? false,

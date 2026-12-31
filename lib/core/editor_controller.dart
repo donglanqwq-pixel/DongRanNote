@@ -9,10 +9,12 @@ import 'ink.dart';
 import 'ink_compaction.dart';
 import 'models.dart';
 import 'paper_appearance.dart';
+import 'paper_space.dart';
 import 'scribble_eraser.dart';
 import 'scribble_contact.dart';
 
 part 'selection_projection.dart';
+part 'ink_replay.dart';
 
 typedef _Selected = ({int pageIndex, NoteObject object, NoteObject view});
 
@@ -366,7 +368,7 @@ class EditorController extends ChangeNotifier {
                 NotePage(
                   id: newId('page'),
                   width: template.width,
-                  height: template.height,
+                  height: template.sourceHeight,
                   background: template.background.kind.hasSource
                       ? const PageBackground()
                       : template.background,
@@ -470,15 +472,11 @@ class EditorController extends ChangeNotifier {
       next = next.copyWith(
         pages: [
           for (final page in next.pages)
-            page.objects.any((o) => o.crossPageId != null)
-                ? page.copyWith(
-                    objects: page.objects
-                        .map(
-                          (o) => o.crossPageId == null
-                              ? o
-                              : o.copyWith(crossPageId: null),
-                        )
-                        .toList(),
+            page.storedObjects.any((o) => o.crossPageId != null)
+                ? page.mapStoredObjects(
+                    (o) => o.crossPageId == null
+                        ? o
+                        : o.copyWith(crossPageId: null),
                   )
                 : page,
         ],
@@ -783,7 +781,7 @@ class EditorController extends ChangeNotifier {
         NotePage(
           id: newId('page'),
           width: width ?? _notebook.newPageStyle?.width ?? page.width,
-          height: height ?? _notebook.newPageStyle?.height ?? page.height,
+          height: height ?? _notebook.newPageStyle?.height ?? page.sourceHeight,
           background:
               background ??
               _notebook.newPageStyle?.background ??
@@ -983,6 +981,20 @@ class EditorController extends ChangeNotifier {
     _apply(label, _withPage(value.copyWith(automaticBlank: false)));
   }
 
+  /// One structural edit, including all other faces of this sheet. Do not
+  /// carry a lasso or a pending object transform onto a different answer.
+  void changePaper(NotePage value, String label) {
+    if (identical(value, page)) return;
+    if (value.id != page.id || !notebookComplete || hasTransaction) {
+      throw StateError('请先结束当前编辑再操作纸面');
+    }
+    _apply(
+      label,
+      _withPage(value.copyWith(automaticBlank: false)),
+      selection: {},
+    );
+  }
+
   /// Flip to the opposite of the current sheet. A mixed document becomes
   /// uniform; the next flip returns all its sheets to the other state.
   void togglePageTheme({bool wholeDocument = false}) {
@@ -1080,7 +1092,7 @@ class EditorController extends ChangeNotifier {
               theme: target.background.theme,
               crop: fitPaperCrop(
                 imageAspect: image.width / image.height,
-                paperAspect: target.width / target.height,
+                paperAspect: target.width / target.sourceHeight,
                 selection: crop,
               ),
             ),
@@ -1094,23 +1106,23 @@ class EditorController extends ChangeNotifier {
   NotePage _resizePaper(NotePage target, double width, double height) {
     final bg = target.background;
     if (bg.kind != BackgroundKind.image) {
-      return target.copyWith(width: width, height: height);
+      return target.resizeSource(width, height);
     }
     // The previous crop already fills the old sheet. Recover the original
     // aspect without loading or decoding the attachment on each resize.
     final sourceAspect =
-        target.width / target.height * bg.crop.height / bg.crop.width;
-    return target.copyWith(
-      width: width,
-      height: height,
-      background: bg.copyWith(
-        crop: fitPaperCrop(
-          imageAspect: sourceAspect,
-          paperAspect: width / height,
-          selection: bg.crop,
-        ),
-      ),
-    );
+        target.width / target.sourceHeight * bg.crop.height / bg.crop.width;
+    return target
+        .resizeSource(width, height)
+        .copyWith(
+          background: bg.copyWith(
+            crop: fitPaperCrop(
+              imageAspect: sourceAspect,
+              paperAspect: width / height,
+              selection: bg.crop,
+            ),
+          ),
+        );
   }
 
   void applyPaperStyle(
@@ -1123,7 +1135,11 @@ class EditorController extends ChangeNotifier {
     cancelTransaction();
     NotePage apply(NotePage target) {
       if (resizeOnly) return _resizePaper(target, style.width, style.height);
-      if (!appearanceOnly) return style.applyTo(target);
+      if (!appearanceOnly) {
+        return target
+            .resizeSource(style.width, style.height)
+            .copyWith(background: style.background);
+      }
       final bg = target.background;
       if (bg.kind == BackgroundKind.pdf || bg.kind == BackgroundKind.image) {
         return target;
@@ -1208,6 +1224,7 @@ class EditorController extends ChangeNotifier {
     List<NoteObject> objects, {
     bool select = false,
     String label = '添加对象',
+    bool extendWritingSpace = false,
   }) {
     if (objects.isEmpty) return;
     final index = page.id == pageId
@@ -1223,10 +1240,20 @@ class EditorController extends ChangeNotifier {
     if (objects.any((o) => existing(o.id) || !added.add(o.id))) {
       throw ArgumentError('重复对象 ID');
     }
+    var paper = target;
+    // Pasted groups and excerpts contain ink too. Their size and chosen drop
+    // position must not change the geometry of the destination sheet.
+    if (extendWritingSpace && paper.folds.isNotEmpty && notebookComplete) {
+      for (final object in objects) {
+        if (object.type == ObjectType.ink) paper = paper.makeInkRoom(object);
+      }
+    }
     _apply(
       label,
-      _notebook.withPage(index, target.appendObjects(objects)),
-      appendedToCurrentPage: current ? objects : null,
+      _notebook.withPage(index, paper.appendObjects(objects)),
+      appendedToCurrentPage: current && identical(paper, target)
+          ? objects
+          : null,
       selectionByPage: select ? {pageId: added} : null,
     );
   }
@@ -1244,7 +1271,7 @@ class EditorController extends ChangeNotifier {
   }) {
     final target = pageId ?? page.id;
     final ink = _stroke(points, preset);
-    addObjectsToPage(target, [ink], label: '书写');
+    addObjectsToPage(target, [ink], label: '书写', extendWritingSpace: true);
     if (shape != null) {
       // Undo regularization separately so the original trace is recoverable.
       final index = pageLayout.indexOf(target);
@@ -1279,7 +1306,13 @@ class EditorController extends ChangeNotifier {
           if (points.isNotEmpty) _stroke(points, preset),
       ];
       if (strokes.isNotEmpty) {
-        pages[entry.key] = pages[entry.key].appendObjects(strokes);
+        var target = pages[entry.key];
+        if (target.folds.isNotEmpty && notebookComplete) {
+          for (final stroke in strokes) {
+            target = target.makeInkRoom(stroke);
+          }
+        }
+        pages[entry.key] = target.appendObjects(strokes);
       }
     }
     if (listEquals(pages, _notebook.pages)) return;

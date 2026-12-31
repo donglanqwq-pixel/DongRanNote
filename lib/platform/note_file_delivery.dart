@@ -19,6 +19,7 @@ class NoteFileRecipient {
         installationId: value['installationId'] as String,
       );
   final String deviceId, name, platform, applicationId, installationId;
+  bool isRemoteFrom(String? localDeviceId) => deviceId != localDeviceId;
   String get key => '$deviceId/$applicationId/$installationId';
   String get applicationName => applicationId == noteGlobalSendApplicationId
       ? 'GlobalSend'
@@ -40,10 +41,13 @@ class NoteFileTransfer {
     required this.recipient,
     required this.stage,
     this.fileCount = 1,
+    this.activity,
   });
   final String requestId;
   final NoteFileRecipient recipient;
   final NoteFileDeliveryStage stage;
+  // A live observation, never used as a durable receipt or retry permission.
+  final String? activity;
   final int fileCount;
   bool get canCancel =>
       stage == NoteFileDeliveryStage.queued ||

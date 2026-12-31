@@ -456,7 +456,6 @@ class _NoteScreenshotDialogState extends State<NoteScreenshotDialog> {
                                       ),
                                       child: FileDeliveryActions(
                                         prepare: _prepare,
-                                        prepareOnDeviceSelection: true,
                                         iconsOnly: true,
                                         onSubmitted: _completeCapture,
                                         onShareHandoff: _completeCapture,

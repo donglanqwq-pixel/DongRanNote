@@ -35,7 +35,7 @@ Future<Notebook> compactNotebookInk(
   for (final page in notebook.pages) {
     var pageChanged = false;
     final objects = <NoteObject>[];
-    for (final object in page.objects) {
+    for (final object in page.storedObjects) {
       final next = memo.compact(object);
       objects.add(next);
       pageChanged |= !identical(next, object);
@@ -44,7 +44,7 @@ Future<Notebook> compactNotebookInk(
         slice.reset();
       }
     }
-    pages.add(pageChanged ? page.copyWith(objects: objects) : page);
+    pages.add(pageChanged ? page.withStoredObjects(objects) : page);
     changed |= pageChanged;
   }
   return changed ? notebook.copyWith(pages: pages) : notebook;

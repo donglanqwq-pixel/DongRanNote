@@ -544,17 +544,19 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     super.dispose();
   }
 
-  Future<void> openSecond() async {
+  Future<void> openSecond({NoteLink? sourceLink}) async {
     if (split || _opening || _closing) return;
     _opening = true;
     final source = current!;
     final repo = source.repo;
     try {
-      final choice = await LibraryScreen.pickForSplit(
-        source.context,
-        repository: repo,
-        currentNoteId: active,
-      );
+      final choice = sourceLink == null
+          ? await LibraryScreen.pickForSplit(
+              source.context,
+              repository: repo,
+              currentNoteId: active,
+            )
+          : (id: sourceLink.noteId, hit: null, query: null);
       if (!mounted ||
           choice == null ||
           _closing ||
@@ -571,7 +573,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
         if (!mounted || repo.restoreEpoch != source._restoreEpoch) return;
         final opening = await repo.openNotebookPage(
           id,
-          initialPageId: choice.hit?.pageId,
+          initialPageId: sourceLink?.pageId ?? choice.hit?.pageId,
         );
         if (!mounted ||
             _closing ||
@@ -634,6 +636,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     old._finishPropertyExit(false);
     old._invalidateDrop();
     old._hidePencilToolSwitch();
+    old._placingFold = false;
     old._settingsVisible = false;
     old._clearPageSelection();
     old._jumpRequest++;
@@ -689,6 +692,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
     setState(() {
       _windows.remove(id);
       next._readingFont = null;
+      next._curtainVisible = false;
       active = remaining;
     });
     host?.unregister(id, viewId);

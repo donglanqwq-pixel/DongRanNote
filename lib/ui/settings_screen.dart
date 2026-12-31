@@ -887,7 +887,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     '关于冬冉Note',
                     () => [
                       const ListTile(
-                        title: Text('冬冉Note · 0.4.2'),
+                        title: Text('冬冉Note · 0.5.0'),
                         subtitle: Text(
                           '支持 .dlnote 可编辑笔记与 .dlbackup 完整备份。\n笔记在本机保存，可主动发送截图和导出文件。',
                         ),
@@ -898,7 +898,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         onTap: () => showLicensePage(
                           context: context,
                           applicationName: '冬冉Note',
-                          applicationVersion: '0.4.2',
+                          applicationVersion: '0.5.0',
                         ),
                       ),
                     ],

@@ -36,9 +36,9 @@ Iterable<List<int>> pageJsonChunks(
 
   Iterable<List<int>> objects() sync* {
     var i = 0;
-    while (i < page.objects.length) {
+    while (i < page.storedObjects.length) {
       if (i > 0) yield const [44];
-      final first = page.objects[i];
+      final first = page.storedObjects[i];
       if (first.points.length > maxSamples) {
         final fields = first.toJsonFields(points: const []);
         validateAndIndex?.call(first, fields);
@@ -48,8 +48,8 @@ Iterable<List<int>> pageJsonChunks(
       }
       final batch = <Map<String, dynamic>>[];
       var count = 0;
-      while (i < page.objects.length && batch.length < 16) {
-        final object = page.objects[i];
+      while (i < page.storedObjects.length && batch.length < 16) {
+        final object = page.storedObjects[i];
         count += object.points.length;
         if (count > maxSamples) break;
         final json = object.toJson();
@@ -82,11 +82,17 @@ Iterable<List<int>> _streamArray(
     buffer.write(jsonEncode(field.key));
     buffer.write(':');
     if (field.key == key) {
+      if (field.value is Map) {
+        buffer.write(
+          '{"paper":${jsonEncode((field.value as Map)['paper'])},"items":',
+        );
+      }
       buffer.write('[');
       yield utf8.encode(buffer.toString());
       yield* contents;
       buffer.clear();
       buffer.write(']');
+      if (field.value is Map) buffer.write('}');
     } else {
       buffer.write(jsonEncode(field.value));
     }

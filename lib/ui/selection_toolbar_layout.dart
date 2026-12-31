@@ -16,6 +16,8 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
   final FloatingToolbarGeometry geometry;
   final RenderBox? Function() overlay;
   static const _gap = 8.0;
+  static const _rowHeight = 48.0;
+  static const _selectionGap = 10.0;
 
   Rect? get obstacle {
     final box = overlay();
@@ -28,6 +30,60 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
     math.max(safeInsets.left + 12, size.width - safeInsets.right - 12),
     math.max(safeInsets.top + 12, size.height - safeInsets.bottom - 12),
   );
+
+  /// Frame a newly placed group once, without moving anything on the paper.
+  /// Prefer a small pan to a zoom change. Leave one row for its commands.
+  ({Offset center, double scale})? revealTarget(Size size) {
+    if (anchor.isEmpty) return null;
+    final safe = _safe(size);
+    final bar = obstacle?.inflate(_gap);
+    final spaces = [
+      if (bar == null || !safe.overlaps(bar))
+        safe
+      else ...[
+        Rect.fromLTRB(safe.left, safe.top, safe.right, bar.top),
+        Rect.fromLTRB(safe.left, bar.bottom, safe.right, safe.bottom),
+        Rect.fromLTRB(safe.left, safe.top, bar.left, safe.bottom),
+        Rect.fromLTRB(bar.right, safe.top, safe.right, safe.bottom),
+      ],
+    ];
+    const row = _rowHeight + _selectionGap;
+    var bestScale = 0.0, distance = double.infinity;
+    var center = anchor.center;
+    for (final space in spaces) {
+      if (space.width <= 0 || space.height <= row) continue;
+      final scale = math.min(
+        1.0,
+        math.min(
+          space.width / anchor.width,
+          (space.height - row) / anchor.height,
+        ),
+      );
+      if (scale < bestScale) continue;
+      final dx = math.max(0.0, (space.width - anchor.width * scale) / 2);
+      final dy = math.max(
+        0.0,
+        (space.height - row - anchor.height * scale) / 2,
+      );
+      // Reserve the row on whichever side needs less movement.
+      final mid = space.center.translate(
+        0,
+        anchor.center.dy < space.center.dy ? -row / 2 : row / 2,
+      );
+      final target = Offset(
+        anchor.center.dx.clamp(mid.dx - dx, mid.dx + dx),
+        anchor.center.dy.clamp(mid.dy - dy, mid.dy + dy),
+      );
+      final shift = (anchor.center - target).distanceSquared;
+      if (scale == 1 && shift < .001) return null;
+      if (scale > bestScale || shift < distance) {
+        center = target;
+        bestScale = scale;
+        distance = shift;
+      }
+    }
+    return bestScale == 0 ? null : (center: center, scale: bestScale);
+  }
 
   bool isSafe(Size size, Rect rect) {
     final safe = _safe(size);
@@ -149,8 +205,8 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
     var width = math.min(570.0, safe.width);
     final obstacle = this.obstacle;
     if (obstacle != null &&
-        obstacle.top - safe.top - _gap < 48 &&
-        safe.bottom - obstacle.bottom - _gap < 48) {
+        obstacle.top - safe.top - _gap < _rowHeight &&
+        safe.bottom - obstacle.bottom - _gap < _rowHeight) {
       final sideWidth = math.max(
         obstacle.left - safe.left - _gap,
         safe.right - obstacle.right - _gap,
@@ -159,7 +215,7 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
     }
     return BoxConstraints(
       maxWidth: width,
-      maxHeight: math.min(48, safe.height),
+      maxHeight: math.min(_rowHeight, safe.height),
     );
   }
 
@@ -177,12 +233,24 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
     );
     final preferred = Offset(
       x(anchor.center.dx - childSize.width / 2),
-      y(anchor.top - childSize.height - 10),
+      y(anchor.top - childSize.height - _selectionGap),
     );
+    // The preferred point may have been clamped back over the first line of
+    // a selection near the page edge. Prefer any unobscured position below
+    // or beside it; keep the commands reachable even for a full-page lasso.
+    final selection = anchor.inflate(_gap - .001);
+    final toolbar = obstacle?.inflate(_gap - .001);
+    final preferredRect = preferred & childSize;
+    if (!preferredRect.overlaps(selection) &&
+        (toolbar == null || !preferredRect.overlaps(toolbar))) {
+      return preferred;
+    }
     final xs = [
       preferred.dx,
       safe.left,
       x(safe.right),
+      x(anchor.left - childSize.width - _gap),
+      x(anchor.right + _gap),
       if (obstacle != null) ...[
         x(obstacle.right + _gap),
         x(obstacle.left - childSize.width - _gap),
@@ -190,7 +258,7 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
     ];
     final ys = [
       preferred.dy,
-      y(anchor.bottom + 10),
+      y(anchor.bottom + _selectionGap),
       safe.top,
       y(safe.bottom),
       if (obstacle != null) ...[
@@ -199,15 +267,17 @@ class SelectionToolbarLayout extends SingleChildLayoutDelegate {
       ],
     ];
     var best = preferred, bestCost = double.infinity;
+    var clear = false;
     for (final dx in xs) {
       for (final dy in ys) {
         final candidate = Offset(dx, dy);
         final rect = candidate & childSize;
-        if (obstacle != null && rect.overlaps(obstacle.inflate(_gap - .001))) {
-          continue;
-        }
+        if (toolbar != null && rect.overlaps(toolbar)) continue;
+        final outside = !rect.overlaps(selection);
+        if (clear && !outside) continue;
         final cost = (candidate - preferred).distanceSquared;
-        if (cost < bestCost) {
+        if (outside && !clear || cost < bestCost) {
+          clear = outside;
           best = candidate;
           bestCost = cost;
         }

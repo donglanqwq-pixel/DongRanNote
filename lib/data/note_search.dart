@@ -4,6 +4,7 @@ import 'package:flutter/painting.dart';
 
 import '../core/geometry.dart';
 import '../core/models.dart';
+import '../core/paper_space.dart';
 import '../core/note_text_layout.dart';
 import 'derived_cache.dart';
 import 'library_repository.dart';
@@ -368,6 +369,15 @@ class NoteSearch {
           : await media.readPdfSearchText(page);
     } catch (error) {
       issue = '$error';
+    }
+    if (pdf != null && page.folds.isNotEmpty) {
+      pdf = PdfSearchText(
+        text: pdf.text,
+        characterBounds: [
+          for (final box in pdf.characterBounds)
+            box.isEmpty ? box : box.translate(0, page.displayY(box.center.dy) - box.center.dy),
+        ],
+      );
     }
     return _SearchPage(
       page.objects.where((object) => object.type == ObjectType.text).toList(),

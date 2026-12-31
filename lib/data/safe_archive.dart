@@ -508,7 +508,9 @@ class SafeArchiveCodec {
         if (json['id'] != id) throw const FormatException('笔记 ID 与路径不一致');
         for (final page in json['pages'] as List) {
           var pagePoints = 0;
-          for (final object in (page as Map)['objects'] as List? ?? []) {
+          final raw = (page as Map)['objects'];
+          for (final object
+              in (raw is Map ? raw['items'] : raw) as List? ?? []) {
             pagePoints += ((object as Map)['points'] as List? ?? []).length;
           }
           pointCount += pagePoints;
@@ -704,7 +706,7 @@ class SafeArchiveCodec {
           throw const FormatException('PDF 页码无效');
         }
         var pagePoints = 0;
-        for (final object in page.objects) {
+        for (final object in page.storedObjects) {
           claim(object.id, object: true);
           if (object.type == ObjectType.image && object.assetId == null) {
             throw const FormatException('图片对象缺少资源');
@@ -885,7 +887,7 @@ Future<Uint8List> _encodeArchiveWorker(_ArchivePayload payload) async {
   count:
   for (final note in notes) {
     for (final page in note.pages) {
-      for (final object in page.objects) {
+      for (final object in page.storedObjects) {
         samples += object.points.length;
         if (samples >= parallelMinSamples) break count;
       }

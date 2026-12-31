@@ -19,6 +19,7 @@ class MarkdownReadingView extends StatelessWidget {
     required this.read,
     required this.font,
     required this.onFont,
+    this.onCurtain,
     required this.onClose,
   });
 
@@ -27,6 +28,7 @@ class MarkdownReadingView extends StatelessWidget {
   final Future<Uint8List> Function(String) read;
   final int font;
   final ValueChanged<int> onFont;
+  final VoidCallback? onCurtain;
   final VoidCallback onClose;
 
   static List<PopupMenuEntry<int>> sizes(BuildContext context) => [
@@ -64,6 +66,12 @@ class MarkdownReadingView extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (onCurtain != null)
+                  IconButton(
+                    tooltip: '答案幕布',
+                    onPressed: onCurtain,
+                    icon: const Icon(LucideIcons.blinds, size: 19),
+                  ),
                 IconButton(
                   tooltip: '退出阅读',
                   onPressed: onClose,

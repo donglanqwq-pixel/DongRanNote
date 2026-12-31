@@ -1080,7 +1080,10 @@ class LibraryRepository extends ChangeNotifier {
       0,
       (count, page) =>
           count +
-          page.objects.fold<int>(0, (n, object) => n + object.points.length),
+          page.storedObjects.fold<int>(
+            0,
+            (n, object) => n + object.points.length,
+          ),
     );
     final encoded = kIsWeb
         ? await encodePagesCooperatively(changed)

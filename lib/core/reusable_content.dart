@@ -40,12 +40,9 @@ NotePage instantiatePageTemplate(
   final pageId = newId('page');
   final groups = <String, String>{};
   final crossPageIds = <String, String>{};
-  return source.copyWith(
-    id: pageId,
-    automaticBlank: false,
-    objects: [
-      for (final object in source.objects)
-        object.copyWith(
+  return source
+      .mapStoredObjects(
+        (object) => object.copyWith(
           id: newId('object'),
           groupId: object.groupId == null
               ? null
@@ -67,6 +64,6 @@ NotePage instantiatePageTemplate(
             _ => object.link,
           },
         ),
-    ],
-  );
+      )
+      .copyWith(id: pageId, automaticBlank: false);
 }

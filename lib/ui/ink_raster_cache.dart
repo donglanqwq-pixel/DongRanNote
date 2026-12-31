@@ -88,9 +88,21 @@ class InkRasterCache extends ChangeNotifier {
   int? generationFor(Object key) => _slots[key]?.image?.generation;
   Listenable changesFor(Object key) => _slot(key).changes ??= ChangeNotifier();
 
-  void retainVisible(Object owner, Set<Object> keys, {Set<Object>? requested}) {
+  // The page hands off its sets. While it only appends to an unchanged
+  // viewport, already admitted strokes cannot leave or become prefetches.
+  void retainVisible(
+    Object owner,
+    Set<Object> keys, {
+    Set<Object>? requested,
+    bool append = false,
+  }) {
     final wanted = requested ?? keys;
     final previous = _views[owner];
+    if (append && previous != null) {
+      previous.visible.addAll(keys);
+      previous.wanted.addAll(wanted);
+      return;
+    }
     if (setEquals(previous?.visible, keys) &&
         setEquals(previous?.wanted, wanted)) {
       return;

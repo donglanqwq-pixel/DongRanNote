@@ -124,6 +124,10 @@ NoteFileTransfer? noteFileTransferSnapshot(
     requestId: requestId,
     fileCount: fileCount,
     stage: stage,
+    activity: stage == NoteFileDeliveryStage.queued ||
+            stage == NoteFileDeliveryStage.received
+        ? _pendingActivity(store, requestId, target.deviceId)
+        : null,
     recipient:
         labels[key] ??
         NoteFileRecipient(
@@ -134,6 +138,32 @@ NoteFileTransfer? noteFileTransferSnapshot(
           installationId: target.installationId,
         ),
   );
+}
+
+String? _pendingActivity(NativeBatchStore store, String id, String device) {
+  // A missing observation must not undo the durable admission above.
+  try {
+    final evidence = store.dispatchEvidence(id, device);
+    return switch (evidence?.activity) {
+      NativeDispatchActivity.authorization => '等待接收端授权',
+      NativeDispatchActivity.recovery => '等待恢复',
+      NativeDispatchActivity.dispatching => '正在发送',
+      NativeDispatchActivity.awaitingApplication => '对方已接收，等待保存回执',
+      NativeDispatchActivity.awaitingAttachments => '等待对方取件',
+      NativeDispatchActivity.paused => '已暂停',
+      NativeDispatchActivity.retrying =>
+        evidence?.lastAttempt?.attachmentUnreachable == true
+            ? '对方取件失败，等待重试' : '连接未完成，等待重试',
+      NativeDispatchActivity.directOnly => '等待直连',
+      NativeDispatchActivity.relayOffer => '等待中继批准',
+      NativeDispatchActivity.relayCapacity => '中继容量不足',
+      NativeDispatchActivity.relayRegistered => '中继已接收，等待取件',
+      NativeDispatchActivity.conflict => '等待处理冲突',
+      _ => null,
+    };
+  } on GlobalSendNativeException {
+    return null;
+  }
 }
 
 NoteFileDeliveryStage _appliedStage(Uint8List? receipt) {

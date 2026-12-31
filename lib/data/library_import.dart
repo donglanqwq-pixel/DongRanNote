@@ -36,7 +36,7 @@ class _CopyTarget {
     final copied = <NotePage>[];
     for (final page in source.pages) {
       final objects = <NoteObject>[];
-      for (final object in page.objects) {
+      for (final object in page.storedObjects) {
         final group = object.groupId;
         final stroke = object.crossPageId;
         objects.add(
@@ -56,13 +56,14 @@ class _CopyTarget {
       }
       final background = assetIds[page.background.assetId];
       copied.add(
-        page.copyWith(
-          id: pages[page.id],
-          background: background == null
-              ? null
-              : page.background.copyWith(assetId: background),
-          objects: objects,
-        ),
+        page
+            .withStoredObjects(objects)
+            .copyWith(
+              id: pages[page.id],
+              background: background == null
+                  ? null
+                  : page.background.copyWith(assetId: background),
+            ),
       );
       if (budget.expired) await budget.yieldToUI();
     }
@@ -252,7 +253,7 @@ Future<List<NotePage>> _restorePages(
   final strokes = <String, String?>{};
   final slice = _WorkSlice();
   for (final page in kept) {
-    for (final o in page.objects) {
+    for (final o in page.storedObjects) {
       occupied.add(o.id);
       if (o.groupId case final id?) groups[id] = null;
       if (o.crossPageId case final id?) strokes[id] = null;
@@ -263,7 +264,7 @@ Future<List<NotePage>> _restorePages(
   for (final page in source) {
     final background = assets[page.background.assetId];
     List<NoteObject>? objects;
-    for (final (i, o) in page.objects.indexed) {
+    for (final (i, o) in page.storedObjects.indexed) {
       final asset = assets[o.assetId];
       final group = o.groupId;
       final stroke = o.crossPageId;
@@ -271,7 +272,7 @@ Future<List<NotePage>> _restorePages(
       final renameStroke = stroke != null && strokes.containsKey(stroke);
       final renameObject = occupied.contains(o.id);
       if (asset != null || renameGroup || renameStroke || renameObject) {
-        objects ??= page.objects.toList();
+        objects ??= page.storedObjects.toList();
         objects[i] = o.copyWith(
           id: renameObject ? newId('object') : o.id,
           groupId: renameGroup ? (groups[group] ??= newId('group')) : group,
@@ -286,11 +287,10 @@ Future<List<NotePage>> _restorePages(
     result.add(
       objects == null && background == null
           ? page
-          : page.copyWith(
+          : (objects == null ? page : page.withStoredObjects(objects)).copyWith(
               background: background == null
                   ? null
                   : page.background.copyWith(assetId: background),
-              objects: objects,
             ),
     );
   }

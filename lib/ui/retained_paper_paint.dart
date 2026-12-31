@@ -17,6 +17,7 @@ class RetainedPaperPaint extends StatefulWidget {
   const RetainedPaperPaint({
     super.key,
     required this.painter,
+    this.tracing,
     this.maxRuns = 128,
     this.chunkSize = 32,
     this.rasterCache,
@@ -30,6 +31,7 @@ class RetainedPaperPaint extends StatefulWidget {
        assert(chunkSize > 0);
 
   final NotePainter painter;
+  final PaperFace? tracing;
   final int maxRuns, chunkSize;
   final InkRasterCache? rasterCache;
   final double pixelScale, rotation;
@@ -51,6 +53,7 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
   Map<_RunKey, _RunDraft> _layers = {};
   Set<String> _visibleInk = {};
   NotePainter? _background;
+  NotePainter? _trace;
   RetainedPaperPaint? _previous;
 
   /// Retain the displayed source commands, including their current raster
@@ -137,9 +140,10 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
         };
   }
 
-  bool _samePaper(NotePainter a, NotePainter b) =>
+  bool _sameInkSurface(NotePainter a, NotePainter b) =>
       a.page.id == b.page.id &&
-      a.page.size == b.page.size &&
+      a.page.width == b.page.width &&
+      a.page.sourceHeight == b.page.sourceHeight &&
       a.page.background == b.page.background &&
       a.media == b.media &&
       a.inkCache == b.inkCache &&
@@ -248,11 +252,10 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
 
   // Runs have a stable identity even when every frame moves. Only a content
   // edit or the admission of a different band can change their membership.
-  bool _compose(NotePainter painter, bool reset) {
+  bool _compose(NotePainter painter, bool reset, int start) {
     final page = painter.page;
     final cache = widget.rasterCache;
     final view = painter.inkCache == null ? null : painter.inkViewport;
-    final start = reset || !_tiled ? 0 : _appendStart(painter);
     final visible = start == 0 ? <String>{} : _visibleInk;
     final live = <String>{}, replaced = <String>{};
     final retired = <_PaperRun>[];
@@ -423,14 +426,21 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
     final previous = _previous;
     final reset =
         previous == null ||
-        !_samePaper(previous.painter, painter) ||
+        !_sameInkSurface(previous.painter, painter) ||
         previous.rasterCache != widget.rasterCache;
     if (reset) {
       _release(previous?.rasterCache);
       _sources.clear();
       _layers.clear();
     }
-    if (reset ||
+    // Opening or growing a fold slices the source differently. Background
+    // and trace need the new layout, but immutable ink keeps its textures.
+    // _compose also handles any translated or hidden objects below the cut.
+    final paperChanged =
+        reset ||
+        !identical(previous.painter.page.folds, page.folds) ||
+        previous.painter.page.size != page.size;
+    if (paperChanged ||
         (page.background.kind.hasSource &&
             previous.painter.pdfPixels != painter.pdfPixels)) {
       _background = NotePainter(
@@ -444,19 +454,56 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
         showMissing: painter.showMissing,
       );
     }
+    if (paperChanged || previous.tracing != widget.tracing) {
+      final face = widget.tracing;
+      _trace = face == null
+          ? null
+          : NotePainter(
+              page: page.copyWith(objects: face.objects),
+              media: painter.media,
+              appearance: painter.appearance,
+              backgroundEnabled: false,
+              showMissing: false,
+            );
+    }
     final regroup =
         reset ||
         previous.maxRuns != widget.maxRuns ||
         previous.chunkSize != widget.chunkSize ||
         previous.painter.inkViewport != painter.inkViewport ||
         !listEquals(previous.painter.page.objects, page.objects);
-    final canCreate = regroup && _compose(painter, reset);
+    final start = regroup && !reset && _tiled ? _appendStart(painter) : 0;
+    final canCreate = regroup && _compose(painter, reset, start);
+    final sameView =
+        previous != null &&
+        previous.rasterViewport == widget.rasterViewport &&
+        (widget.rasterViewport != null ||
+            previous.painter.page.size == page.size) &&
+        previous.pixelScale == widget.pixelScale &&
+        previous.rotation == widget.rotation;
+    final keepVisible = sameView && (!regroup || start > 0);
     _previous = widget;
     final children = <Widget>[
       if (painter.backgroundEnabled)
         Positioned.fill(
           child: RepaintBoundary(
             child: CustomPaint(painter: _BackgroundPaint(_background!)),
+          ),
+        ),
+      // A trace is view-only. It neither participates in editing/selection nor
+      // enters the active paper's raster demand, document assets or exports.
+      if (_trace case final trace?)
+        Positioned.fill(
+          child: IgnorePointer(
+            child: Opacity(
+              opacity: .23,
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  key: const ValueKey('paper-trace'),
+                  painter: trace,
+                ),
+              ),
+            ),
           ),
         ),
     ];
@@ -467,6 +514,7 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
       final layer = frame.layer;
       if (layer != null && frame.paint.canRetain(widget)) {
         children.add(layer);
+        if (keepVisible) continue;
         for (final (tile, _) in frame.paint.parts) {
           if (tile.isVisible) visible.add(tile.run);
           if (tile.isNearby) nearby.add(tile.run);
@@ -507,7 +555,12 @@ class RetainedPaperPaintState extends State<RetainedPaperPaint> {
       );
     }
     if (widget.rasterCache case final cache?) {
-      cache.retainVisible(this, visible, requested: nearby);
+      cache.retainVisible(
+        this,
+        visible,
+        requested: nearby,
+        append: keepVisible,
+      );
       for (final layer in _layers.values) {
         if (!identical(layer.paint.paper, widget)) continue;
         for (final (part, _) in layer.paint.parts) {
@@ -707,11 +760,12 @@ class _PaperRun {
 }
 
 class _BackgroundPaint extends CustomPainter {
-  _BackgroundPaint(this.painter) : super(
-    repaint: painter.page.background.kind == BackgroundKind.pdf
-        ? Listenable.merge([painter.media, painter.media.pdfTileChanges])
-        : painter.media,
-  );
+  _BackgroundPaint(this.painter)
+    : super(
+        repaint: painter.page.background.kind == BackgroundKind.pdf
+            ? Listenable.merge([painter.media, painter.media.pdfTileChanges])
+            : painter.media,
+      );
   final NotePainter painter;
   @override
   void paint(Canvas canvas, Size size) => painter.paintBackground(canvas);
@@ -788,23 +842,24 @@ class _RunPaint extends CustomPainter {
 
   bool canRetain(RetainedPaperPaint next) {
     final cache = next.rasterCache;
-    if (cache == null || !run.inkOnly || !frame.transform.isIdentity) {
+    if (cache == null || !run.inkOnly || !frame.transform.isTranslation) {
       return false;
     }
     final oldView = paper.rasterViewport, newView = next.rasterViewport;
-    final full =
-        oldView != null &&
-        newView != null &&
-        _Tile._containsViewport(oldView, bounds) &&
-        _Tile._containsViewport(newView, bounds);
-    if (oldView != newView && !full) return false;
-    if (cache.failures == 0 &&
+    if (newView == null && paper.painter.page.size != next.painter.page.size) {
+      return false;
+    }
+    if (oldView == newView &&
+        cache.failures == 0 &&
         next.pixelScale == paper.pixelScale &&
         next.canRasterize == paper.canRasterize &&
         next.refineDuringMotion == paper.refineDuringMotion) {
       return true;
     }
-    return full &&
+    if (oldView == null || newView == null) return false;
+    final placed = frame.transform.boundsInPage(bounds);
+    return _Tile._containsViewport(oldView, placed) &&
+        _Tile._containsViewport(newView, placed) &&
         parts.every(
           (part) => cache.hasCompleteRaster(
             part.$1.run,
