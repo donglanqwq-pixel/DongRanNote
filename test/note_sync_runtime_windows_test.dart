@@ -94,6 +94,8 @@ void main() {
     expect(await stream.moveNext(), isTrue);
     final ready = (stream.current as Map)['ready'] as Map;
     expect(ready['registered'], isFalse);
+    expect(ready['supportsImageRelay'], isTrue,
+        reason: 'The bundled Windows SDK must include image relay.');
     expect(ready.containsKey('deviceId'), isFalse);
     final requests = ready['requests'] as SendPort;
     requests.send({'id': 1, 'op': 'status'});

@@ -85,14 +85,28 @@ class _EditorUtilityPanelsState extends State<EditorUtilityPanels>
         );
         final compact = MediaQuery.sizeOf(context).shortestSide < 600;
         final targetWidth = compact ? 280.0 : 340.0;
-        final width = math.min(targetWidth, safe.width);
+        var width = math.min(targetWidth, safe.width);
         final leftEdgeToolbar =
             widget.toolbarDock == 'left' &&
             (widget.toolbarPosition == null ||
                 widget.toolbarPosition!.dx <= .01);
-        final left = leftEdgeToolbar ? safe.right - width : safe.left;
-        final titleBounds = Rect.fromLTWH(left, safe.top, width, 44);
+        var left = leftEdgeToolbar ? safe.right - width : safe.left;
         final bar = widget.toolbarBounds();
+        final rightEdgeToolbar =
+            widget.toolbarDock == 'right' &&
+            (widget.toolbarPosition == null ||
+                widget.toolbarPosition!.dx >= .99);
+        // The saved dock is stale while dragging. Only reserve a column
+        // while the live surface is still against that edge.
+        if (bar != null && bar.height > bar.width) {
+          if (leftEdgeToolbar && bar.left <= safe.left) {
+            width = math.min(width, safe.right - bar.right - 8);
+            left = safe.right - width;
+          } else if (rightEdgeToolbar && bar.right >= safe.right) {
+            width = math.min(width, bar.left - safe.left - 8);
+          }
+        }
+        final titleBounds = Rect.fromLTWH(left, safe.top, width, 44);
         final topInset =
             bar != null && bar.width >= bar.height && bar.overlaps(titleBounds)
             ? (bar.bottom + 8 - safe.top)

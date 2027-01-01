@@ -59,12 +59,33 @@ class NoteSyncDevice {
       (deviceId, applicationId, installationId, spaceId);
 }
 
-/// Both lists describe the same authenticated directory read. Only the first
-/// list is eligible for notebook exchange; a file target may be another app.
+/// Independent capabilities from one authenticated directory read. An image
+/// invitation is neither a file delivery nor permission to write a notebook.
 typedef NoteDeviceCatalog = ({
   List<NoteSyncDevice> notes,
   List<NoteFileRecipient> files,
+  List<NoteSyncDevice> imageSenders,
 });
+
+/// A live invitation. Only the native adapter knows about the SDK and FFI.
+abstract interface class NoteImageRequest {
+  bool get pickPage;
+  bool get active;
+  Future<void> get ended;
+  void cancel();
+  Future<Uint8List?> accept();
+  void setHistory({
+    required bool Function() canUndo,
+    required bool Function() canRedo,
+    required bool Function(bool redo) apply,
+  });
+  Future<void> finish(Uint8List png);
+}
+
+typedef NoteImageHandler = Future<void> Function(
+  NoteSyncDevice sender,
+  NoteImageRequest request,
+);
 
 /// Account scope is application-wide. A locally removed peer can still have
 /// an active login, and one device can have multiple Note installations.
@@ -103,6 +124,14 @@ enum NoteExchangeState { off, waiting, exchanging, connected, conflict, failed }
 /// executor. UI commands represent user choices, never transport queue entries.
 abstract class NoteSyncController extends ChangeNotifier
     implements NoteFileDeliveryController {
+  NoteImageHandler? onImageRequest;
+  bool get supportsImageRelay => false;
+  List<NoteSyncDevice> get imageRelayDevices => const [];
+  bool imageRelayEnabled(NoteSyncDevice device) => false;
+  String? get imageRelayError => null;
+  Future<void> setImageRelay(NoteSyncDevice device, bool enabled) =>
+      Future.error(UnsupportedError('当前平台暂不支持图片接力'));
+
   bool get supportsLibraryExchange => false;
   NoteExchangeState exchangeState(NoteSyncDevice device) =>
       NoteExchangeState.off;

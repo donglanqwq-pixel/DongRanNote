@@ -16,6 +16,24 @@ class _LibraryExchange {
   final LibraryRepository repo;
   final int epoch;
   final String scope;
+  late final images = NoteImageAccess(repo, scope);
+  ImageEditHost? _imageHost;
+  String? imageError;
+  bool get current =>
+      !stopped &&
+      !host._exiting &&
+      host._closing == null &&
+      !host._disposed &&
+      host._exchange == this &&
+      host.registered &&
+      repo.restoreEpoch == epoch &&
+      scope ==
+          jsonEncode([
+            host._status['instanceId'],
+            host._status['groupId'],
+            host.installationId,
+          ]);
+  bool get _configured => selected.isNotEmpty || images.configured;
   final peers = <String, NoteObjectSession>{};
   final selected = <String, String>{};
   final states = <String, NoteExchangeState>{};
@@ -52,7 +70,15 @@ class _LibraryExchange {
     unawaited(
       _serial(() async {
         selected.addAll(await repo.exchangePeers(scope));
-        if (selected.isNotEmpty) {
+        if (host.supportsImageRelay) {
+          try {
+            await images.load();
+            images.update(host.imageRelayDevices);
+          } catch (_) {
+            _imageFailure('无法读取图片接力授权，请重新选择');
+          }
+        }
+        if (_configured && current) {
           host._emit();
           await _connect();
         }
@@ -104,8 +130,59 @@ class _LibraryExchange {
     host._emit();
     await _connect();
   });
+
+  void _imageFailure(String? message) {
+    if (imageError == message || stopped) return;
+    imageError = message;
+    host._emit();
+  }
+
+  void detachImages() {
+    _imageHost?.close();
+    _imageHost = null;
+  }
+
+  void directoryChanged({required bool renewal}) {
+    if (!host.supportsImageRelay || !current) return;
+    final previous = images.audience;
+    images.update(host.imageRelayDevices);
+    _imageHost?.recheck();
+    final next = images.audience;
+    if (next.isEmpty) detachImages();
+    if (!renewal && !setEquals(next, previous)) wake(reconnect: true);
+  }
+
+  Future<void> selectImage(NoteSyncDevice device, bool allow) =>
+      _serial(() async {
+        if (!current) throw StateError('账号已切换，请刷新设备');
+        await images.select(device, allow);
+        if (!current) return;
+        _imageHost?.recheck();
+        host._emit();
+        await _connect();
+      });
+
+  void _bindImages(int storeHandle) {
+    if (storeHandle == 0 || images.audience.isEmpty || !current) return;
+    _imageHost ??= ImageEditHost.bind(
+      library: _native,
+      storeHandle: storeHandle,
+      groupId: host._status['groupId'] as String,
+      isAllowed: (peer) => current && images.sender(peer) != null,
+      onRequest: (request) async {
+        final sender = images.sender(request.peer);
+        final open = host.onImageRequest;
+        if (!current || sender == null || open == null) {
+          request.cancel();
+          return;
+        }
+        await open(sender, NativeNoteImageRequest(request));
+      },
+    );
+  }
+
   void wake({bool reconnect = false}) {
-    if (stopped || selected.isEmpty) return;
+    if (stopped || !_configured) return;
     _reconnect |= reconnect || peers.length < selected.length;
     _wakeAgain = true;
     if (_wakeQueued) return;
@@ -113,7 +190,7 @@ class _LibraryExchange {
     unawaited(
       _serial(() async {
         try {
-          while (_wakeAgain && !stopped && selected.isNotEmpty) {
+          while (_wakeAgain && current && _configured) {
             _wakeAgain = false;
             final reconnect = _reconnect;
             _reconnect = false;
@@ -157,9 +234,21 @@ class _LibraryExchange {
   }
 
   void _schedule(int seconds) {
-    if (stopped || selected.isEmpty) return;
+    if (stopped || !_configured) return;
     refresh?.cancel();
-    refresh = Timer(Duration(seconds: seconds), () => wake(reconnect: true));
+    refresh = Timer(Duration(seconds: seconds), () async {
+      if (!current) return;
+      if (images.configured) {
+        // Renew only opted-in invitations, on the existing directory lease.
+        // A background renewal must not clear ordinary file retry deadlines.
+        try {
+          await host._refreshView(renewal: true);
+        } catch (_) {
+          // The authenticated listener still checks the SDK revocation cache.
+        }
+      }
+      if (current) wake(reconnect: true);
+    });
   }
 
   NoteExchangeState _unavailable(String peer, NoteExchangeState fallback) {
@@ -178,20 +267,40 @@ class _LibraryExchange {
 
   Future<void> _connect() async {
     refresh?.cancel();
+    final audience = images.audience;
+    if (audience.isEmpty) {
+      detachImages();
+      _imageFailure(null);
+      if (selected.isEmpty && library == null) {
+        _schedule(45);
+        return;
+      }
+    }
     try {
       final id = library ??= await repo.exchangeReplicaId();
+      if (!current) return;
       final path = (repo.store as StorePrivateDirectory).privateDirectoryPath!;
       final root = Directory('$path/object-exchange-v1');
-      final rows = await client.call('object-config', {
+      final config = await client.call('object-config', {
         'library': id,
         'root': '${root.path}/$id/${host.installationId}',
         'selected': Map.of(selected),
-      }) as Map;
-      if (stopped) return;
+        'imageAudience': audience,
+      }) as NoteObjectConfig;
+      if (!current) return;
+      var imageReady = true;
+      if (audience.isNotEmpty) {
+        try {
+          _bindImages(config.storeHandle);
+        } catch (error, stack) {
+          _diagnose('image-bind', error, stack);
+          imageReady = false;
+          _imageFailure('图片接力未连接，请刷新设备');
+        }
+      }
       for (final peer in selected.keys) {
         try {
-          final binding =
-              rows[peer] as ({String replica, int storeHandle, int round})?;
+          final binding = config.peers[peer];
           if (binding == null) {
             await _detach(peer, NoteExchangeState.waiting);
             continue;
@@ -222,12 +331,20 @@ class _LibraryExchange {
           await _detach(peer, NoteExchangeState.failed);
         }
       }
-      if (stopped || selected.isEmpty) return;
-      await client.call('object-ready', peers.keys.toList());
+      if (!current) return;
+      if (selected.isEmpty && audience.isEmpty) {
+        _schedule(45);
+        return;
+      }
+      await client.call('object-ready', {
+        'peers': peers.keys.toSet(),
+        'images': _imageHost != null,
+      });
+      if (imageReady) _imageFailure(null);
       // A peer that cannot dial back can still have edits to return on our
       // next connection. Previous success is not evidence of an empty peer.
       final ok = await _synchronizePeers();
-      if (ok && peers.length == selected.length) {
+      if (imageReady && ok && peers.length == selected.length) {
         // Keep the established publication/authorization renewal cadence;
         // a successful object round does not renew the directory lease.
         _retrySeconds = 5;
@@ -242,7 +359,10 @@ class _LibraryExchange {
         _set(id, _unavailable(id, NoteExchangeState.waiting));
       }
       _retry();
-      if (selected.isEmpty) await client.call('object-stop');
+      if (audience.isNotEmpty) _imageFailure('图片接力未连接，请刷新设备');
+      if (selected.isEmpty && audience.isEmpty) {
+        await client.call('object-stop');
+      }
     }
   }
 
@@ -303,6 +423,7 @@ class _LibraryExchange {
 
   Future<void> stop() async {
     stopped = true;
+    detachImages();
     repo.removeListener(_changed);
     coalesce?.cancel();
     refresh?.cancel();

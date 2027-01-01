@@ -158,6 +158,43 @@ class AppleSyncPreparation(unittest.TestCase):
                         self.assertRaises(ValueError):
                     prepare.validate_bundle(bundle)
 
+    def test_image_edit_exports_and_production_inputs_are_required(self):
+        bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
+        for symbol in ('gs_image_edit_turn_bind', 'gs_object_turn_read',
+                       'gs_object_turn_reply', 'gs_object_turn_close',
+                       'gs_center_send_listed_object_frame_apple',
+                       'gs_center_device_catalog_list', 'gs_center_peer_status_refresh',
+                       'gs_center_peer_is_denied'):
+            self.assertIn(symbol, prepare.REQUIRED_EXPORTS)
+        for relative in prepare.IMAGE_EDIT_REQUIRED_FILES:
+            member = production.CORE + '/' + relative
+            with self.subTest(member=member), ZipFile(bundle) as archive:
+                stripped = self.root / 'missing-image-edit-input.zip'
+                with ZipFile(stripped, 'w') as target:
+                    for entry in archive.infolist():
+                        if entry.filename != member:
+                            target.writestr(entry, archive.read(entry))
+                with self.assertRaisesRegex(ValueError, 'Incomplete Apple SDK'):
+                    prepare.validate_bundle(stripped)
+        for symbol, header, implementation in prepare.IMAGE_EDIT_EXPORT_SOURCES:
+            for member, reason in (
+                (production.CORE + '/include/globalsend/' + header, 'public declaration'),
+                (production.CORE + '/src/' + implementation, 'implementation'),
+            ):
+                with self.subTest(symbol=symbol, member=member), ZipFile(bundle) as archive:
+                    original_read = archive.read
+
+                    def read(name, *args, **kwargs):
+                        content = original_read(name, *args, **kwargs)
+                        if name == member:
+                            return content.replace(symbol.encode(), b'removed_image_edit_export')
+                        return content
+
+                    with patch.object(archive, 'read', side_effect=read), \
+                            patch.object(prepare, 'ZipFile', return_value=archive), \
+                            self.assertRaisesRegex(ValueError, reason + ': ' + symbol):
+                        prepare.validate_bundle(bundle)
+
     def update_source(self, *, previous_abi=False):
         source = self.root / 'new-official.zip'
         with ZipFile(prepare.PROJECT / prepare.BUNDLED_SOURCE) as original, \
@@ -171,7 +208,7 @@ class AppleSyncPreparation(unittest.TestCase):
                         b'__attribute__((objc_precise_lifetime)) dispatch_data_t const mapped =',
                         b'__attribute__((objc_precise_lifetime)) const auto mapped =')
                 if previous_abi and entry.filename == production.CORE + '/include/globalsend/gs.h':
-                    content = content.replace(b'0x0001008a', b'0x00010089')
+                    content = content.replace(b'0x0001008b', b'0x0001008a')
                 target.writestr(entry, content)
         return source
 
@@ -211,7 +248,7 @@ class AppleSyncPreparation(unittest.TestCase):
         shutil.copyfile(prepare.PROJECT / prepare.BUNDLED_SOURCE, destination)
         original = destination.read_bytes()
         with patch.object(prepare, 'PROJECT', self.root), \
-                self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.138'):
+                self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.139'):
             prepare.update_bundle(source)
         self.assertEqual(destination.read_bytes(), original)
 
@@ -291,8 +328,8 @@ class AppleSyncPreparation(unittest.TestCase):
     def test_bundle_abi_accepts_upper_and_lowercase_hex_and_rejects_previous_abi(self):
         bundle = prepare.PROJECT / prepare.BUNDLED_SOURCE
         header_name = 'packages/globalsend_core/include/globalsend/gs.h'
-        for value, accepted in (('0X0001008A', True), ('0x0001008a', True),
-                                ('0x00010089', False)):
+        for value, accepted in (('0X0001008B', True), ('0x0001008b', True),
+                                ('0x0001008a', False)):
             with self.subTest(value=value), ZipFile(bundle) as archive:
                 original_read = archive.read
 
@@ -306,7 +343,7 @@ class AppleSyncPreparation(unittest.TestCase):
                     if accepted:
                         prepare.validate_bundle(bundle)
                     else:
-                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.138'):
+                        with self.assertRaisesRegex(ValueError, 'Expected Apple SDK ABI 1.139'):
                             prepare.validate_bundle(bundle)
 
     def test_source_staging_preserves_the_official_script_and_does_not_configure_runner(self):
@@ -369,6 +406,7 @@ class AppleSyncPreparation(unittest.TestCase):
         self.assertIn('NOTE_SYNC_SDK_ARCHIVE[sdk=iphonesimulator*]', text)
         self.assertIn('-Xlinker -force_load -Xlinker "$(NOTE_SYNC_SDK_ARCHIVE)"', text)
         self.assertIn('OTHER_LDFLAGS = $(inherited)', text)
+        self.assertIn('-Xlinker -export_dynamic', text)
         self.assertIn('SWIFT_INCLUDE_PATHS = $(inherited) "$(NOTE_SYNC_SDK_HEADERS)"', text)
         self.assertIn('-framework Network -framework Security -framework CoreFoundation -lc++ -lobjc', text)
         self.assertIn('STRIP_STYLE = non-global', text)
@@ -625,13 +663,29 @@ class AppleSyncPreparation(unittest.TestCase):
             if command[1] == 'lipo':
                 text = 'arm64 x86_64'
             else:
-                exports = prepare.REQUIRED_EXPORTS if command[3] == 'arm64' else prepare.REQUIRED_EXPORTS[:-1]
+                exports = [name for name in prepare.REQUIRED_EXPORTS
+                           if command[3] == 'arm64' or name != 'gs_batch_content_holds_page']
                 text = '\n'.join('_' + s for s in exports)
             return prepare.subprocess.CompletedProcess(command, 0, text)
 
         with patch.object(prepare.sys, 'platform', 'darwin'), \
                 patch.object(prepare.subprocess, 'run', side_effect=inspect), \
                 self.assertRaisesRegex(ValueError, 'x86_64.*gs_batch_content_holds_page'):
+            prepare.verify_runner(binary)
+
+    def test_missing_image_edit_export_fails_the_runner_check(self):
+        binary = self.root / 'Runner'
+        binary.write_bytes(b'fixture')
+
+        def inspect(command, **options):
+            text = 'arm64' if command[1] == 'lipo' else '\n'.join(
+                '_' + name for name in prepare.REQUIRED_EXPORTS
+                if name != 'gs_image_edit_turn_bind')
+            return prepare.subprocess.CompletedProcess(command, 0, text)
+
+        with patch.object(prepare.sys, 'platform', 'darwin'), \
+                patch.object(prepare.subprocess, 'run', side_effect=inspect), \
+                self.assertRaisesRegex(ValueError, 'arm64.*gs_image_edit_turn_bind'):
             prepare.verify_runner(binary)
 
     def test_missing_relay_details_export_fails_the_runner_check(self):

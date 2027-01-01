@@ -2216,7 +2216,11 @@ class LibraryRepository extends ChangeNotifier {
   Future<List<Notebook>> importNativeBatch(
     List<Uint8List> files, {
     String? folderId,
+    int? expectedRestoreEpoch,
   }) => _enqueue(() async {
+    if (expectedRestoreEpoch != null && expectedRestoreEpoch != _restoreEpoch) {
+      throw StateError('资料库已被恢复替换，请重新选择保存位置');
+    }
     if (files.isEmpty) throw ArgumentError.value(files, 'files', '不能为空');
     _validateDestination(folderId);
     markImportPhase('start');

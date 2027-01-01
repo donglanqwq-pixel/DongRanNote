@@ -1,8 +1,30 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+
+final _random = Random.secure();
+String newObjectNonce() => List.generate(
+  16,
+  (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+).join();
+
+// Only an opening record crosses the directory-send boundary; subsequent
+// turns run on the same authenticated stream.
+final _idPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9.::_-]{0,127}$');
+Uint8List objectOpening(String space, String from, String to) {
+  final bytes = BytesBuilder(copy: false)..add(ascii.encode('GSO2'));
+  for (final id in [space, from, to, newObjectNonce()]) {
+    if (!_idPattern.hasMatch(id)) throw ArgumentError('Invalid object scope');
+    bytes.add((ByteData(4)..setUint32(0, id.length)).buffer.asUint8List());
+    bytes.add(ascii.encode(id));
+  }
+  bytes.addByte(1);
+  return bytes.takeBytes();
+}
 
 typedef _Notify = Void Function(Int64);
 typedef _BindN = Int32 Function(
@@ -68,8 +90,44 @@ class ObjectTurnBridge {
     Future<Uint8List> Function(Uint8List input) step, {
     FutureOr<void> Function(bool success)? onEnded,
     Duration stepTimeout = const Duration(minutes: 2),
-  }) : _step = step,
-       _onEnded = onEnded {
+  }) : this._(
+         library,
+         storeHandle,
+         round,
+         step,
+         onEnded,
+         stepTimeout,
+         'gs_object_turn_bind',
+       );
+
+  /// A separate authenticated endpoint, not a notebook exchange round.
+  ObjectTurnBridge.imageEdit(
+    DynamicLibrary library,
+    int storeHandle,
+    Future<Uint8List> Function(Uint8List input) step, {
+    required bool receiver,
+    FutureOr<void> Function(bool success)? onEnded,
+  }) : this._(
+         library,
+         storeHandle,
+         receiver ? 2 : 1,
+         step,
+         onEnded,
+         const Duration(seconds: 10),
+         'gs_image_edit_turn_bind',
+       );
+
+  int get imageEditRound => _bridge;
+
+  ObjectTurnBridge._(
+    DynamicLibrary library,
+    int storeHandle,
+    int round,
+    this._step,
+    this._onEnded,
+    Duration stepTimeout,
+    String symbol,
+  ) {
     final timeout = stepTimeout.inMilliseconds;
     if (timeout < 1 || timeout > 300000) {
       throw ArgumentError.value(
@@ -78,7 +136,7 @@ class ObjectTurnBridge {
         'Must be 1..300000 ms',
       );
     }
-    final bind = library.lookupFunction<_BindN, _BindD>('gs_object_turn_bind');
+    final bind = library.lookupFunction<_BindN, _BindD>(symbol);
     _read = library.lookupFunction<_ReadN, _ReadD>('gs_object_turn_read');
     _reply = library.lookupFunction<_ReplyN, _ReplyD>('gs_object_turn_reply');
     _close = library.lookupFunction<_CloseN, _CloseD>('gs_object_turn_close');

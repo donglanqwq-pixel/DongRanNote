@@ -19,6 +19,8 @@ import 'note_sync_android_identity_bridge.dart';
 import 'note_sync_android_attachments.dart';
 import 'note_sync_android_transport_bridge.dart';
 
+import 'package:globalsend_native/globalsend_image_edit.dart'
+    show ImageEditHost;
 import 'package:globalsend_native/globalsend_runtime.dart'
     show RuntimeDispatcher, readSdkSyncDirectoryPage;
 
@@ -30,6 +32,11 @@ import 'note_sync_apple_transfer_bridge.dart';
 import 'note_sync_windows_association.dart';
 
 part 'note_object_transport.dart';
+
+typedef NoteObjectConfig = ({
+  Map<String, ({String replica, int storeHandle, int round})> peers,
+  int storeHandle,
+});
 
 typedef NoteFileSubmission = ({
   String requestId,
@@ -136,6 +143,7 @@ Future<void> noteSyncWindowsRuntime(
         'deviceName': localDeviceName,
         'supportsFileTransfer': core.supportsFileTransfer,
         'supportsObjects': core.abiVersion >= 0x1008a,
+        'supportsImageRelay': ImageEditHost.isSupported(core.objectLibrary),
         'instanceId': profile?.instanceId,
         'applicationId': _app,
         'spaceId': _space,
@@ -175,12 +183,13 @@ Future<void> noteSyncWindowsRuntime(
       return group;
     }
 
-    // Both views come from the same authenticated, paginated catalogue.
-    // Retain file capabilities, not just Note installations, on the first read.
+    // Read the authenticated catalogue once. Receiving files, issuing image
+    // invitations and exchanging notebooks are independent permissions.
     Future<NoteDeviceCatalog> readCatalog() async {
       await identity!.refresh();
       final rows = <NoteSyncDevice>[];
       final recipients = <NoteFileRecipient>[];
+      final imageSenders = <NoteSyncDevice>[];
       String? after;
       do {
         final page = jsonDecode(
@@ -196,6 +205,19 @@ Future<void> noteSyncWindowsRuntime(
           if (row['applicationId'] == _app) {
             if (row['installationId'] == profile!.installationId) continue;
             rows.add(NoteSyncDevice.fromJson(row));
+          } else if (identitySnapshot['supportsImageRelay'] == true &&
+              row['applicationId'] == noteGlobalSendApplicationId &&
+              row['deviceId'] != identitySnapshot['deviceId']) {
+            final sender = NoteSyncDevice.fromJson(row);
+            if (!session!.denied(
+              NativeLinkEndpoint(
+                deviceId: sender.deviceId,
+                applicationId: sender.applicationId,
+                installationId: sender.installationId,
+              ),
+            )) {
+              imageSenders.add(sender);
+            }
           }
           if ((row['services'] as List? ?? const []).any(
             (service) =>
@@ -209,26 +231,30 @@ Future<void> noteSyncWindowsRuntime(
             // Keep the label for an existing local request, not as a new
             // destination. Other devices can share this machine's name.
             session!.fileLabels[recipient.key] = recipient;
-            if (recipient.isRemoteFrom(identitySnapshot['deviceId'] as String?)) {
+            if (recipient.isRemoteFrom(
+              identitySnapshot['deviceId'] as String?,
+            )) {
               recipients.add(recipient);
             }
           }
         }
         after = page['nextAfter'] as String?;
       } while (after != null);
-      return (notes: rows, files: recipients);
+      return (notes: rows, files: recipients, imageSenders: imageSenders);
     }
 
     // withCenter serializes the directory call and joins it on shutdown.
     // Waiting for its turn must not block a send to an already selected
     // installation, even when the dialog has timed out the refresh.
-    Future<void> replyCatalog(Object? id, _Session active) async {
+    Future<void> replyCatalog(Object? id, _Session active, bool renewal) async {
       try {
         final listing = await active.withCenter(() async {
           final result = await readCatalog();
           // Both lanes are stopped here. Their restart restores the original
           // IDs; clear only the matching native directory retry deadlines.
-          if (core.supportsDirectoryRefresh && active.outbound.pending.isNotEmpty) {
+          if (!renewal &&
+              core.supportsDirectoryRefresh &&
+              active.outbound.pending.isNotEmpty) {
             active.store.signalDirectoryRefreshed(
               instanceId: active.profile.instanceId,
               groupId: active.group,
@@ -370,7 +396,9 @@ Future<void> noteSyncWindowsRuntime(
     await for (final dynamic raw in requests) {
       final request = raw as Map;
       if (request['op'] == 'catalog' && session != null) {
-        unawaited(replyCatalog(request['id'], session));
+        unawaited(
+          replyCatalog(request['id'], session, request['args'] == true),
+        );
         continue;
       }
       if (request['op'] == 'object-frame' && session != null) {
@@ -564,6 +592,7 @@ Future<void> noteSyncWindowsRuntime(
             final a = args as Map;
             final library = a['library'] as String;
             final selected = (a['selected'] as Map).cast<String, String>();
+            final images = (a['imageAudience'] as Set).cast<String>();
             value = await active.withCenter(() async {
               if (active.objects?.library != library) {
                 await active.objects?.close();
@@ -578,9 +607,15 @@ Future<void> noteSyncWindowsRuntime(
               );
               try {
                 await active.identity.refresh();
-                return await objects.reconcile(selected);
+                final peers = await objects.reconcile(selected, images);
+                return (
+                  peers: peers,
+                  storeHandle: images.isEmpty
+                      ? 0
+                      : objects.store.objectStoreHandle,
+                );
               } finally {
-                if (selected.isEmpty) {
+                if (selected.isEmpty && images.isEmpty) {
                   await objects.close();
                   active.objects = null;
                 }
@@ -589,9 +624,11 @@ Future<void> noteSyncWindowsRuntime(
           case 'object-frame':
             throw StateError('同步连接已更改');
           case 'object-ready':
+            final ready = args as Map;
             await session!.withObjectIdle(
               () => session!.objects!.ready(
-                (args as List).cast<String>().toSet(),
+                (ready['peers'] as Set).cast<String>(),
+                images: ready['images'] == true,
               ),
             );
           case 'object-stop':
@@ -654,7 +691,9 @@ Future<void> noteSyncWindowsRuntime(
             _Session._fileTrace('rpc');
             if (session == null) throw StateError('请先登录账号');
             final send = args as NoteFileSubmission;
-            if (!send.recipient.isRemoteFrom(identitySnapshot['deviceId'] as String?)) {
+            if (!send.recipient.isRemoteFrom(
+              identitySnapshot['deviceId'] as String?,
+            )) {
               throw StateError('请选择其他设备');
             }
             value = await session.submitFile(send);

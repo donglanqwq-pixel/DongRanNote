@@ -12,6 +12,7 @@ import 'platform/window_lifecycle.dart';
 import 'platform/third_party_licenses.dart';
 import 'ui/app_theme.dart';
 import 'ui/library_screen.dart';
+import 'ui/note_image_relay.dart';
 import 'ui/note_startup.dart';
 import 'ui/note_binding.dart';
 import 'ui/note_windows.dart';
@@ -92,7 +93,12 @@ class NotesApp extends StatelessWidget {
         synchronizeWindowTheme(brightness == Brightness.dark);
         return noteStatusBar(brightness, NoteScreenshotHost(child: child!));
       },
-      home: home ?? LibraryScreen(repository: repository),
+      home:
+          home ??
+          NoteImageRelayInbox(
+            repository: repository,
+            child: LibraryScreen(repository: repository),
+          ),
     ),
   );
 }

@@ -67,6 +67,7 @@ class NoteCanvas extends StatefulWidget {
     required this.settings,
     required this.recognizer,
     this.focusDocument,
+    this.fitBounds,
     this.beforeInput,
     this.magnifierObstacles,
     this.searchHit,
@@ -82,6 +83,7 @@ class NoteCanvas extends StatefulWidget {
   final Map<String, dynamic> settings;
   final ScribbleEraseRecognizer? recognizer;
   final Offset? focusDocument;
+  final Rect? Function()? fitBounds;
   final VoidCallback? beforeInput;
   final Iterable<Rect> Function()? magnifierObstacles;
   final NoteSearchHit? searchHit;
@@ -2056,23 +2058,26 @@ class NoteCanvasState extends State<NoteCanvas> with TickerProviderStateMixin {
       );
     } else {
       final page = editor.page.size;
-      // A scratch page starts centered and fully visible. The continuous
-      // notebook retains its existing width-fit and pan/scroll behavior.
+      // Fit standalone sheets inside their available area. Ordinary continuous
+      // notebooks still start at the top and fit the viewport width.
+      final bounds =
+          widget.fitBounds?.call() ??
+          (_scratchpad ? (Offset.zero & viewportSize).deflate(32) : null);
       final scale =
-          (_scratchpad
-                  ? math.min(
-                      math.max(1, viewportSize.width - 64) / page.width,
-                      math.max(1, viewportSize.height - 64) / page.height,
-                    )
-                  : viewportSize.width / page.width)
+          (bounds == null
+                  ? viewportSize.width / page.width
+                  : math.min(
+                      math.max(1, bounds.width) / page.width,
+                      math.max(1, bounds.height) / page.height,
+                    ))
               .clamp(viewport.minScale, viewport.maxScale);
       final target = ViewportSnapshot(
-        Offset(
-              (viewportSize.width - page.width * scale) / 2,
-              _scratchpad
-                  ? (viewportSize.height - page.height * scale) / 2
-                  : _markdownFitTop(),
-            ) -
+        (bounds == null
+                ? Offset(
+                    (viewportSize.width - page.width * scale) / 2,
+                    _markdownFitTop(),
+                  )
+                : bounds.center - page.center(Offset.zero) * scale) -
             _pageOffset * scale,
         scale,
         0,

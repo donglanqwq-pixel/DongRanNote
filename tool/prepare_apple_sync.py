@@ -58,6 +58,9 @@ REQUIRED_EXPORTS = (
     'gs_object_baseline_commit', 'gs_object_baseline_close',
     'gs_object_baseline_free_json', 'gs_object_baseline_error',
     'gs_batch_content_holds_page',
+    'gs_image_edit_turn_bind',
+    'gs_center_device_catalog_list', 'gs_center_peer_status_refresh',
+    'gs_center_peer_is_denied',
 )
 
 
@@ -75,6 +78,18 @@ OBJECT_EXPORT_SOURCES = (
       for name in ('bind', 'read', 'reply', 'close')),
     *((f'gs_object_baseline_{name}', 'gs_object_baseline.h', 'object_baseline_abi.cpp')
       for name in ('open', 'load', 'commit')),
+)
+
+IMAGE_EDIT_EXPORT_SOURCES = (
+    ('gs_image_edit_turn_bind', 'gs_object_turn.h', 'object_turn_abi.cpp'),
+    *((name, 'gs_peer_catalog.h', 'center_abi.cpp') for name in (
+        'gs_center_device_catalog_list', 'gs_center_peer_status_refresh',
+        'gs_center_peer_is_denied')),
+)
+
+IMAGE_EDIT_REQUIRED_FILES = (
+    'src/transfer/image_edit_channel.h',
+    'src/transfer/object_stream_channel.h',
 )
 
 
@@ -110,17 +125,18 @@ def validate_bundle(bundle):
             'src/apple_listener_abi.cpp', 'src/engine_owner_abi.cpp',
             'src/identity/relay_sign_input.h',
         ))
-        for _, header, implementation in HINT_EXPORT_SOURCES + OBJECT_EXPORT_SOURCES:
+        for _, header, implementation in HINT_EXPORT_SOURCES + OBJECT_EXPORT_SOURCES + IMAGE_EDIT_EXPORT_SOURCES:
             required.add(f'{CORE}/include/globalsend/{header}')
             required.add(f'{CORE}/src/{implementation}')
+        required.update(f'{CORE}/{name}' for name in IMAGE_EDIT_REQUIRED_FILES)
         missing = required - names
         if missing:
             raise ValueError(f'Incomplete Apple SDK: {sorted(missing)}')
         header = archive.read(f'{CORE}/include/globalsend/gs.h')
-        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x0001008a\)',
+        if not re.search(rb'GS_SDK_ABI_VERSION\s+UINT32_C\(0x0001008b\)',
                          header, re.IGNORECASE):
-            raise ValueError('Expected Apple SDK ABI 1.138')
-        for symbol, header_name, implementation_name in HINT_EXPORT_SOURCES + OBJECT_EXPORT_SOURCES:
+            raise ValueError('Expected Apple SDK ABI 1.139')
+        for symbol, header_name, implementation_name in HINT_EXPORT_SOURCES + OBJECT_EXPORT_SOURCES + IMAGE_EDIT_EXPORT_SOURCES:
             declaration = archive.read(f'{CORE}/include/globalsend/{header_name}').decode('utf-8')
             implementation = archive.read(f'{CORE}/src/{implementation_name}').decode('utf-8')
             if not re.search(r'GS_API\s+gs_status\s+' + symbol + r'\s*\(', declaration):
@@ -245,7 +261,7 @@ def linker_config(slices):
     lines.extend([
         'HEADER_SEARCH_PATHS = $(inherited) "$(NOTE_SYNC_SDK_HEADERS)"',
         'SWIFT_INCLUDE_PATHS = $(inherited) "$(NOTE_SYNC_SDK_HEADERS)"',
-        'OTHER_LDFLAGS = $(inherited) -Xlinker -force_load -Xlinker "$(NOTE_SYNC_SDK_ARCHIVE)" -framework Network -framework Security -framework CoreFoundation -lc++ -lobjc',
+        'OTHER_LDFLAGS = $(inherited) -Xlinker -force_load -Xlinker "$(NOTE_SYNC_SDK_ARCHIVE)" -Xlinker -export_dynamic -framework Network -framework Security -framework CoreFoundation -lc++ -lobjc',
         'DEAD_CODE_STRIPPING = NO',
         'STRIP_STYLE = non-global',
         '',
@@ -370,11 +386,11 @@ def main():
     output = PROJECT / 'build/apple-sync'
     if args.update_bundle is not None:
         destination = update_bundle(args.update_bundle, args.dependency_bundle)
-        print(f'Updated bundled Apple SDK ABI 1.138: {destination}')
+        print(f'Updated bundled Apple SDK ABI 1.139: {destination}')
         return
     if args.check_bundle:
         validate_bundle(PROJECT / BUNDLED_SOURCE)
-        print('Bundled Apple SDK ABI 1.138 source and HTTPS dependencies verified')
+        print('Bundled Apple SDK ABI 1.139 source and HTTPS dependencies verified')
         return
     if args.xcode:
         output.mkdir(parents=True, exist_ok=True)

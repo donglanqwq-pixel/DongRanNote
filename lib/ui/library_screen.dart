@@ -58,6 +58,10 @@ import 'editor_screen.dart';
 import 'note_painter.dart';
 import 'note_windows.dart';
 import 'settings_screen.dart';
+import 'note_dialog.dart';
+import 'note_dialog_route.dart';
+
+part 'relay_page_choice.dart';
 
 const _gridActionEdge = 2.0;
 const _gridCheckboxVisualOffset = Offset(0, -2);
@@ -68,13 +72,32 @@ typedef SplitNoteChoice = ({String id, NoteSearchHit? hit, String? query});
 class LibraryScreen extends StatefulWidget {
   const LibraryScreen({super.key, required this.repository})
     : _excludedId = null,
-      _destination = null;
+      _destination = null,
+      _onSendPage = null,
+      _relay = null;
+
+  const LibraryScreen.forImageRelay({
+    super.key,
+    required this.repository,
+    required Future<void> Function(NotePage) this._onSendPage,
+    required Future<void> ended,
+    required VoidCallback cancel,
+  }) : _relay = (ended: ended, cancel: cancel),
+       _excludedId = null,
+       _destination = null;
 
   const LibraryScreen._forSplit(this.repository, this._excludedId)
-    : _destination = null;
+    : _destination = null,
+      _onSendPage = null,
+      _relay = null;
 
   const LibraryScreen._forMove(this.repository, this._destination)
-    : _excludedId = null;
+    : _excludedId = null,
+      _onSendPage = null,
+      _relay = null;
+
+  final Future<void> Function(NotePage)? _onSendPage;
+  final ({Future<void> ended, VoidCallback cancel})? _relay;
 
   final ({Set<String> excluded, Set<String?> parents, String? start})?
   _destination;
@@ -232,7 +255,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<Set<String>?>? _searchMatches;
   late final nativeFiles = NativeFiles();
   bool get _moving => widget._destination != null;
-  bool get _picking => _moving || widget._excludedId != null;
+  bool get _imageRelay => widget._onSendPage != null;
+  bool get _picking => _moving || widget._excludedId != null || _imageRelay;
+  bool _relayExpired = false, _relayDialogOpen = false;
 
   bool _allowedFolder(NoteFolder folder) =>
       !(widget._destination?.excluded.contains(folder.id) ?? false);
@@ -291,6 +316,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     folderId = widget._destination?.start;
     _rememberLocationAncestors();
     repo.addListener(_reconcileLocation);
+    widget._relay?.ended.then((_) {
+      if (mounted) setState(() => _relayExpired = true);
+    });
     // The original library remains mounted and owns incoming files and drops.
     if (_picking) return;
     _dropReceiver = ExternalDropReceiver(
@@ -514,6 +542,35 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }) async {
     if (!mounted || _disposing) return;
     if (_openingRequest != null) return;
+    if (_imageRelay) {
+      if (_relayExpired ||
+          _relayDialogOpen ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      final entry = repo.catalogEntry(noteId);
+      if (entry == null ||
+          entry.deletedAt != null ||
+          entry.kind != NotebookKind.note) {
+        return;
+      }
+      _relayDialogOpen = true;
+      try {
+        await showNoteDialog<void>(
+          context: context,
+          builder: (_) => _RelayPageChoice(
+            repository: repo,
+            entry: entry,
+            ended: widget._relay!.ended,
+            cancel: widget._relay!.cancel,
+            onSendPage: widget._onSendPage!,
+          ),
+        );
+      } finally {
+        _relayDialogOpen = false;
+      }
+      return;
+    }
     if (_picking) {
       if (noteId == widget._excludedId ||
           ModalRoute.isCurrentOf(context) != true) {
@@ -752,6 +809,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> createNote() async {
+    if (_imageRelay) return;
     final favorite = mode == 'favorite';
     final name = await showNewNoteDialog(
       context,
@@ -776,6 +834,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> createFolder() async {
+    if (_imageRelay) return;
     final fromDrawer = _scaffold.currentState?.isDrawerOpen ?? false;
     final name = await requestText(context, '新建文件夹', hint: '文件夹名称');
     if (name != null && mounted) {
@@ -1619,7 +1678,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                   ],
                                   if (_picking)
                                     IconButton(
-                                      tooltip: _moving ? '取消移动' : '取消分屏打开',
+                                      tooltip: _moving
+                                          ? '取消移动'
+                                          : _imageRelay
+                                          ? '取消选页'
+                                          : '取消分屏打开',
                                       onPressed: () =>
                                           Navigator.of(context).maybePop(),
                                       icon: const Icon(LucideIcons.x),
@@ -2102,7 +2165,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       if (_moving) _moveActions(),
                     ],
                   ),
-                  if (!_moving)
+                  if (!_moving && !_imageRelay)
                     Positioned(
                       right: iconGutter,
                       bottom: iconGutter,
@@ -2796,7 +2859,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 style: TextStyle(color: secondary),
               ),
             ],
-            if (query.isEmpty && mode != 'trash') ...[
+            if (query.isEmpty && mode != 'trash' && !_imageRelay) ...[
               const SizedBox(height: 24),
               FilledButton.icon(
                 onPressed: createNote,

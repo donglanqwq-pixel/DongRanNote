@@ -7,6 +7,7 @@
         <activity android:name="com.donglan.dongrannote.MainActivity"
             android:enabled="false" />
         <activity android:name="com.donglan.dongrannote.SdkAcceptanceActivity"
+            android:label="冬冉Note · 联调"
             android:exported="true" android:launchMode="singleTask"
             android:theme="@style/LaunchTheme" android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize"

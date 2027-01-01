@@ -17,6 +17,11 @@ final class NativeObjectFrameWork {
 
   final int _image, _center, _page, _store, _round;
   final String _group, _space;
+
+  /// Handle for AndroidProviderWork's synchronous, same-process JNI send.
+  /// Borrow only while the original page, center, store and turn are live.
+  /// It is not an owning handle and must not be cached by the worker.
+  int get borrowedPageId => _page;
 }
 
 extension NativeDirectoryObjectFrameWork on NativeDirectoryPage {
@@ -38,7 +43,12 @@ extension NativeDirectoryObjectFrameWork on NativeDirectoryPage {
     }
     _unsigned(round, 'round');
     if (round == 0) throw const GlobalSendNativeException(1);
-    _requireObjectFrameWork(core);
+    // Android sends from Java with the original platform keys. Its JNI SDK
+    // does not export the Windows/Apple network worker entry point.
+    if (!Platform.isAndroid ||
+        !core._library.providesSymbol('gs_image_edit_turn_bind')) {
+      _requireObjectFrameWork(core);
+    }
     return NativeObjectFrameWork._(
       core._library.lookup<Void>('gs_sdk_abi_version').address,
       _center._handle,

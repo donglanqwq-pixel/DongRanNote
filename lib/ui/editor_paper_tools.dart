@@ -199,24 +199,23 @@ extension _PaperActions on _EditorScreenState {
     });
   }
 
-  List<Widget> _paperCommands() => [
+  List<Widget> _paperCommands({required bool wrapActions}) => [
     Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: IntrinsicHeight(
-        child: Row(
+        child: Flex(
+          direction: wrapActions ? Axis.vertical : Axis.horizontal,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 8,
           children: [
-            Expanded(
-              child: PageWorkspaceButton(
+            for (final action in [
+              PageWorkspaceButton(
                 icon: LucideIcons.unfoldVertical,
                 label: '折叠纸张',
                 onPressed: () => _runUtility(_prepareFold),
               ),
-            ),
-            if (_workspace != null)
-              Expanded(
-                child: PageWorkspaceButton(
+              if (_workspace != null)
+                PageWorkspaceButton(
                   icon: LucideIcons.scanLine,
                   label: '摘录台',
                   onPressed: () => _runUtility(() {
@@ -224,7 +223,8 @@ extension _PaperActions on _EditorScreenState {
                     unawaited(_openExcerptDesk());
                   }),
                 ),
-              ),
+            ])
+              if (wrapActions) action else Expanded(child: action),
           ],
         ),
       ),
@@ -381,6 +381,19 @@ extension _PaperActions on _EditorScreenState {
     );
   }
 
+  EdgeInsets _paperControlInsets(BuildContext context) {
+    final safe = MediaQuery.paddingOf(context);
+    if (_workspace?.split != true) return safe;
+    final first =
+        _PaneLayout.of(context).areas.keys.first == widget.notebook.id;
+    // Keep the control clear of the divider's 44-point grip, not just its rule.
+    const seam = 22.0;
+    if (MediaQuery.orientationOf(context) == Orientation.landscape) {
+      return first ? safe.copyWith(right: seam) : safe.copyWith(left: seam);
+    }
+    return first ? safe.copyWith(bottom: seam) : safe.copyWith(top: seam);
+  }
+
   /// A sibling of the canvas, so clicking a tab never starts a stroke.
   Widget _foldEdges() => Positioned.fill(
     child: FadeTransition(
@@ -409,53 +422,67 @@ extension _PaperActions on _EditorScreenState {
                   ),
                 ),
               ),
-              for (final (i, crease) in page.creases.indexed)
-                Positioned.fromRect(
-                  rect: Rect.fromCenter(
-                    center: canvas.pageToScreen(
-                      Offset(
-                        math.max(
-                          page.width / 2,
-                          page.width - 18 / viewport.scale,
+              LayoutBuilder(
+                builder: (context, bounds) {
+                  final visible = (Offset.zero & bounds.biggest).inflate(22);
+                  final width = page.width * viewport.scale;
+                  final inset = math.min(width / 2, 18.0);
+                  final x = page.width - inset / viewport.scale;
+                  final centers = <Offset>[];
+                  final handles = <Widget>[];
+                  for (final (i, crease) in page.creases.indexed) {
+                    final center = canvas.pageToScreen(Offset(x, crease.top));
+                    if (!visible.contains(center)) continue;
+                    centers.add(center);
+                    handles.add(
+                      IconButton(
+                        key: ValueKey('paper-fold-edge-$i'),
+                        tooltip:
+                            '${crease.fold.collapsed ? '展开' : '收起'}折痕 ${i + 1}',
+                        style: IconButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          foregroundColor: mark,
+                          visualDensity: VisualDensity.standard,
                         ),
-                        crease.top,
-                      ),
-                    ),
-                    width: 44,
-                    height: 44,
-                  ),
-                  child: IconButton(
-                    key: ValueKey('paper-fold-edge-$i'),
-                    tooltip:
-                        '${crease.fold.collapsed ? '展开' : '收起'}折痕 ${i + 1}',
-                    style: IconButton.styleFrom(
-                      padding: EdgeInsets.zero,
-                      foregroundColor: mark,
-                      visualDensity: VisualDensity.standard,
-                    ),
-                    onPressed: () => _toggleFold(page, crease.fold),
-                    icon: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Color.alphaBlend(
-                          accent.withValues(alpha: .11),
-                          color,
-                        ),
-                        borderRadius: BorderRadius.circular(7),
-                        border: Border.all(color: mark.withValues(alpha: .44)),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(5),
-                        child: Icon(
-                          crease.fold.collapsed
-                              ? LucideIcons.unfoldVertical
-                              : LucideIcons.foldVertical,
-                          color: mark,
-                          size: 16,
+                        onPressed: () => _toggleFold(page, crease.fold),
+                        icon: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: Color.alphaBlend(
+                              accent.withValues(alpha: .11),
+                              color,
+                            ),
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(
+                              color: mark.withValues(alpha: .44),
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(5),
+                            child: Icon(
+                              crease.fold.collapsed
+                                  ? LucideIcons.unfoldVertical
+                                  : LucideIcons.foldVertical,
+                              color: mark,
+                              size: 16,
+                            ),
+                          ),
                         ),
                       ),
+                    );
+                  }
+                  if (handles.isEmpty) return const SizedBox.shrink();
+                  return Flow(
+                    delegate: ToolbarHandleLayout(
+                      toolbar: _window.geometry,
+                      centers: centers,
+                      along: Offset.fromDirection(viewport.rotation),
+                      inwardReach: width - 2 * inset,
+                      padding: _paperControlInsets(context),
                     ),
-                  ),
-                ),
+                    children: handles,
+                  );
+                },
+              ),
             ],
           );
         },

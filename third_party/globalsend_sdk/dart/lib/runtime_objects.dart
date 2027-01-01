@@ -6,7 +6,6 @@ import 'dart:async';
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' show sha256;
@@ -75,11 +74,6 @@ class RuntimeObjectTransaction {
 }
 
 final _version = RegExp(r'^[0-9a-f]{64}$');
-String _nonce() => List.generate(
-  16,
-  (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-).join();
-final _random = Random.secure();
 String _identity(Object value) =>
     sha256.convert(utf8.encode(jsonEncode(value))).toString();
 
@@ -228,7 +222,7 @@ class RuntimeObjectSession {
     if (wasIdle && _completed != before) return;
     final atDial = _completed;
     try {
-      await dial(_opening(spaceId, localReplicaId, peerReplicaId));
+      await dial(objectOpening(spaceId, localReplicaId, peerReplicaId));
       final running = _active;
       if (running != null) await running.done.future;
       if (_completed == atDial)
@@ -628,6 +622,6 @@ Iterable<_Proposal> _planChanges(
             d: snapshot.versions[d]!,
         }, snapshot.descriptors[key]),
     ];
-    yield _Proposal(owner._sending, _nonce(), specs);
+    yield _Proposal(owner._sending, newObjectNonce(), specs);
   }
 }

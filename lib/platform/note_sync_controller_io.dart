@@ -4,12 +4,15 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/services.dart';
+import 'package:globalsend_native/globalsend_image_edit.dart';
 
 import '../core/serial_queue.dart';
 import '../data/library_repository.dart';
 import '../data/note_sync_profile.dart';
 import 'native_sync_sdk.dart' show loadNoteSyncSdk;
+import 'note_image_access.dart';
 import 'note_object_session.dart';
 
 import 'note_sync_controller.dart';
@@ -252,6 +255,29 @@ class WindowsNoteSyncController extends NoteSyncController {
   final LibraryRepository repository;
   _LibraryExchange? _exchange;
   @override
+  bool get supportsImageRelay =>
+      _exchange != null && _status['supportsImageRelay'] == true;
+  @override
+  List<NoteSyncDevice> get imageRelayDevices =>
+      registered && !_exiting ? _catalog?.imageSenders ?? const [] : const [];
+  @override
+  bool imageRelayEnabled(NoteSyncDevice device) =>
+      _exchange?.images.enabled(device) ?? false;
+  @override
+  String? get imageRelayError => _exchange?.imageError;
+  @override
+  Future<void> setImageRelay(NoteSyncDevice device, bool enabled) async {
+    final exchange = _exchange;
+    if (exchange == null ||
+        !supportsImageRelay ||
+        !exchange.current ||
+        device.deviceId == deviceId) {
+      throw StateError('请刷新设备后重新选择');
+    }
+    await exchange.selectImage(device, enabled);
+  }
+
+  @override
   bool get supportsLibraryExchange => _exchange != null;
   @override
   NoteExchangeState exchangeState(NoteSyncDevice device) =>
@@ -314,6 +340,13 @@ class WindowsNoteSyncController extends NoteSyncController {
     if (!value.containsKey('registered')) {
       onRuntimeStatus?.call({..._status, ...value});
       return;
+    }
+    if (!value.containsKey('groupId') ||
+        value['groupId'] != _status['groupId'] ||
+        value['installationId'] != installationId ||
+        value['instanceId'] != _status['instanceId']) {
+      _catalog = null;
+      _exchange?.detachImages();
     }
     _status = value;
     onRuntimeStatus?.call(Map.unmodifiable(value));
@@ -382,6 +415,7 @@ class WindowsNoteSyncController extends NoteSyncController {
       _profiles = profiles;
       final root = profiles.directory.path;
       final client = _RuntimeClient(_receiveStatus, () {
+        _exchange?.detachImages();
         if (!_loading && !_closed && !_exiting && _closing == null) {
           _failure = '文件发送服务已退出，请重新打开应用后重试';
           _emit();
@@ -513,18 +547,21 @@ class WindowsNoteSyncController extends NoteSyncController {
 
   // Startup, the sync panel and the send dialog can request the directory
   // together. Share only an in-flight read, not a future refresh.
-  Future<void> _refreshView() => _readingCatalog ??= _readCatalog(_client!);
+  Future<void> _refreshView({bool renewal = false}) =>
+      _readingCatalog ??= _readCatalog(_client!, renewal);
 
-  Future<void> _readCatalog(_RuntimeClient owner) async {
+  Future<void> _readCatalog(_RuntimeClient owner, bool renewal) async {
     try {
-      final page = await owner.call('catalog') as NoteDeviceCatalog;
+      final page = await owner.call('catalog', renewal) as NoteDeviceCatalog;
       if (owner != _client || _exiting || _closing != null) {
         throw StateError('账号已切换，请刷新');
       }
       _catalog = (
         notes: List.unmodifiable(page.notes),
         files: List.unmodifiable(page.files),
+        imageSenders: List.unmodifiable(page.imageSenders),
       );
+      _exchange?.directoryChanged(renewal: renewal);
       _emit();
     } finally {
       if (owner == _client) _readingCatalog = null;
@@ -658,6 +695,7 @@ class WindowsNoteSyncController extends NoteSyncController {
         devices.where((peer) => peer.route != device.route),
       ),
       files: cachedFileRecipients,
+      imageSenders: imageRelayDevices,
     );
   }, reportSyncFailure: false);
   @override
@@ -726,6 +764,7 @@ class WindowsNoteSyncController extends NoteSyncController {
   Future<void> _close() async {
     // The window save barrier has passed. Stop new background work now,
     // before waiting for a foreground request queued behind a network call.
+    _exchange?.detachImages();
     _client?.beginDrain();
     try {
       await _initializing;
@@ -752,6 +791,7 @@ class WindowsNoteSyncController extends NoteSyncController {
   @override
   void dispose() {
     _disposed = true;
+    _exchange?.detachImages();
     super.dispose();
   }
 }

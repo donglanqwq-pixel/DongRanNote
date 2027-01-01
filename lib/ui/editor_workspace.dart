@@ -424,6 +424,7 @@ class _EditorWorkspaceState extends State<EditorWorkspace>
                 child: Opacity(
                   opacity: t,
                   child: _SplitDivider(
+                    toolbar: window.geometry,
                     horizontal: horizontal,
                     position: position,
                     ratio: ratio,
@@ -1021,6 +1022,7 @@ class _EditorEntranceSnapshotState extends State<_EditorEntranceSnapshot> {
 /// canvases and never requests the shared toolbar's keyboard focus.
 class _SplitDivider extends StatefulWidget {
   const _SplitDivider({
+    required this.toolbar,
     required this.horizontal,
     required this.position,
     required this.ratio,
@@ -1030,6 +1032,7 @@ class _SplitDivider extends StatefulWidget {
     required this.onChanged,
   });
 
+  final FloatingToolbarGeometry toolbar;
   final bool horizontal;
   final double position, ratio, minimum, maximum;
   final bool Function() canResize;
@@ -1166,38 +1169,52 @@ class _SplitDividerState extends State<_SplitDivider> {
               ),
             ),
           ),
-          Positioned(
-            left: horizontal ? at - 22 : (bounds.maxWidth - 44) / 2,
-            top: horizontal ? (bounds.maxHeight - 44) / 2 : at - 22,
-            width: 44,
-            height: 44,
-            child: accessibleGrip(
-              target(
-                Center(
-                  child: AnimatedContainer(
-                    key: const ValueKey('split-divider-grip'),
-                    duration: const Duration(milliseconds: 120),
-                    width: horizontal ? 12 : 40,
-                    height: horizontal ? 40 : 12,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: engaged ? color.primaryContainer : color.surface,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(
-                        color: color.onSurface.withValues(alpha: .32),
-                      ),
-                    ),
-                    child: Container(
-                      width: horizontal ? 3 : 24,
-                      height: horizontal ? 24 : 3,
-                      decoration: BoxDecoration(
-                        color: engaged ? color.primary : color.onSurfaceVariant,
-                        borderRadius: BorderRadius.circular(2),
+          Positioned.fill(
+            child: Flow(
+              delegate: ToolbarHandleLayout(
+                toolbar: widget.toolbar,
+                padding: MediaQuery.paddingOf(context),
+                centers: [
+                  horizontal
+                      ? Offset(at, bounds.maxHeight / 2)
+                      : Offset(bounds.maxWidth / 2, at),
+                ],
+                along: horizontal ? const Offset(0, 1) : const Offset(1, 0),
+              ),
+              children: [
+                accessibleGrip(
+                  target(
+                    Center(
+                      child: AnimatedContainer(
+                        key: const ValueKey('split-divider-grip'),
+                        duration: const Duration(milliseconds: 120),
+                        width: horizontal ? 12 : 40,
+                        height: horizontal ? 40 : 12,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: engaged
+                              ? color.primaryContainer
+                              : color.surface,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: color.onSurface.withValues(alpha: .32),
+                          ),
+                        ),
+                        child: Container(
+                          width: horizontal ? 3 : 24,
+                          height: horizontal ? 24 : 3,
+                          decoration: BoxDecoration(
+                            color: engaged
+                                ? color.primary
+                                : color.onSurfaceVariant,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ),
           ),
         ],

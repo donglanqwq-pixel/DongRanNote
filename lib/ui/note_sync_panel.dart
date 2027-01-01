@@ -428,6 +428,19 @@ class _NoteSyncPanelState extends State<NoteSyncPanel> {
                       ),
                       const SizedBox(height: 16),
                     ],
+                    if (controller.supportsImageRelay) ...[
+                      _LibraryExchangeSection(
+                        key: ValueKey((
+                          'image-relay',
+                          controller,
+                          controller.installationId,
+                        )),
+                        controller: controller,
+                        imageRelay: true,
+                        refresh: _accountRefresh,
+                      ),
+                      const SizedBox(height: 16),
+                    ],
                     if (controller.supportsFileDelivery) _devices(),
                   ],
                 )

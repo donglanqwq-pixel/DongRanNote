@@ -28,6 +28,7 @@ import '../data/library_repository.dart';
 import '../data/draft_save.dart';
 import '../data/notebook_autosave.dart';
 import '../data/notebook_editor_guard.dart';
+import '../data/note_image_draft.dart';
 import '../data/media_service.dart';
 import '../data/pdf_notes.dart';
 import '../data/paper_excerpt.dart';
@@ -44,6 +45,7 @@ import '../platform/native_drag_source.dart';
 import '../platform/browser_note_drag.dart';
 import '../platform/close_guard.dart';
 import '../platform/pencil_bridge.dart';
+import '../platform/note_sync_controller.dart' show NoteImageRequest;
 import 'app_theme.dart';
 import 'common.dart';
 import 'editor_clipboard_access.dart';
@@ -90,6 +92,7 @@ import 'note_screenshot.dart';
 part 'editor_workspace.dart';
 part 'editor_excerpt.dart';
 part 'editor_paper_tools.dart';
+part 'editor_image_relay.dart';
 
 bool _samePencilCapabilities(PencilCapabilities a, PencilCapabilities b) =>
     a.platformSupported == b.platformSupported &&
@@ -237,12 +240,14 @@ class EditorScreen extends StatefulWidget {
     this.openingMedia,
     this.initialSearchHit,
     this.initialSearchQuery,
+    this.relay,
   });
   final LibraryRepository repository;
   final Notebook notebook;
   final NotebookOpening? opening;
   final NoteSearchHit? initialSearchHit;
   final String? initialSearchQuery;
+  final EditorImageRelay? relay;
 
   /// The library route owns this cache until that route is disposed.
   final MediaService? openingMedia;
@@ -315,6 +320,20 @@ class _TextDrafts extends DraftSave {
 }
 
 class _EditorScreenState extends State<EditorScreen> {
+  bool _relayWorking = false;
+
+  void _setRelayWorking(bool value) {
+    if (!mounted) return;
+    setState(() => _relayWorking = value);
+    if (_documentInput.currentContext?.findRenderObject()
+        case final RenderAbsorbPointer input) {
+      input.absorbing = busy || !_imageRelayActive;
+    }
+  }
+
+  late final Map<String, dynamic> _relayPreferences = Map.of(
+    widget.relay?.destination.settings ?? const {},
+  );
   // This template never classifies input. Each editor gets its own mutable
   // inference session, sharing only the parsed, read-only forest parameters.
   static ScribbleEraseRecognizer? _recognizerModel;
@@ -342,7 +361,9 @@ class _EditorScreenState extends State<EditorScreen> {
   late final MediaService media =
       widget.openingMedia ??
       MediaService(widget.repository, reuseSourcePdf: true);
-  final viewport = ViewportController();
+  late final viewport = widget.relay == null
+      ? ViewportController()
+      : ViewportController(minScale: .01);
   late final InteractionCoordinator coordinator;
 
   void _toolsChanged() {
@@ -412,7 +433,7 @@ class _EditorScreenState extends State<EditorScreen> {
     _window.settingsVisibility.value = value;
   }
 
-  bool get busy => _busyValue || _publishingLibrary;
+  bool get busy => _busyValue || _publishingLibrary || _relayWorking;
   set busy(bool value) {
     if (value != _busyValue) _invalidateDrop();
     _busyValue = value;
@@ -500,6 +521,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   bool get _dropBlocked =>
+      widget.relay != null ||
       !_lifecycleVisible ||
       _readingFont != null ||
       _placingFold ||
@@ -538,12 +560,18 @@ class _EditorScreenState extends State<EditorScreen> {
   String? _rememberedPageId;
   bool _positionPending = false;
   LibraryRepository get repo => widget.repository;
-  Map<String, dynamic> get settings => _window.draft.overlay(repo.settings);
+  Map<String, dynamic> get settings => _window.draft.overlay(
+    widget.relay == null
+        ? repo.settings
+        : {..._relayPreferences, ...repo.settings},
+  );
 
   @override
   void initState() {
     super.initState();
-    _workspace = context.findAncestorStateOfType<_EditorWorkspaceState>();
+    _workspace = widget.relay == null
+        ? context.findAncestorStateOfType<_EditorWorkspaceState>()
+        : null;
     _window =
         _workspace?.window ??
         _EditorWindow(
@@ -567,9 +595,11 @@ class _EditorScreenState extends State<EditorScreen> {
     );
     editor = EditorController(
       widget.notebook,
-      automaticBlankPages: 2,
+      automaticBlankPages: widget.relay == null ? 2 : 0,
+      clipboard: widget.relay == null ? null : EditorClipboard(),
       notebookComplete: widget.opening?.complete ?? true,
       onChanged: (note) {
+        if (widget.relay != null) return;
         final complete = editor.captureOpeningEdit();
         if (complete == null) {
           _autosave.schedule(note);
@@ -603,6 +633,7 @@ class _EditorScreenState extends State<EditorScreen> {
       isSelectedHit: (p) =>
           canvasKey.currentState?.selectedHit(p) ?? editor.selectedHit(p),
     );
+    if (widget.relay != null) _initializeImageRelay();
     // A warm model is part of the initial canvas, without scheduling a second
     // shell build. Later preference changes publish through setState below.
     if (featureEnabled(settings, 'smartErase')) {
@@ -635,7 +666,7 @@ class _EditorScreenState extends State<EditorScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_entryBackInitialized) return;
+    if (_entryBackInitialized || widget.relay != null) return;
     _entryBackInitialized = true;
     final touchPlatform =
         defaultTargetPlatform == TargetPlatform.iOS ||
@@ -654,7 +685,8 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _schedulePanelWarmup() {
-    if (_panelWarmup != null ||
+    if (widget.relay != null ||
+        _panelWarmup != null ||
         _window.held.isNotEmpty ||
         !_lifecycleActive ||
         (_settingsWarm.value && _workspaceWarm.value && _paperWarm.value)) {
@@ -971,6 +1003,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   Widget _canvasDragSource(Widget canvas) {
+    if (widget.relay != null) return canvas;
     if (kIsWeb) {
       return Listener(
         onPointerDown: (event) {
@@ -1195,6 +1228,9 @@ class _EditorScreenState extends State<EditorScreen> {
 
   @override
   void dispose() {
+    if (widget.relay case final relay? when relay.request.active) {
+      relay.request.cancel();
+    }
     _entryBackTimer?.cancel();
     _entryBackLayout.dispose();
     _removeLibraryEditor?.call();
@@ -1235,6 +1271,7 @@ class _EditorScreenState extends State<EditorScreen> {
       NoteCanvasState.hasPendingEditorInput(editor);
 
   bool get _hasPendingChanges =>
+      (widget.relay?.request.active ?? false) ||
       busy ||
       _copyPending != null ||
       _textDrafts.hasPending ||
@@ -1270,6 +1307,10 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   Future<void> _saveForClose() async {
+    if (widget.relay != null) {
+      _cancelImageRelay();
+      return;
+    }
     if (_libraryApplying case final applying?) await applying;
     if (busy) throw StateError('正在导入或导出，请等待完成后再关闭。');
     await _settleDocumentInput();
@@ -1299,6 +1340,10 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Future<void> leave() async {
     if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
+    if (widget.relay != null) {
+      _cancelImageRelay();
+      return;
+    }
     await _window.close(
       () async {
         _hidePencilToolSwitch();
@@ -1314,6 +1359,10 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   Future<void> _closeEditorView() async {
+    if (widget.relay != null) {
+      _cancelImageRelay();
+      return;
+    }
     _window.canLeave.value = true;
     final workspace = _workspace;
     if (workspace == null || workspace.host == null || workspace.viewId == 0) {
@@ -1327,7 +1376,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   Future<void> openSettings() => _withPencilInput(() async {
-    if (!mounted) return;
+    if (!mounted || widget.relay != null) return;
     _cancel();
     if (!await _finishToolEdit() || !mounted) return;
     // The drawer reads persisted tool settings, but not persisted notebook
@@ -1558,6 +1607,9 @@ class _EditorScreenState extends State<EditorScreen> {
     GlobalKey anchor,
     WidgetBuilder builder,
   ) async {
+    if (widget.relay != null && (!_imageRelayActive || _relayWorking)) {
+      return null;
+    }
     if (_window.commandSession?.anchor == anchor) {
       final old = _window.commandSession!;
       old.close();
@@ -1982,6 +2034,10 @@ class _EditorScreenState extends State<EditorScreen> {
     if (!editor.hasSelection) return;
     _cancel();
     cut ? editor.cutSelection() : editor.copySelection();
+    if (widget.relay != null) {
+      showNotice(context, cut ? '已剪切' : '已复制');
+      return;
+    }
     final objects = editor.clipboard.objects;
     final revision = editor.clipboard.revision;
     final text = objects.every((o) => o.type == ObjectType.text)
@@ -2042,6 +2098,10 @@ class _EditorScreenState extends State<EditorScreen> {
   Future<void> pasteLatest() => _withPencilInput(() async {
     if (_pastePending || busy || _settingsVisible) return;
     _cancel();
+    if (widget.relay != null) {
+      editor.paste();
+      return;
+    }
     final pageId = editor.page.id;
     final generation = _pasteGeneration;
     var revision = editor.revision;
@@ -2126,7 +2186,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   bool _appendPending = false;
   Future<void> append(String type, {String source = 'files'}) {
-    if (!mounted) return Future.value();
+    if (!mounted || widget.relay != null) return Future.value();
     final sourcePageId = editor.page.id;
     final restoreEpoch = repo.restoreEpoch;
     return _withPencilInput(() async {
@@ -2302,7 +2362,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   Future<void> export({bool native = false}) => _withPencilInput(() async {
-    if (!mounted) return;
+    if (!mounted || widget.relay != null) return;
     _cancel();
     if (!await _completeForCommand() || !mounted) return;
     final anchor = _commandAnchor('files');
@@ -2353,6 +2413,7 @@ class _EditorScreenState extends State<EditorScreen> {
   });
 
   Future<void> exportCurrentEdits() => _withPencilInput(() async {
+    if (widget.relay != null) return;
     _cancel();
     if (!mounted) return;
     await showFileDeliveryDialog(
@@ -2389,6 +2450,7 @@ class _EditorScreenState extends State<EditorScreen> {
   Future<void> _saveReusableContent({
     required bool selection,
   }) => _withPencilInput(() async {
+    if (widget.relay != null) return;
     if (_reusablePending || busy || _settingsBusy || !mounted) return;
     setState(() => _reusablePending = true);
     try {
@@ -2666,7 +2728,7 @@ class _EditorScreenState extends State<EditorScreen> {
     ),
   );
   Future<void> pageAction(String action) {
-    if (!mounted) return Future.value();
+    if (!mounted || widget.relay != null) return Future.value();
     final pageId = editor.page.id;
     final restoreEpoch = repo.restoreEpoch;
     bool valid() =>
@@ -2749,6 +2811,7 @@ class _EditorScreenState extends State<EditorScreen> {
   });
 
   Future<void> _withPencilInput(FutureOr<void> Function() command) async {
+    if (widget.relay != null && (!_imageRelayActive || _relayWorking)) return;
     if (_publishingLibrary) await _libraryApplying;
     if (!mounted) return;
     _activeEditorCommands++;
@@ -3024,11 +3087,12 @@ class _EditorScreenState extends State<EditorScreen> {
             'toolbarDock': value.dock,
           }),
           children: [
+            if (widget.relay != null) ..._imageRelayPrimaryTools(),
             ToolButton(
               compact: true,
               icon: LucideIcons.undo2,
               label: '撤销',
-              onPressed: editor.canUndo
+              onPressed: (widget.relay == null || !busy) && editor.canUndo
                   ? () => _afterPencilInput(() {
                       _cancel();
                       editor.undo();
@@ -3039,7 +3103,7 @@ class _EditorScreenState extends State<EditorScreen> {
               compact: true,
               icon: LucideIcons.redo2,
               label: '重做',
-              onPressed: editor.canRedo
+              onPressed: (widget.relay == null || !busy) && editor.canRedo
                   ? () => _afterPencilInput(() {
                       _cancel();
                       editor.redo();
@@ -3100,7 +3164,7 @@ class _EditorScreenState extends State<EditorScreen> {
                 },
               ),
             ),
-            if (editor.notebook.scratchpadMode)
+            if (widget.relay == null && editor.notebook.scratchpadMode)
               for (final previous in [true, false])
                 ToolButton(
                   key: ValueKey(previous ? 'toolbar-previous' : 'toolbar-next'),
@@ -3451,7 +3515,7 @@ class _EditorScreenState extends State<EditorScreen> {
     final document = ClipRect(
       child: AbsorbPointer(
         key: _documentInput,
-        absorbing: busy,
+        absorbing: busy || (widget.relay != null && !_imageRelayActive),
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -3483,8 +3547,12 @@ class _EditorScreenState extends State<EditorScreen> {
                 child: NotePresence(
                   key: const ValueKey('answer-curtain-presence'),
                   visible: _curtainVisible,
-                  child: AnswerCurtain(
-                    onClose: () => setState(() => _curtainVisible = false),
+                  child: Builder(
+                    builder: (context) => AnswerCurtain(
+                      toolbar: _window.geometry,
+                      safeInsets: _paperControlInsets(context),
+                      onClose: () => setState(() => _curtainVisible = false),
+                    ),
                   ),
                 ),
               ),
@@ -3532,6 +3600,9 @@ class _EditorScreenState extends State<EditorScreen> {
                       child: _canvasDragSource(
                         NoteCanvas(
                           key: canvasKey,
+                          fitBounds: widget.relay == null
+                              ? null
+                              : _imageFitBounds,
                           magnifierObstacles: () => [
                             ?_popoverToolbar,
                             ?_bounds(_selectionSurfaceKey),
@@ -3570,7 +3641,9 @@ class _EditorScreenState extends State<EditorScreen> {
                       child: FadeTransition(
                         opacity: _chrome,
                         child: IgnorePointer(
-                          ignoring: !editor.hasSelection,
+                          ignoring:
+                              !editor.hasSelection ||
+                              (widget.relay != null && busy),
                           child: NotePresence(
                             visible: editor.hasSelection,
                             onDismissed: () {
@@ -3633,12 +3706,13 @@ class _EditorScreenState extends State<EditorScreen> {
                                         ),
                                 ),
                               ),
-                              Positioned.fill(
-                                child: ValueListenableBuilder<bool>(
-                                  valueListenable: _workspaceWarm,
-                                  builder: (_, _, _) => _utilityPanels(),
+                              if (widget.relay == null)
+                                Positioned.fill(
+                                  child: ValueListenableBuilder<bool>(
+                                    valueListenable: _workspaceWarm,
+                                    builder: (_, _, _) => _utilityPanels(),
+                                  ),
                                 ),
-                              ),
                             ],
                           ),
                         ),
@@ -3653,53 +3727,54 @@ class _EditorScreenState extends State<EditorScreen> {
                             ),
                           ),
                         ),
-                        Positioned.fill(
-                          key: const ValueKey('settings-panel-container'),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: ListenableBuilder(
-                              listenable: Listenable.merge([
-                                _settingsWarm,
-                                _window.settingsVisibility,
-                              ]),
-                              builder: (_, child) => _EditorSettingsDrawer(
-                                visible: _settingsVisible,
-                                prebuilt: _settingsWarm.value,
-                                child: child!,
-                              ),
-                              child: SizedBox(
-                                key: const ValueKey('editor-settings-panel'),
-                                width: math.min(
-                                  settingsContentMaxWidth,
-                                  math.max(
-                                    0,
-                                    MediaQuery.sizeOf(context).width - 48,
-                                  ),
+                        if (widget.relay == null)
+                          Positioned.fill(
+                            key: const ValueKey('settings-panel-container'),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: ListenableBuilder(
+                                listenable: Listenable.merge([
+                                  _settingsWarm,
+                                  _window.settingsVisibility,
+                                ]),
+                                builder: (_, child) => _EditorSettingsDrawer(
+                                  visible: _settingsVisible,
+                                  prebuilt: _settingsWarm.value,
+                                  child: child!,
                                 ),
-                                height: double.infinity,
-                                child: TapRegion(
-                                  groupId: _window.settingsVisibility,
-                                  onTapOutside: (_) {
-                                    if (_settingsVisible &&
-                                        !_settingsBusy &&
-                                        ModalRoute.isCurrentOf(context) !=
-                                            false) {
-                                      _closeSettings();
-                                    }
-                                  },
-                                  child: NoteGlassSurface(
-                                    backgroundBlurSigma: 60,
-                                    borderRadius: const BorderRadius.only(
-                                      topRight: Radius.circular(24),
-                                      bottomRight: Radius.circular(24),
+                                child: SizedBox(
+                                  key: const ValueKey('editor-settings-panel'),
+                                  width: math.min(
+                                    settingsContentMaxWidth,
+                                    math.max(
+                                      0,
+                                      MediaQuery.sizeOf(context).width - 48,
                                     ),
-                                    child: _settingsContent(),
+                                  ),
+                                  height: double.infinity,
+                                  child: TapRegion(
+                                    groupId: _window.settingsVisibility,
+                                    onTapOutside: (_) {
+                                      if (_settingsVisible &&
+                                          !_settingsBusy &&
+                                          ModalRoute.isCurrentOf(context) !=
+                                              false) {
+                                        _closeSettings();
+                                      }
+                                    },
+                                    child: NoteGlassSurface(
+                                      backgroundBlurSigma: 60,
+                                      borderRadius: const BorderRadius.only(
+                                        topRight: Radius.circular(24),
+                                        bottomRight: Radius.circular(24),
+                                      ),
+                                      child: _settingsContent(),
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
                         Positioned.fill(
                           child: AbsorbPointer(
                             absorbing: _busyValue,
@@ -3750,6 +3825,7 @@ class _EditorScreenState extends State<EditorScreen> {
         ),
       ),
     );
+    if (widget.relay != null) return _imageRelayGuard(body);
     return _workspace == null ? _window.guard(body) : body;
   }
 
@@ -3797,18 +3873,22 @@ class _EditorScreenState extends State<EditorScreen> {
               (presets[i] as Map)['name']?.toString() ?? '预设 ${i + 1}',
             ),
           ),
-        const PopupMenuItem(value: -1, child: Text('保存笔刷')),
-        const PopupMenuItem(value: -2, child: Text('管理常用笔刷')),
+        if (widget.relay == null) ...[
+          const PopupMenuItem(value: -1, child: Text('保存笔刷')),
+          const PopupMenuItem(value: -2, child: Text('管理常用笔刷')),
+        ],
       ],
     );
   }
 
   List<Widget> _secondaryTools() => [
-    ToolButton(
-      icon: LucideIcons.arrowLeft,
-      label: '返回笔记库',
-      onPressed: () => _runTool(leave),
-    ),
+    if (widget.relay != null) _imageRelaySaveTool(),
+    if (widget.relay == null)
+      ToolButton(
+        icon: LucideIcons.arrowLeft,
+        label: '返回笔记库',
+        onPressed: () => _runTool(leave),
+      ),
     NoteMenuButton<Object>(
       key: _commandKey('shape'),
       connected: true,
@@ -3887,33 +3967,34 @@ class _EditorScreenState extends State<EditorScreen> {
         menuContext.menuAction('photos', LucideIcons.images, '从相册插入图片'),
       ],
     ),
-    NoteMenuButton<String>(
-      key: _commandKey('files'),
-      connected: true,
-      axis: _popoverAxis,
-      toolbarBounds: () => _popoverToolbar,
-      tooltip: '文件',
-      icon: const Icon(LucideIcons.folder),
-      onSelected: (value) => _runTool(() {
-        switch (value) {
-          case 'pdf':
-            append('pdf');
-          case 'image':
-            append('image');
-          case 'export':
-            export();
-          case 'native':
-            export(native: true);
-        }
-      }, collapse: false),
-      itemBuilder: (menuContext) => [
-        menuContext.menuAction('pdf', LucideIcons.fileText, '导入 PDF'),
-        menuContext.menuAction('image', LucideIcons.imagePlus, '导入图片页'),
-        menuContext.menuAction('export', LucideIcons.share2, '导出 PDF / 图片'),
-        menuContext.menuAction('native', LucideIcons.download, '导出可编辑笔记'),
-      ],
-    ),
-    if (NoteScreenshotHost.available(context))
+    if (widget.relay == null)
+      NoteMenuButton<String>(
+        key: _commandKey('files'),
+        connected: true,
+        axis: _popoverAxis,
+        toolbarBounds: () => _popoverToolbar,
+        tooltip: '文件',
+        icon: const Icon(LucideIcons.folder),
+        onSelected: (value) => _runTool(() {
+          switch (value) {
+            case 'pdf':
+              append('pdf');
+            case 'image':
+              append('image');
+            case 'export':
+              export();
+            case 'native':
+              export(native: true);
+          }
+        }, collapse: false),
+        itemBuilder: (menuContext) => [
+          menuContext.menuAction('pdf', LucideIcons.fileText, '导入 PDF'),
+          menuContext.menuAction('image', LucideIcons.imagePlus, '导入图片页'),
+          menuContext.menuAction('export', LucideIcons.share2, '导出 PDF / 图片'),
+          menuContext.menuAction('native', LucideIcons.download, '导出可编辑笔记'),
+        ],
+      ),
+    if (widget.relay == null && NoteScreenshotHost.available(context))
       ToolButton(
         key: _commandKey('screenshot'),
         icon: LucideIcons.camera,
@@ -3923,14 +4004,15 @@ class _EditorScreenState extends State<EditorScreen> {
           collapse: false,
         ),
       ),
-    ToolButton(
-      icon: LucideIcons.squareMenu,
-      key: _commandKey('pages'),
-      label: '笔记与页面',
-      onLongPress: _togglePageWorkspace,
-      onPressed: _togglePageWorkspace,
-    ),
-    if (editor.notebook.scratchpadMode)
+    if (widget.relay == null)
+      ToolButton(
+        icon: LucideIcons.squareMenu,
+        key: _commandKey('pages'),
+        label: '笔记与页面',
+        onLongPress: _togglePageWorkspace,
+        onPressed: _togglePageWorkspace,
+      ),
+    if (widget.relay == null && editor.notebook.scratchpadMode)
       ToolButton(
         key: _commandKey('new-page'),
         icon: LucideIcons.filePlus2,
@@ -3942,12 +4024,13 @@ class _EditorScreenState extends State<EditorScreen> {
       label: '收起工具栏',
       onPressed: _hideToolbar,
     ),
-    ToolButton(
-      icon: LucideIcons.settings,
-      label: '设置',
-      onLongPress: () => _runTool(openSettings),
-      onPressed: () => _runTool(openSettings),
-    ),
+    if (widget.relay == null)
+      ToolButton(
+        icon: LucideIcons.settings,
+        label: '设置',
+        onLongPress: () => _runTool(openSettings),
+        onPressed: () => _runTool(openSettings),
+      ),
   ];
 
   void _togglePageWorkspace() => _runTool(() {
@@ -4512,6 +4595,16 @@ class _EditorScreenState extends State<EditorScreen> {
                 ? _navigationPageNumbers()
                 : null;
             final foreground = NoteGlassSurface.foregroundOf(context);
+            final jump = PageJumpControl(
+              page: _workspacePageNumber,
+              count: numbers?.last ?? _workspacePageCount,
+              pageNumbers: numbers,
+              onNextAtEnd: () => _runUtility(_nextPage),
+              onJump: (page) => _runUtility(() => _jumpWorkspacePage(page)),
+            );
+            // With both toolbar columns docked, a phone may have less than
+            // one row left for the page field, both arrows and navigation.
+            final wrapNavigation = constraints.maxWidth - 2 * padding < 236;
             return Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4615,19 +4708,18 @@ class _EditorScreenState extends State<EditorScreen> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Row(
+                    Flex(
                       key: const ValueKey('page-navigation-controls'),
+                      direction: wrapNavigation
+                          ? Axis.vertical
+                          : Axis.horizontal,
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: wrapNavigation
+                          ? CrossAxisAlignment.stretch
+                          : CrossAxisAlignment.center,
+                      spacing: wrapNavigation ? 8 : 0,
                       children: [
-                        Expanded(
-                          child: PageJumpControl(
-                            page: _workspacePageNumber,
-                            count: numbers?.last ?? _workspacePageCount,
-                            pageNumbers: numbers,
-                            onNextAtEnd: () => _runUtility(_nextPage),
-                            onJump: (page) =>
-                                _runUtility(() => _jumpWorkspacePage(page)),
-                          ),
-                        ),
+                        if (wrapNavigation) jump else Expanded(child: jump),
                         PageWorkspaceButton(
                           key: const ValueKey('page-navigation-toggle'),
                           icon: LucideIcons.panelsLeftBottom,
@@ -4671,7 +4763,7 @@ class _EditorScreenState extends State<EditorScreen> {
                               ),
                       ),
                     ),
-                    ..._paperCommands(),
+                    ..._paperCommands(wrapActions: wrapNavigation),
                     UtilitySection(
                       key: const ValueKey('page-bookmarks-section'),
                       icon: LucideIcons.bookmark,
@@ -4935,15 +5027,17 @@ class _EditorScreenState extends State<EditorScreen> {
                           label: '复制到笔记内剪贴板',
                           onPressed: copySelection,
                         ),
-                        ToolButton(
-                          compact: true,
-                          icon: LucideIcons.bookmarkPlus,
-                          label: '保存为素材',
-                          onPressed: _reusablePending
-                              ? null
-                              : () => _saveReusableContent(selection: true),
-                        ),
-                        if (objects.any((o) => o.type == ObjectType.ink))
+                        if (widget.relay == null)
+                          ToolButton(
+                            compact: true,
+                            icon: LucideIcons.bookmarkPlus,
+                            label: '保存为素材',
+                            onPressed: _reusablePending
+                                ? null
+                                : () => _saveReusableContent(selection: true),
+                          ),
+                        if (widget.relay == null &&
+                            objects.any((o) => o.type == ObjectType.ink))
                           ToolButton(
                             compact: true,
                             icon: LucideIcons.history,

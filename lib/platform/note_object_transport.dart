@@ -34,6 +34,7 @@ class _ObjectTransport {
   String? _listeningAddress;
   bool needsRebind = false;
   bool _stopping = false;
+  bool _imagesReady = false;
   Future<void>? _listening;
   NativeDispatchWork get work => store.createDispatchWork(center: center);
 
@@ -83,6 +84,7 @@ class _ObjectTransport {
 
   Future<Map<String, ({String replica, int storeHandle, int round})>> reconcile(
     Map<String, String> selected,
+    Set<String> imageAudience,
   ) async {
     await _openStore();
     final bindings = <String, ({String replica, int storeHandle, int round})>{};
@@ -115,7 +117,10 @@ class _ObjectTransport {
       }
       after = page.nextAfter;
     } while (after != null);
-    if (selected.isEmpty) {
+    // GS discovers only this listener. Never feed its devices into the
+    // notebook write grants, per-installation rounds, or outgoing sessions.
+    final audience = {...selected.values, ...imageAudience};
+    if (audience.isEmpty) {
       center.withdrawDirectory(owner.group, service: 'syncBatch');
       return {};
     }
@@ -130,7 +135,7 @@ class _ObjectTransport {
         'groupId': owner.group,
         'service': 'syncBatch',
         'capabilities': ['syncBatch'],
-        'audience': selected.values.toSet().toList(),
+        'audience': audience.toList(),
         'addresses': [
           {'ip': publishedIp ?? _listeningAddress, 'port': port},
         ],
@@ -253,7 +258,8 @@ class _ObjectTransport {
     return bindings;
   }
 
-  Future<void> ready(Set<String> bound) async {
+  Future<void> ready(Set<String> bound, {required bool images}) async {
+    _imagesReady = images;
     final expired = routes.keys.where((id) => !bound.contains(id)).toList();
     if (expired.isNotEmpty) {
       _stopping = true;
@@ -263,7 +269,7 @@ class _ObjectTransport {
       }
       _stopping = false;
     }
-    if (bound.isNotEmpty) _listening ??= _listen();
+    if (bound.isNotEmpty || images) _listening ??= _listen();
   }
 
   NativeDirectoryPage? _appleDirectory(String installation) {
@@ -303,7 +309,9 @@ class _ObjectTransport {
         apple?.createReceiveWork(store: store);
     final dll = owner.dll;
     try {
-      while (!_stopping && !owner.draining && routes.isNotEmpty) {
+      while (!_stopping &&
+          !owner.draining &&
+          (routes.isNotEmpty || _imagesReady)) {
         try {
           if (borrowed == null) {
             await owner.androidTransport!.serveObject();

@@ -1,5 +1,7 @@
 import 'support/test_view.dart';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lightweight_notes/ui/editor_utility_panels.dart';
 import 'package:lightweight_notes/ui/toolbar_geometry.dart';
@@ -12,10 +14,17 @@ class _Control {
   String dock = 'top';
   Offset? position;
   bool visible = true;
+  int toolbarClicks = 0;
+  final workspaceCommands = <String>[];
   late StateSetter update;
 }
 
-Future<void> _mount(WidgetTester tester, _Control control, double width) async {
+Future<void> _mount(
+  WidgetTester tester,
+  _Control control,
+  double width, {
+  bool workspace = false,
+}) async {
   tester.useView(Size(width, 844));
   addTearDown(control.geometry.dispose);
   addTearDown(control.focus.dispose);
@@ -30,29 +39,88 @@ Future<void> _mount(WidgetTester tester, _Control control, double width) async {
               padding: const EdgeInsets.only(top: 44, bottom: 34),
             ),
             child: SafeArea(
-              child: EditorUtilityPanels(
-                utilityVisible: control.visible,
-                toolbarDock: control.dock,
-                toolbarPosition: control.position,
-                toolbarGeometry: control.geometry,
-                toolbarBounds: () => control.bounds,
-                utilityBuilder: (inset, _) => ColoredBox(
-                  key: const ValueKey('utility'),
-                  color: Colors.blue,
-                  child: Padding(
-                    key: const ValueKey('inset'),
-                    padding: inset,
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      child: TextButton(
-                        key: const ValueKey('content-command'),
-                        focusNode: control.focus,
-                        onPressed: () => control.clicks++,
-                        child: const Text('command'),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  EditorUtilityPanels(
+                    utilityVisible: control.visible,
+                    toolbarDock: control.dock,
+                    toolbarPosition: control.position,
+                    toolbarGeometry: control.geometry,
+                    toolbarBounds: () => control.bounds,
+                    utilityBuilder: (inset, _) => ColoredBox(
+                      key: const ValueKey('utility'),
+                      color: Colors.blue,
+                      child: Padding(
+                        key: const ValueKey('inset'),
+                        padding: inset,
+                        child: workspace
+                            ? Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    children: [
+                                      const Expanded(child: Text('笔记与页面')),
+                                      SizedBox.square(
+                                        dimension: 44,
+                                        child: IconButton(
+                                          key: const ValueKey(
+                                            'workspace-close',
+                                          ),
+                                          icon: const Icon(LucideIcons.x),
+                                          onPressed: () => control.update(() {
+                                            control.workspaceCommands.add(
+                                              'close',
+                                            );
+                                            control.visible = false;
+                                          }),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  for (final command in ['折叠纸张', '平行纸面'])
+                                    SizedBox(
+                                      height: 44,
+                                      child: TextButton(
+                                        key: ValueKey(command),
+                                        onPressed: () => control
+                                            .workspaceCommands
+                                            .add(command),
+                                        child: Text(command),
+                                      ),
+                                    ),
+                                ],
+                              )
+                            : Align(
+                                alignment: Alignment.topLeft,
+                                child: TextButton(
+                                  key: const ValueKey('content-command'),
+                                  focusNode: control.focus,
+                                  onPressed: () => control.clicks++,
+                                  child: const Text('command'),
+                                ),
+                              ),
                       ),
                     ),
                   ),
-                ),
+                  if (workspace)
+                    AnimatedBuilder(
+                      animation: control.geometry.widgetChanges,
+                      builder: (context, _) => Stack(
+                        children: [
+                          if (control.bounds case final bounds?)
+                            Positioned.fromRect(
+                              rect: bounds,
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => control.toolbarClicks++,
+                                child: const ColoredBox(color: Colors.red),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
               ),
             ),
           );
@@ -77,6 +145,121 @@ void _expectInteraction(WidgetTester tester, bool enabled) {
 }
 
 void main() {
+  for (final width in [320.0, 396.0, 1180.0]) {
+    for (final dock in ['left', 'right']) {
+      testWidgets(
+        'side double toolbar leaves reachable workspace commands $dock $width',
+        (tester) async {
+          final c = _Control()
+            ..dock = dock
+            ..bounds = Rect.fromLTWH(
+              dock == 'left' ? 0 : width - 112,
+              0,
+              112,
+              600,
+            );
+          await _mount(tester, c, width, workspace: true);
+          final parent = tester.getRect(find.byType(EditorUtilityPanels));
+          final panel = tester.getRect(find.byKey(const ValueKey('utility')));
+          final expectedWidth = (width - 132).clamp(
+            0.0,
+            width < 600 ? 280.0 : 340.0,
+          );
+          expect(panel.width, closeTo(expectedWidth, .01));
+          expect(panel.top, parent.top + 12);
+          expect(panel.bottom, parent.bottom - 12);
+          final toolbar = c.bounds!.shift(parent.topLeft);
+          expect(panel.overlaps(toolbar), isFalse);
+          expect(
+            dock == 'left'
+                ? panel.left - toolbar.right
+                : toolbar.left - panel.right,
+            greaterThanOrEqualTo(8),
+          );
+          for (final name in ['折叠纸张', '平行纸面']) {
+            final command = find.byKey(ValueKey(name));
+            expect(tester.getSize(command).height, 44);
+            expect(tester.getSize(command).width, greaterThanOrEqualTo(44));
+            await tester.tap(command);
+          }
+          final close = find.byKey(const ValueKey('workspace-close'));
+          expect(tester.getSize(close), const Size.square(44));
+          await tester.tap(close);
+          await tester.pumpAndSettle();
+          expect(c.workspaceCommands, ['折叠纸张', '平行纸面', 'close']);
+          expect(c.toolbarClicks, 0);
+          expect(find.byKey(const ValueKey('utility')), findsNothing);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+  }
+  testWidgets(
+    'side second row expansion and rapid reversal retain continuous width and isolate commands',
+    (tester) async {
+      final c = _Control()
+        ..dock = 'right'
+        ..bounds = const Rect.fromLTWH(264, 0, 56, 600);
+      await _mount(tester, c, 320, workspace: true);
+      double width() =>
+          tester.getSize(find.byKey(const ValueKey('utility'))).width;
+      expect(width(), 244);
+      final held = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('折叠纸张'))),
+      );
+      c.bounds = const Rect.fromLTWH(208, 0, 112, 600);
+      c.geometry.invalidate();
+      await tester.pump();
+      await held.up();
+      expect(c.workspaceCommands, isEmpty);
+      await tester.pump(const Duration(milliseconds: 110));
+      final middle = width();
+      expect(middle, inExclusiveRange(188, 244));
+      expect(find.byKey(const ValueKey('折叠纸张')).hitTestable(), findsNothing);
+      c.bounds = const Rect.fromLTWH(264, 0, 56, 600);
+      c.geometry.invalidate();
+      await tester.pump();
+      expect(width(), closeTo(middle, .01));
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(width(), greaterThan(middle));
+      await tester.pumpAndSettle();
+      expect(width(), 244);
+      await tester.tap(find.byKey(const ValueKey('折叠纸张')));
+      c.bounds = const Rect.fromLTWH(208, 0, 112, 600);
+      c.geometry.invalidate();
+      await tester.pumpAndSettle();
+      expect(width(), 188);
+      await tester.tap(find.byKey(const ValueKey('平行纸面')));
+      expect(c.workspaceCommands, ['折叠纸张', '平行纸面']);
+      expect(c.toolbarClicks, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+  testWidgets(
+    'floating vertical bar and nonoverlapping side bar keep target width',
+    (tester) async {
+      final c = _Control()
+        ..dock = 'right'
+        ..position = const Offset(.5, .5)
+        ..bounds = const Rect.fromLTWH(180, 0, 112, 600);
+      await _mount(tester, c, 396);
+      expect(tester.getSize(find.byKey(const ValueKey('utility'))).width, 280);
+      c.update(() {
+        c.position = null;
+        // While the right-docked toolbar is moving, its saved dock has
+        // not yet changed. Crossing the pane must not unmount the panel.
+        c.bounds = const Rect.fromLTWH(8, 0, 112, 600);
+      });
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byKey(const ValueKey('utility'))).width, 280);
+      c.update(() {
+        c.bounds = const Rect.fromLTWH(340, 0, 56, 600);
+      });
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byKey(const ValueKey('utility'))).width, 280);
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets('closing a workspace cancels an already held command', (
     tester,
   ) async {

@@ -1,9 +1,16 @@
 part of 'note_sync_panel.dart';
 
 class _LibraryExchangeSection extends StatefulWidget {
-  const _LibraryExchangeSection({super.key, required this.controller});
+  const _LibraryExchangeSection({
+    super.key,
+    required this.controller,
+    this.imageRelay = false,
+    this.refresh = 0,
+  });
 
   final NoteSyncController controller;
+  final bool imageRelay;
+  final int refresh;
 
   @override
   State<_LibraryExchangeSection> createState() =>
@@ -14,9 +21,23 @@ class _LibraryExchangeSectionState extends State<_LibraryExchangeSection> {
   final _pending = <(String, String, String, String)>{};
   final _errors = <(String, String, String, String), String>{};
 
-  List<NoteSyncDevice> _sameLabels(NoteSyncDevice device) => widget
-      .controller
-      .devices
+  List<NoteSyncDevice> get _devices => widget.imageRelay
+      ? widget.controller.imageRelayDevices
+      : widget.controller.devices;
+
+  String? get _relayError {
+    if (!widget.imageRelay) return null;
+    final error = widget.controller.imageRelayError;
+    return error == null || error.trim().isEmpty ? null : error;
+  }
+
+  @override
+  void didUpdateWidget(_LibraryExchangeSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refresh != widget.refresh) _errors.clear();
+  }
+
+  List<NoteSyncDevice> _sameLabels(NoteSyncDevice device) => _devices
       .where(
         (other) =>
             widget.controller.describeDevice(other) ==
@@ -57,20 +78,25 @@ class _LibraryExchangeSectionState extends State<_LibraryExchangeSection> {
       if (enabled) {
         final confirmed = await confirmAction(
           context,
-          '开启笔记同步？',
+          widget.imageRelay ? '允许图片接力邀请？' : '开启笔记同步？',
           '${_deviceLabel(device)}\n'
-              '两端均开启后，允许双向修改本机笔记库；同页冲突保留双方。',
-          action: '开启同步',
+          '${widget.imageRelay ? '允许此 GlobalSend 安装邀请编辑图片或选取一页，每次仍需确认；不会授予笔记库访问权限。' : '两端均开启后，允许双向修改本机笔记库；同页冲突保留双方。'}',
+          action: widget.imageRelay ? '允许邀请' : '开启同步',
         );
         if (!confirmed || !mounted) return;
       }
       if (!mounted ||
           !controller.registered ||
           controller.installationId != owner ||
-          !controller.devices.any((entry) => entry.route == route)) {
+          (widget.imageRelay && !controller.supportsImageRelay) ||
+          !_devices.any((entry) => entry.route == route)) {
         return;
       }
-      await controller.setLibraryExchange(device, enabled);
+      if (widget.imageRelay) {
+        await controller.setImageRelay(device, enabled);
+      } else {
+        await controller.setLibraryExchange(device, enabled);
+      }
     } catch (error) {
       if (mounted && controller.installationId == owner) {
         _errors[route] = error is StateError ? error.message : '设置未完成，请重试';
@@ -82,7 +108,10 @@ class _LibraryExchangeSectionState extends State<_LibraryExchangeSection> {
 
   Widget _device(NoteSyncDevice device) {
     final controller = widget.controller;
-    final state = controller.exchangeState(device);
+    final state = widget.imageRelay ? null : controller.exchangeState(device);
+    final enabled = widget.imageRelay
+        ? controller.imageRelayEnabled(device)
+        : state != NoteExchangeState.off;
     final pending = _pending.contains(device.route);
     final label = switch (state) {
       NoteExchangeState.off => '未开启',
@@ -91,10 +120,14 @@ class _LibraryExchangeSectionState extends State<_LibraryExchangeSection> {
       NoteExchangeState.connected => '已连接',
       NoteExchangeState.conflict => '存在冲突',
       NoteExchangeState.failed => '同步异常',
+      null => enabled ? '允许邀请' : '未开启',
     };
     final error = _errors[device.route];
     return Padding(
-      key: ValueKey(('note-exchange-device', device.route)),
+      key: ValueKey((
+        widget.imageRelay ? 'note-image-relay-device' : 'note-exchange-device',
+        device.route,
+      )),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: [
@@ -124,10 +157,17 @@ class _LibraryExchangeSectionState extends State<_LibraryExchangeSection> {
           ),
           const SizedBox(width: 8),
           Semantics(
-            label: '与${_deviceLabel(device)}同步笔记',
+            label: widget.imageRelay
+                ? '允许${_deviceLabel(device)}的 GlobalSend 图片接力邀请'
+                : '与${_deviceLabel(device)}同步笔记',
             child: Switch(
-              key: ValueKey(('note-exchange-toggle', device.route)),
-              value: state != NoteExchangeState.off,
+              key: ValueKey((
+                widget.imageRelay
+                    ? 'note-image-relay-toggle'
+                    : 'note-exchange-toggle',
+                device.route,
+              )),
+              value: enabled,
               onChanged: pending ? null : (value) => _setEnabled(device, value),
             ),
           ),
@@ -140,16 +180,26 @@ class _LibraryExchangeSectionState extends State<_LibraryExchangeSection> {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const PreferenceHeading('笔记同步'),
+      PreferenceHeading(widget.imageRelay ? '图片接力' : '笔记同步'),
       PreferenceGroup(
         children: [
-          if (widget.controller.devices.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(14),
-              child: Text('暂无其他 Note 设备'),
+          if (_devices.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Text(
+                widget.imageRelay ? '暂无已授权的 GlobalSend 安装' : '暂无其他 Note 设备',
+              ),
             )
           else
-            for (final device in widget.controller.devices) _device(device),
+            for (final device in _devices) _device(device),
+          if (_relayError case final error?)
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Text(
+                error,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
         ],
       ),
     ],

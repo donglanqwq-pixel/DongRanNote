@@ -1,7 +1,6 @@
 part of 'runtime_objects.dart';
 
 const _maxPlan = 8 * 1024 * 1024;
-final _idPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9.::_-]{0,127}$');
 
 class _Spec {
   _Spec(
@@ -102,19 +101,6 @@ class _Proposal {
     }
     return result;
   }
-}
-
-// Only the opening record crosses the platform's directory-send boundary.
-// Subsequent control records and requested objects use the same TLS stream.
-Uint8List _opening(String space, String from, String to) {
-  final bytes = BytesBuilder(copy: false)..add(ascii.encode('GSO2'));
-  for (final id in [space, from, to, _nonce()]) {
-    if (!_idPattern.hasMatch(id)) throw ArgumentError('Invalid object scope');
-    bytes.add((ByteData(4)..setUint32(0, id.length)).buffer.asUint8List());
-    bytes.add(ascii.encode(id));
-  }
-  bytes.addByte(1);
-  return bytes.takeBytes();
 }
 
 Uint8List _control(_Json message) {
